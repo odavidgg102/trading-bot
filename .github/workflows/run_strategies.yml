@@ -10,16 +10,6 @@ on:
         description: 'Strategy name or comma-separated list (leave blank to run all registered strategies together)'
         required: false
         default: ''
-      prof_mode:
-        description: 'profitability branch mode (v4, regime, growth_momentum, dual_momentum)'
-        type: choice
-        required: false
-        default: 'v4'
-        options:
-          - v4
-          - regime
-          - growth_momentum
-          - dual_momentum
       as_of_date:
         description: 'Test mode single date (YYYY-MM-DD)'
         required: false
@@ -69,7 +59,6 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           BOT_STRATEGY: ${{ github.event.inputs.strategy }}
-          PROF_MODE: ${{ github.event.inputs.prof_mode || 'v4' }}
           AS_OF_DATE: ${{ github.event.inputs.as_of_date }}
           SIM_START: ${{ github.event.inputs.sim_start }}
           SIM_END: ${{ github.event.inputs.sim_end }}

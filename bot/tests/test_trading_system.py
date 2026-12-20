@@ -1704,19 +1704,19 @@ def test_profitability_gates_ranking_and_tax_deferred_exits():
     assert ranked[1]["conviction"] == pytest.approx(50.0)
     assert ranked[2]["conviction"] == pytest.approx(0.0)
 
-    # Industry adjustment (Novy-Marx 2013 Sec. 3.3): removes sector baseline asset-intensity bias
+    # Raw cross-sectional ranking: high absolute GP/OA + OCF/OA ranks above lower-return peers regardless of sector
     retail_peers = [
-        {"ticker": f"R{i}", "sector": "Retail", "gross_profitability": 0.80, "cash_profitability": 0.40}
+        {"ticker": f"R{i}", "sector": "Retail", "gross_profitability": 0.40, "cash_profitability": 0.20}
         for i in range(5)
-    ] + [{"ticker": "R_AVG", "sector": "Retail", "gross_profitability": 0.82, "cash_profitability": 0.41}]
+    ] + [{"ticker": "R_HIGH", "sector": "Retail", "gross_profitability": 0.55, "cash_profitability": 0.25}]
     tech_peers = [
-        {"ticker": f"T{i}", "sector": "Technology", "gross_profitability": 0.30, "cash_profitability": 0.20}
+        {"ticker": f"T{i}", "sector": "Technology", "gross_profitability": 0.70, "cash_profitability": 0.35}
         for i in range(5)
-    ] + [{"ticker": "T_LEAD", "sector": "Technology", "gross_profitability": 0.65, "cash_profitability": 0.45}]
-    ind_ranked = compute_profitability_scores(retail_peers + tech_peers)
-    assert ind_ranked[0]["ticker"] == "T_LEAD"
-    assert ind_ranked[0]["sector_adj_gp"] == pytest.approx(0.35)
-    assert ind_ranked[0]["sector_adj_ocf"] == pytest.approx(0.25)
+    ] + [{"ticker": "T_LEAD", "sector": "Technology", "gross_profitability": 0.85, "cash_profitability": 0.50}]
+    raw_ranked = compute_profitability_scores(retail_peers + tech_peers)
+    assert raw_ranked[0]["ticker"] == "T_LEAD"
+    assert "sector_adj_gp" not in raw_ranked[0]
+    assert raw_ranked[-1]["sector"] == "Retail"
 
     # Exit & hold rules: no arbitrary concentration trim, tax-deferred hold
     dates = pd.bdate_range("2024-01-02", periods=20)
@@ -1841,5 +1841,106 @@ def test_backtest_lookup_and_profitability_manage_position_are_strictly_causal()
     assert float(causal_bars["Close"].iloc[-1]) == pytest.approx(100.0)
 
 
+def test_sec_sector_flag_avoids_operating_company_false_positives():
+    from strategies._sec_fundamentals import _extract_raw_fact_series
+
+    def _facts(entries: dict[str, list[dict]]) -> dict:
+        return {"facts": {"us-gaap": {k: {"units": {"USD": v}} for k, v in entries.items()}}}
+
+    cogs_history = [
+        {"form": "10-K", "start": f"{yr}-01-01", "end": f"{yr}-12-31", "filed": f"{yr + 1}-02-01", "val": 100.0}
+        for yr in range(2020, 2024)
+    ]
+
+    # Cash-rich tech/consumer/industrial firm with interest income, customer Deposits, and captive-finance loans
+    operating_tech = _facts({
+        "CostOfRevenue": cogs_history,
+        "InterestAndDividendIncomeOperating": [{"form": "10-K", "val": 5.0}],
+        "Deposits": [{"form": "10-K", "val": 10.0}],
+        "LoansAndLeasesReceivableNetReportedAmount": [{"form": "10-K", "val": 2.0}],
+    })
+    assert _extract_raw_fact_series(operating_tech)["sec_sector_flag"] == 0.0
+
+    # Real bank (no COGS/GrossProfit, reports DepositsDomestic)
+    bank = _facts({"DepositsDomestic": [{"form": "10-K", "val": 1_000.0}]})
+    assert _extract_raw_fact_series(bank)["sec_sector_flag"] == 1.0
+
+    # Insurer (flagged even if ancillary COGS exists)
+    insurer = _facts({"CostOfRevenue": cogs_history, "PremiumsEarnedNet": [{"form": "10-K", "val": 500.0}]})
+    assert _extract_raw_fact_series(insurer)["sec_sector_flag"] == 1.0
+
+    # REIT and regulated utility remain excluded
+    reit = _facts({"RealEstateInvestmentPropertyNet": [{"form": "10-K", "val": 800.0}]})
+    assert _extract_raw_fact_series(reit)["sec_sector_flag"] == 2.0
+    utility = _facts({"RegulatedOperatingRevenueElectric": [{"form": "10-K", "val": 600.0}]})
+    assert _extract_raw_fact_series(utility)["sec_sector_flag"] == 3.0
 
 
+def test_sec_stale_gross_profit_falls_back_to_cost_of_revenue():
+    from strategies._sec_fundamentals import FundamentalTimeline, _extract_raw_fact_series
+    from time_utils import to_day_i64
+
+    companyfacts = {
+        "facts": {
+            "us-gaap": {
+                "Revenues": {
+                    "units": {
+                        "USD": [
+                            {"form": "10-K", "start": "2020-01-01", "end": "2020-12-31", "filed": "2021-02-15", "val": 100.0},
+                            {"form": "10-K", "start": "2024-01-01", "end": "2024-12-31", "filed": "2025-02-15", "val": 1_000.0},
+                        ]
+                    }
+                },
+                "GrossProfit": {
+                    "units": {
+                        "USD": [
+                            # Stale FY2020 tag; company later switched to CostOfRevenue
+                            {"form": "10-K", "start": "2020-01-01", "end": "2020-12-31", "filed": "2021-02-15", "val": 50.0},
+                        ]
+                    }
+                },
+                "CostOfRevenue": {
+                    "units": {
+                        "USD": [
+                            {"form": "10-K", "start": "2024-01-01", "end": "2024-12-31", "filed": "2025-02-15", "val": 300.0},
+                        ]
+                    }
+                },
+                "OperatingIncomeLoss": {
+                    "units": {
+                        "USD": [
+                            {"form": "10-K", "start": "2024-01-01", "end": "2024-12-31", "filed": "2025-02-15", "val": 250.0},
+                        ]
+                    }
+                },
+                "NetCashProvidedByUsedInOperatingActivities": {
+                    "units": {
+                        "USD": [
+                            {"form": "10-K", "start": "2024-01-01", "end": "2024-12-31", "filed": "2025-02-15", "val": 280.0},
+                        ]
+                    }
+                },
+                "CashAndCashEquivalentsAtCarryingValue": {
+                    "units": {
+                        "USD": [{"form": "10-K", "end": "2024-12-31", "filed": "2025-02-15", "val": 100.0}]
+                    }
+                },
+                "Assets": {
+                    "units": {
+                        "USD": [{"form": "10-K", "end": "2024-12-31", "filed": "2025-02-15", "val": 900.0}]
+                    }
+                },
+                "StockholdersEquity": {
+                    "units": {
+                        "USD": [{"form": "10-K", "end": "2024-12-31", "filed": "2025-02-15", "val": 500.0}]
+                    }
+                },
+            }
+        }
+    }
+    tl = FundamentalTimeline.from_raw_series(_extract_raw_fact_series(companyfacts))
+    assert tl is not None
+    snap = tl.as_of(to_day_i64(pd.Timestamp("2025-03-01")))
+    assert snap is not None
+    assert snap["ttm_gross_profit"] == pytest.approx(700.0)
+    assert snap["gross_margin"] == pytest.approx(0.70)

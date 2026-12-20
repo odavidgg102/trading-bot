@@ -146,7 +146,7 @@ def _sec_headers() -> dict[str, str]:
 
 
 def _cache_dir() -> str:
-    d = os.path.join(tempfile.gettempdir(), "breakout_ledger_cache", "sec_edgar_v6")
+    d = os.path.join(tempfile.gettempdir(), "breakout_ledger_cache", "sec_edgar_v7")
     os.makedirs(d, exist_ok=True)
     return d
 
@@ -265,6 +265,31 @@ def _extract_raw_fact_series(companyfacts: dict[str, Any]) -> dict[str, Any]:
                 return True
         return False
 
+    def _count_form_facts(tags: tuple[str, ...]) -> int:
+        total = 0
+        for t in tags:
+            obj = us_gaap.get(t)
+            if not isinstance(obj, dict):
+                continue
+            items = (obj.get("units") or {}).get("USD")
+            if not isinstance(items, list):
+                continue
+            for it in items:
+                if isinstance(it, dict) and str(it.get("form", "")).upper() in SEC_FORMS:
+                    total += 1
+        return total
+
+    # Operating goods/services companies report COGS or GrossProfit regularly;
+    # commercial banks do not. Avoid misclassifying non-financial firms that
+    # report InterestAndDividendIncomeOperating (cash interest), customer
+    # Deposits, or captive-finance LoansAndLeasesReceivableNetReportedAmount.
+    has_operating_cogs = _count_form_facts((
+        "GrossProfit",
+        "CostOfRevenue",
+        "CostOfGoodsAndServicesSold",
+        "CostOfGoodsSold",
+    )) >= 4
+
     sec_sector_flag = 0.0
     if _has_facts((
         "RealEstateInvestmentPropertyNet",
@@ -275,14 +300,19 @@ def _extract_raw_fact_series(companyfacts: dict[str, Any]) -> dict[str, Any]:
     )):
         sec_sector_flag = 2.0  # Real Estate / REIT
     elif _has_facts((
-        "Deposits",
-        "DepositsDomestic",
-        "LoansAndLeasesReceivableNetReportedAmount",
         "PolicyholderBenefitsAndClaimsIncurredNet",
         "PremiumsEarnedNet",
         "DeferredPolicyAcquisitionCosts",
-        "InterestAndDividendIncomeOperating",
-    )):
+    )) or (
+        not has_operating_cogs
+        and _has_facts((
+            "DepositsDomestic",
+            "InterestBearingDepositLiabilities",
+            "NoninterestBearingDepositLiabilities",
+            "NetInterestIncome",
+            "LoansAndLeasesReceivableNetReportedAmount",
+        ))
+    ):
         sec_sector_flag = 1.0  # Financials / Banks / Insurers
     elif _has_facts((
         "RegulatoryAssets",
@@ -708,8 +738,10 @@ def _snapshot_as_of(raw_series: dict[str, Any], filed_cutoff: int) -> dict[str, 
     ni_res = _compute_ttm_and_prior(ni_p)
     ttm_ni = float(ni_res[0]) if ni_res is not None and np.isfinite(ni_res[0]) else float("nan")
 
-    gp_val = float(gp_res[0]) if gp_res is not None and np.isfinite(gp_res[0]) else float("nan")
-    if not np.isfinite(gp_val) and cor_res is not None and np.isfinite(cor_res[0]):
+    gp_val = float("nan")
+    if gp_res is not None and np.isfinite(gp_res[0]) and abs(gp_res[2] - rev_end) <= 45:
+        gp_val = float(gp_res[0])
+    elif cor_res is not None and np.isfinite(cor_res[0]) and abs(cor_res[2] - rev_end) <= 45:
         gp_val = float(ttm_rev - cor_res[0])
     gross_margin = float(gp_val / ttm_rev) if np.isfinite(gp_val) else float("nan")
     gross_profitability = (
