@@ -1550,7 +1550,11 @@ def step_portfolio_session(
                 for tk, bar_idx in breakouts_by_day.get(session_day_i64, []):
                     if tk in held_tickers and not due_rank_tickers:
                         continue
-                    if eligible_scan_tickers is not None and tk not in eligible_scan_tickers:
+                    if (
+                        eligible_scan_tickers is not None
+                        and tk not in eligible_scan_tickers
+                        and str(tk).upper().strip() not in due_rank_tickers
+                    ):
                         continue
                     precomp = precomputed_universe.get(tk)
                     if precomp is None:
@@ -1581,7 +1585,11 @@ def step_portfolio_session(
                 for tk in scan_list:
                     if tk in held_tickers and not due_rank_tickers:
                         continue
-                    if eligible_scan_tickers is not None and tk not in eligible_scan_tickers:
+                    if (
+                        eligible_scan_tickers is not None
+                        and tk not in eligible_scan_tickers
+                        and str(tk).upper().strip() not in due_rank_tickers
+                    ):
                         continue
                     precomp = precomputed_universe.get(tk)
                     if precomp is None:
@@ -1622,7 +1630,11 @@ def step_portfolio_session(
                 (tk, raw_df)
                 for tk, raw_df in raw_market_data.items()
                 if (due_rank_tickers or tk not in held_tickers)
-                and (eligible_scan_tickers is None or tk in eligible_scan_tickers)
+                and (
+                    eligible_scan_tickers is None
+                    or tk in eligible_scan_tickers
+                    or str(tk).upper().strip() in due_rank_tickers
+                )
                 and raw_df is not None
                 and not raw_df.empty
                 and (cfg.is_weekly or len(raw_df) >= min_bars)
@@ -1780,6 +1792,10 @@ def step_portfolio_session(
                 c for c in candidates
                 if str(c.get("ticker", "")) not in held_tickers
                 and str(c.get("ticker", "")).upper().strip() not in exited_by_decay
+                and (
+                    eligible_scan_tickers is None
+                    or str(c.get("ticker", "")).upper().strip() in eligible_scan_tickers
+                )
             ]
 
         if log_verbose:
@@ -1806,6 +1822,23 @@ def step_portfolio_session(
     max_exposure_cap = max_exposure_ratio * current_equity
     stock_open_count = sum(1 for p in open_positions if not _is_cash_sweep_pos(p))
 
+    max_per_sector = max(0, int(strategy.max_positions_per_sector(cfg)))
+
+    def _norm_sector_bucket(sec_val: Any) -> str:
+        raw_s = str(sec_val or "").strip().lower()
+        if not raw_s or raw_s == "unknown":
+            return ""
+        return SECTOR_TO_ETF.get(raw_s, raw_s)
+
+    open_sector_counts: dict[str, int] = {}
+    if max_per_sector > 0:
+        for p in open_positions:
+            if _is_cash_sweep_pos(p):
+                continue
+            sb = _norm_sector_bucket(p.get("sector"))
+            if sb:
+                open_sector_counts[sb] = open_sector_counts.get(sb, 0) + 1
+
     for cand in (candidates if allow_new_entries else []):
         if stock_open_count >= max_positions:
             if log_verbose:
@@ -1813,6 +1846,11 @@ def step_portfolio_session(
             break
         cand_tk = str(cand["ticker"]).upper().strip()
         if cand_tk in held_tickers or (sweep_ticker and cand_tk == sweep_ticker):
+            continue
+        cand_sector_bucket = _norm_sector_bucket(cand.get("sector")) if max_per_sector > 0 else ""
+        if max_per_sector > 0 and cand_sector_bucket and open_sector_counts.get(cand_sector_bucket, 0) >= max_per_sector:
+            if log_verbose:
+                _log("entry", f"SKIP {cand_tk}: sector {cand_sector_bucket} at cap ({max_per_sector})")
             continue
         accepted, skip_reason = strategy.accept_candidate(cand, cfg)
         if not accepted:
@@ -1953,6 +1991,8 @@ def step_portfolio_session(
         stock_open_count += 1
         held_tickers.add(exec_tk)
         held_tickers.add(cand_tk)
+        if max_per_sector > 0 and cand_sector_bucket:
+            open_sector_counts[cand_sector_bucket] = open_sector_counts.get(cand_sector_bucket, 0) + 1
 
         entry_event: dict[str, Any] = {
             "ticker": exec_tk,

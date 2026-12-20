@@ -33,18 +33,27 @@ Execution & risk rules (zero tuned thresholds):
     `TTM OCF > 0`, `Total Assets > 0`.
   - Equal-weight cross-sectional percentile rank across the 3 pillars (1/3 each;
     averages available finite pillars for newer listings).
-  - Up to 15 equal-weight positions (`6.67%` each), residual cash swept into
-    `SPY` (overridable via `CASH_SWEEP_TICKER`).
+  - Positive time-series momentum entry gate (`mom_12_1 > 0.0`, when available)
+    to avoid buying falling knives or flat dead-money stocks.
+  - Up to 15 equal-weight positions (`6.67%` each), capped at 3 positions per
+    normalized sector (20% max sector weight) to prevent single-theme crowding;
+    residual cash swept into `SPY` (overridable via `CASH_SWEEP_TICKER`).
   - No price stop-losses (`initial_stop = 0.0`) and no arbitrary concentration
     trim. Exits immediately on a filing sign-gate failure or excluded sector;
     after 1 full year (`>= 252` bars), exits if both revenue and operating
-    income contract YoY, or on each annual holding anniversary (`252, 504, ...`
-    bars) if:
+    income contract YoY. On each **quarterly** review (`63` bars, aligned with
+    SEC 10-Q filings), exits if:
       (a) industry-adjusted profitability falls below the S&P 500 median
           (`prof_pct < 50.0`), OR
-      (b) after 2 full years held (`>= 504` bars), trailing 2-year return
-          underperformed `SPY` (`rel_ret_2y_vs_spy < 0.0`) — evicting multi-year
-          dead money without daily whipsaw.
+      (b) held `>= 1 year` (`252` bars) with negative trailing 12m return AND
+          12m lag vs `SPY` worse than the position's exact 25% Israeli exit-tax
+          hurdle (`ret_12m < 0.0` and `rel_ret_1y_vs_spy < -tax_hurdle`), OR
+      (c) held `>= 2 years` (`504` bars) with trailing 2y return lagging `SPY`
+          by more than its exact 25% exit-tax hurdle
+          (`rel_ret_2y_vs_spy < -tax_hurdle`).
+    For flat/losing positions, `tax_hurdle = 0%` (dead money exits promptly);
+    for large embedded winners, `tax_hurdle = 0.25 * gain / (1 + gain)` prevents
+    tax-churning temporary dips while still evicting chronic stagnation.
 """
 
 from __future__ import annotations
@@ -84,9 +93,13 @@ EXCLUDED_SECTORS = frozenset({
 })
 EXCLUDED_SEC_SECTOR_FLAGS = frozenset({1, 2, 3})  # Financials, REITs, Regulated Utilities
 ANNUAL_REVIEW_BARS = 252
+RANK_REVIEW_BARS = 63  # Quarterly (aligned with SEC 10-Q cycle)
+DEAD_MONEY_1Y_BARS = 252
 DEAD_MONEY_LOOKBACK_BARS = 504  # 2 trading years
 MOM_LONG_BARS = 252
 MOM_SKIP_BARS = 21
+ISRAELI_TAX_RATE = 0.25
+MAX_POSITIONS_PER_SECTOR = 3  # 20% cap in a 15-stock portfolio
 
 
 @dataclass(frozen=True)
@@ -97,9 +110,11 @@ class ProfitabilityConfig(BaseStrategyConfig):
     min_price: float = 5.0
     min_dollar_vol: float = 3_000_000.0
     max_positions: int = 15
+    max_positions_per_sector: int = MAX_POSITIONS_PER_SECTOR
     max_total_exposure: float = 1.0
     cash_sweep_ticker: str | None = "SPY"
     annual_review_bars: int = ANNUAL_REVIEW_BARS
+    rank_review_bars: int = RANK_REVIEW_BARS
 
     @property
     def slot_budget(self) -> float:
@@ -276,26 +291,63 @@ def _sector_median_adjusted(
     return out
 
 
+def _exit_tax_hurdle_pct(pos: dict[str, Any]) -> float:
+    """
+    Exact fraction of current position value forfeited to the 25% Israeli
+    real capital gains tax if liquidated today (`0.0` for flat/losing positions,
+    approaching `0.25` only for very large unrealized gains).
+    """
+    entry_px = _finite_float(pos.get("entry_price"))
+    cur_px = _finite_float(pos.get("current_price"))
+    if not (math.isfinite(entry_px) and entry_px > 0.0 and math.isfinite(cur_px) and cur_px > 0.0):
+        return 0.0
+    gain = (cur_px / entry_px) - 1.0
+    if gain <= 0.0:
+        return 0.0
+    return ISRAELI_TAX_RATE * (gain / (1.0 + gain))
+
+
 def _compute_price_metrics(
     closes: np.ndarray,
     bar_idx: int,
     bench_close: pd.Series | None,
-) -> tuple[float, float]:
+) -> tuple[float, float, float, float]:
     """
     Strictly causal price metrics at `bar_idx`:
       - `mom_12_1`: classic Jegadeesh-Titman `Close[t-21] / Close[t-252] - 1`
+      - `ret_12m`: trailing 252-bar total return
+      - `rel_ret_1y_vs_spy`: trailing 252-bar return minus SPY trailing 252-bar return
       - `rel_ret_2y_vs_spy`: trailing 504-bar return minus SPY trailing 504-bar return
     """
     mom_12_1 = float("nan")
+    ret_12m = float("nan")
+    rel_1y = float("nan")
+    rel_2y = float("nan")
+
+    c_now = _finite_float(closes[bar_idx])
     if bar_idx >= MOM_LONG_BARS:
         c_lag = _finite_float(closes[bar_idx - MOM_LONG_BARS])
         c_skip = _finite_float(closes[bar_idx - MOM_SKIP_BARS])
         if math.isfinite(c_lag) and c_lag > 0.0 and math.isfinite(c_skip) and c_skip > 0.0:
             mom_12_1 = (c_skip / c_lag) - 1.0
+        if math.isfinite(c_now) and c_now > 0.0 and math.isfinite(c_lag) and c_lag > 0.0:
+            ret_12m = (c_now / c_lag) - 1.0
 
-    rel_2y = float("nan")
-    if bar_idx >= DEAD_MONEY_LOOKBACK_BARS and bench_close is not None and len(bench_close) > DEAD_MONEY_LOOKBACK_BARS:
-        c_now = _finite_float(closes[bar_idx])
+    if (
+        math.isfinite(ret_12m)
+        and bench_close is not None
+        and len(bench_close) > DEAD_MONEY_1Y_BARS
+    ):
+        b_now = _finite_float(bench_close.iloc[-1])
+        b_1y = _finite_float(bench_close.iloc[-1 - DEAD_MONEY_1Y_BARS])
+        if math.isfinite(b_now) and b_now > 0.0 and math.isfinite(b_1y) and b_1y > 0.0:
+            rel_1y = ret_12m - ((b_now / b_1y) - 1.0)
+
+    if (
+        bar_idx >= DEAD_MONEY_LOOKBACK_BARS
+        and bench_close is not None
+        and len(bench_close) > DEAD_MONEY_LOOKBACK_BARS
+    ):
         c_2y = _finite_float(closes[bar_idx - DEAD_MONEY_LOOKBACK_BARS])
         b_now = _finite_float(bench_close.iloc[-1])
         b_2y = _finite_float(bench_close.iloc[-1 - DEAD_MONEY_LOOKBACK_BARS])
@@ -306,7 +358,8 @@ def _compute_price_metrics(
             and math.isfinite(b_2y) and b_2y > 0.0
         ):
             rel_2y = ((c_now / c_2y) - 1.0) - ((b_now / b_2y) - 1.0)
-    return mom_12_1, rel_2y
+
+    return mom_12_1, ret_12m, rel_1y, rel_2y
 
 
 def compute_profitability_scores(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -365,8 +418,8 @@ class ProfitabilityStrategy(BaseStrategy):
     description = (
         "Industry-adjusted operating-asset profitability + classic 12-1 momentum on the "
         "point-in-time S&P 500: equal-weight rank of sector-median-adjusted GP/OA, OCF/OA, "
-        "and 12-1 month momentum. Annual review exits below-median profitability or 2-year "
-        "underperformers vs SPY; zero stops, zero concentration trims."
+        "and 12-1 month momentum, positive-momentum entry gate, max 3 positions per sector, "
+        "and quarterly tax-aware dead-money / rank-decay reviews."
     )
 
     def __init__(self) -> None:
@@ -391,9 +444,13 @@ class ProfitabilityStrategy(BaseStrategy):
             min_price=resolve_float_override("PROF_MIN_PRICE", 5.0, lo=1.0, hi=10_000.0),
             min_dollar_vol=resolve_float_override("PROF_MIN_DOLLAR_VOL", 3_000_000.0, lo=0.0, hi=1e12),
             max_positions=resolve_int_override("PROF_MAX_POSITIONS", 15, lo=1, hi=50),
+            max_positions_per_sector=resolve_int_override(
+                "PROF_MAX_PER_SECTOR", MAX_POSITIONS_PER_SECTOR, lo=0, hi=50
+            ),
             max_total_exposure=resolve_float_override("PROF_MAX_EXPOSURE", 1.0, lo=0.1, hi=1.0),
             cash_sweep_ticker=sweep,
             annual_review_bars=resolve_int_override("PROF_ANNUAL_REVIEW_BARS", ANNUAL_REVIEW_BARS, lo=20, hi=2_000),
+            rank_review_bars=resolve_int_override("PROF_RANK_REVIEW_BARS", RANK_REVIEW_BARS, lo=20, hi=2_000),
             max_tickers=max_tickers,
         )
 
@@ -416,6 +473,9 @@ class ProfitabilityStrategy(BaseStrategy):
 
     def max_positions(self, cfg: Any) -> int:
         return int(getattr(cfg, "max_positions", 15))
+
+    def max_positions_per_sector(self, cfg: Any) -> int:
+        return int(getattr(cfg, "max_positions_per_sector", MAX_POSITIONS_PER_SECTOR))
 
     def max_total_exposure(self, cfg: Any) -> float:
         return float(getattr(cfg, "max_total_exposure", 1.0))
@@ -447,6 +507,17 @@ class ProfitabilityStrategy(BaseStrategy):
     ) -> list[dict[str, Any]]:
         return compute_profitability_scores(candidates)
 
+    def accept_candidate(
+        self,
+        cand: dict[str, Any],
+        cfg: Any,
+    ) -> tuple[bool, str]:
+        """Require positive 12-1 time-series momentum on new entries (when history allows)."""
+        mom = _finite_float(cand.get("mom_12_1"))
+        if math.isfinite(mom) and mom <= 0.0:
+            return False, f"non-positive 12-1 momentum ({mom * 100:+.1f}%)"
+        return True, ""
+
     def _build_entry_candidate(
         self,
         ticker: str,
@@ -458,6 +529,8 @@ class ProfitabilityStrategy(BaseStrategy):
         sector: str,
         sector_rs_pct: float | None,
         mom_12_1: float = float("nan"),
+        ret_12m: float = float("nan"),
+        rel_ret_1y_vs_spy: float = float("nan"),
         rel_ret_2y_vs_spy: float = float("nan"),
     ) -> dict[str, Any] | None:
         tk = str(ticker or "").upper().strip().replace(".", "-")
@@ -494,6 +567,8 @@ class ProfitabilityStrategy(BaseStrategy):
             "gross_profitability": sc["gross_profitability"],
             "cash_profitability": sc["cash_profitability"],
             "mom_12_1": float(mom_12_1),
+            "ret_12m": float(ret_12m),
+            "rel_ret_1y_vs_spy": float(rel_ret_1y_vs_spy),
             "rel_ret_2y_vs_spy": float(rel_ret_2y_vs_spy),
             "filed_d": int(snap.get("filed_d", as_of_d)),
         }
@@ -534,7 +609,7 @@ class ProfitabilityStrategy(BaseStrategy):
         if dvol < self.min_dollar_vol(cfg):
             return {"date": None}
 
-        mom_12_1, rel_2y = _compute_price_metrics(closes, len(closes) - 1, bench_close)
+        mom_12_1, ret_12m, rel_1y, rel_2y = _compute_price_metrics(closes, len(closes) - 1, bench_close)
         dates_d = series_to_day_i64(work["Date"])
         as_of_d = int(to_day_i64(as_of_day))
         session_str = day_i64_to_str(int(dates_d[-1]))
@@ -549,6 +624,8 @@ class ProfitabilityStrategy(BaseStrategy):
             sector=sector,
             sector_rs_pct=sector_rs_pct,
             mom_12_1=mom_12_1,
+            ret_12m=ret_12m,
+            rel_ret_1y_vs_spy=rel_1y,
             rel_ret_2y_vs_spy=rel_2y,
         )
         return cand if cand is not None else {"date": None}
@@ -580,7 +657,7 @@ class ProfitabilityStrategy(BaseStrategy):
         if dvol < self.min_dollar_vol(cfg):
             return None
 
-        mom_12_1, rel_2y = _compute_price_metrics(closes, bar_idx, bench_close)
+        mom_12_1, ret_12m, rel_1y, rel_2y = _compute_price_metrics(closes, bar_idx, bench_close)
         as_of_d = int(precomp["dates_d"][bar_idx])
         session_str = day_i64_to_str(as_of_d)
         return self._build_entry_candidate(
@@ -593,6 +670,8 @@ class ProfitabilityStrategy(BaseStrategy):
             sector=sector,
             sector_rs_pct=sector_rs_pct,
             mom_12_1=mom_12_1,
+            ret_12m=ret_12m,
+            rel_ret_1y_vs_spy=rel_1y,
             rel_ret_2y_vs_spy=rel_2y,
         )
 
@@ -613,7 +692,7 @@ class ProfitabilityStrategy(BaseStrategy):
         open_positions: list[dict[str, Any]],
         cfg: Any,
     ) -> list[str]:
-        review_bars = int(getattr(cfg, "annual_review_bars", ANNUAL_REVIEW_BARS))
+        review_bars = int(getattr(cfg, "rank_review_bars", RANK_REVIEW_BARS))
         due: list[str] = []
         for pos in open_positions:
             if pos.get("is_cash_sweep"):
@@ -653,9 +732,31 @@ class ProfitabilityStrategy(BaseStrategy):
                 exits[tk] = f"PROF_RANK_DECAY (prof_pct={prof_pct:.1f}<50)"
                 continue
             bars_held = int(pos.get("bars_held", 0))
+            tax_hurdle = _exit_tax_hurdle_pct(pos)
+            ret_12m = _finite_float(rec.get("ret_12m"))
+            rel_1y = _finite_float(rec.get("rel_ret_1y_vs_spy"))
+            if (
+                bars_held >= DEAD_MONEY_1Y_BARS
+                and math.isfinite(ret_12m)
+                and ret_12m < 0.0
+                and math.isfinite(rel_1y)
+                and rel_1y < -tax_hurdle
+            ):
+                exits[tk] = (
+                    f"PROF_1Y_DEAD_MONEY (ret12m={ret_12m * 100:+.1f}%, "
+                    f"vsSPY={rel_1y * 100:+.1f}%, tax_hurdle={tax_hurdle * 100:.1f}%)"
+                )
+                continue
             rel_2y = _finite_float(rec.get("rel_ret_2y_vs_spy"))
-            if bars_held >= DEAD_MONEY_LOOKBACK_BARS and math.isfinite(rel_2y) and rel_2y < 0.0:
-                exits[tk] = f"PROF_2Y_LAGGARD_VS_SPY ({rel_2y * 100:+.1f}%)"
+            if (
+                bars_held >= DEAD_MONEY_LOOKBACK_BARS
+                and math.isfinite(rel_2y)
+                and rel_2y < -tax_hurdle
+            ):
+                exits[tk] = (
+                    f"PROF_2Y_LAGGARD_VS_SPY (vsSPY={rel_2y * 100:+.1f}%, "
+                    f"tax_hurdle={tax_hurdle * 100:.1f}%)"
+                )
         return exits, reviewed
 
     def manage_position(
