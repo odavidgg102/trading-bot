@@ -1,0 +1,104 @@
+name: Run Strategies (Separate Accounts)
+
+on:
+  schedule:
+    - cron: '30 23 * * *'
+      timezone: 'Asia/Jerusalem'
+  workflow_dispatch:
+    inputs:
+      strategy:
+        description: 'Strategy name or comma-separated list (leave blank to run all registered strategies together)'
+        required: false
+        default: ''
+      as_of_date:
+        description: 'Test mode single date (YYYY-MM-DD)'
+        required: false
+        default: ''
+      sim_start:
+        description: 'Test mode simulation start (YYYY-MM-DD)'
+        required: false
+        default: ''
+      sim_end:
+        description: 'Test mode simulation end (YYYY-MM-DD)'
+        required: false
+        default: ''
+      dry_run:
+        description: 'Skip Telegram delivery & avoid overwriting live state'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  run-strategies:
+    runs-on: ubuntu-latest
+    env:
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: bot/requirements.txt
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r bot/requirements.txt
+
+      - name: Run strategies on their respective timeframes (separate accounts)
+        env:
+          CASH_SWEEP_TICKER: QQQ
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          BOT_STRATEGY: ${{ github.event.inputs.strategy }}
+          AS_OF_DATE: ${{ github.event.inputs.as_of_date }}
+          SIM_START: ${{ github.event.inputs.sim_start }}
+          SIM_END: ${{ github.event.inputs.sim_end }}
+        run: |
+          args=()
+          if [ -n "${BOT_STRATEGY}" ]; then
+            args+=(--strategy "${BOT_STRATEGY}")
+          else
+            args+=(--all)
+          fi
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            args+=(--enforce-israel-schedule)
+          fi
+          if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then
+            args+=(--dry-run)
+          fi
+          python bot/portfolio_bot.py "${args[@]}"
+
+      - name: Upload test output artifacts
+        if: github.event.inputs.as_of_date != '' || github.event.inputs.sim_start != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: strategy-test-portfolio-states
+          path: data/accounts/**/test_*.json
+          if-no-files-found: ignore
+
+      - name: Commit live portfolio states
+        if: >-
+          github.event.inputs.dry_run != true &&
+          github.event.inputs.dry_run != 'true' &&
+          github.event.inputs.as_of_date == '' &&
+          github.event.inputs.sim_start == '' &&
+          github.event.inputs.sim_end == ''
+        run: |
+          if [ -d data/accounts ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add data/accounts/
+            if ! git diff --staged --quiet; then
+              git commit -m "chore: update strategy accounts [skip ci]"
+              git push
+            fi
+          fi
