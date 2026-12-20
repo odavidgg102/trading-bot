@@ -618,9 +618,24 @@ class QualityValueStrategy(BaseStrategy):
         tk = str(pos.get("ticker") or "").upper().strip().replace(".", "-")
         sector = str(pos.get("sector") or "")
         bars_held = int(pos.get("bars_held", 0))
-        close_now = float(pos.get("current_price", 0.0))
-        if bars_df is not None and not bars_df.empty:
-            close_now = float(bars_df["Close"].iloc[-1])
+        as_of_d = int(to_day_i64(as_of_day))
+        close_now = _finite_float(pos.get("current_price", 0.0))
+        if precomputed is not None and "dates_d" in precomputed and "arrays" in precomputed:
+            dates_d = precomputed["dates_d"]
+            bar_idx = int(np.searchsorted(dates_d, as_of_d, side="right")) - 1
+            if bar_idx >= 0:
+                px_arr = _finite_float(precomputed["arrays"]["close"][bar_idx])
+                if math.isfinite(px_arr) and px_arr > 0.0:
+                    close_now = px_arr
+        elif not (math.isfinite(close_now) and close_now > 0.0) and bars_df is not None and not bars_df.empty:
+            if "Date" in bars_df.columns:
+                sub = bars_df[series_to_day_i64(bars_df["Date"]) <= as_of_d]
+                if not sub.empty:
+                    close_now = _finite_float(sub["Close"].iloc[-1])
+            else:
+                close_now = _finite_float(bars_df["Close"].iloc[-1])
+        if not math.isfinite(close_now):
+            close_now = 0.0
 
         # 1) Concentration trim back to equal-weight slot budget
         slot_budget = float(getattr(cfg, "slot_budget", 1.0 / max(1, self.max_positions(cfg))))
@@ -642,7 +657,6 @@ class QualityValueStrategy(BaseStrategy):
         tl = self._get_timeline(tk)
         if tl is None:
             return None
-        as_of_d = int(to_day_i64(as_of_day))
         snap = tl.as_of(as_of_d)
         if snap is None:
             return None
@@ -651,7 +665,9 @@ class QualityValueStrategy(BaseStrategy):
         if filed_d <= prev_filed_d:
             return None
 
-        sc = score_quality_value(snap, close_now, sector=sector, cfg=cfg)
+        split_events = (precomputed.get("split_events") if precomputed is not None else None) or []
+        mult = split_mult_after(split_events, filed_d)
+        sc = score_quality_value(snap, close_now, sector=sector, cfg=cfg, share_split_mult=mult)
         if not sc["hold_ok"]:
             return {"exit": True, "exit_reason": sc["exit_reason"]}
 

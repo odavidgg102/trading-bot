@@ -788,7 +788,9 @@ def _lookup_bar_at_date(
             v20 = arrays["volume"][max(0, bar_idx - 19):bar_idx + 1]
             dv20 = float(np.mean(c20 * v20)) if len(c20) > 0 else 0.0
             if np.isfinite(close_px) and close_px > 0:
-                return open_px, low_px, close_px, vol_px, dv20, precomp.get("work"), precomp
+                work_df = precomp.get("work")
+                causal_work = work_df.iloc[:bar_idx + 1] if isinstance(work_df, pd.DataFrame) else work_df
+                return open_px, low_px, close_px, vol_px, dv20, causal_work, precomp
         return None
 
     src_df: pd.DataFrame | None = None
@@ -1832,11 +1834,16 @@ def step_portfolio_session(
             )
             cash = round(cash + got, 2)
             redeemed_sweep_this_session = True
+            min_lot_notional = (
+                max(100.0, min(MIN_POSITION_NOTIONAL, current_equity * float(notional_pct) * 0.5))
+                if notional_pct is not None
+                else MIN_POSITION_NOTIONAL
+            )
             while shares > 0 and (shares * fill_price + calc_commission(shares)) > cash + 1e-6:
                 shares -= 1
-            entry_comm = calc_commission(shares) if shares > 0 else 0.0
-            if shares <= 0:
+            if shares <= 0 or (shares * fill_price) < min_lot_notional:
                 continue
+            entry_comm = calc_commission(shares)
 
         stock_invested += shares * fill_price
         cash = round(cash - (shares * fill_price + entry_comm), 2)

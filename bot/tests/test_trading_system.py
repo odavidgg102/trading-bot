@@ -1784,5 +1784,77 @@ def test_quality_value_gates_ranking_splits_exits_and_trim():
     assert "QV_CONCENTRATION_TRIM" in trim_res["trim_reason"]
 
 
+def test_backtest_lookup_and_quality_value_manage_position_are_strictly_causal():
+    """Future prices later in precomputed history must never leak into _lookup_bar_at_date or trigger premature trims."""
+    from portfolio_bot import _lookup_bar_at_date
+    from strategies.quality_value import QualityValueStrategy
+    from time_utils import to_day_i64
+
+    dates = pd.bdate_range("2024-01-02", periods=30)
+    closes = [100.0] * 15 + [1000.0] * 15  # 10x future jump after session 15
+    df = pd.DataFrame({
+        "Date": dates,
+        "Open": closes,
+        "High": [c * 1.01 for c in closes],
+        "Low": [c * 0.99 for c in closes],
+        "Close": closes,
+        "Volume": [2_000_000.0] * 30,
+    })
+    df.attrs["ticker"] = "GWW"
+
+    strat = QualityValueStrategy()
+    cfg = strat.prepare_config()
+    precomp = strat.precompute_history(df, dates[-1], cfg)
+    assert precomp is not None
+
+    as_of = dates[9]  # price is $100 on this day, $1000 at end of full history
+    as_of_d = to_day_i64(as_of)
+    hit = _lookup_bar_at_date(
+        ticker="GWW",
+        session_date=as_of,
+        session_day_i64=as_of_d,
+        raw_market_data=None,
+        precomputed_universe={"GWW": precomp},
+        qqq_bars=None,
+        strategy=strat,
+        cfg=cfg,
+        is_backtest=True,
+    )
+    assert hit is not None
+    causal_bars = hit[5]
+    assert causal_bars is not None
+    assert len(causal_bars) == 10
+    assert float(causal_bars["Close"].iloc[-1]) == pytest.approx(100.0)
+
+    # Even if an unsliced DataFrame is passed directly, manage_position must use causal price ($100, 6.6% weight)
+    pos = {
+        "ticker": "GWW",
+        "sector": "Industrials",
+        "shares": 66,
+        "current_price": 100.0,
+        "bars_held": 10,
+        "last_checked_filed_d": -1,
+    }
+    res_with_precomp = strat.manage_position(
+        pos=pos,
+        bars_df=df,  # deliberately unsliced (ends at $1000)
+        as_of_day=as_of,
+        cfg=cfg,
+        precomputed=precomp,
+        portfolio_equity=100_000.0,
+    )
+    assert res_with_precomp is None or "trim_pct" not in res_with_precomp
+
+    res_no_precomp = strat.manage_position(
+        pos=pos,
+        bars_df=df,  # deliberately unsliced (ends at $1000)
+        as_of_day=as_of,
+        cfg=cfg,
+        precomputed=None,
+        portfolio_equity=100_000.0,
+    )
+    assert res_no_precomp is None or "trim_pct" not in res_no_precomp
+
+
 
 
