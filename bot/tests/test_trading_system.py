@@ -1778,24 +1778,29 @@ def test_profitability_gates_ranking_and_tax_deferred_exits():
     assert due == ["KEEP", "DECAY"]
     exits, reviewed = strat.select_rank_decay_exits(
         [
-            {"ticker": "KEEP", "bars_held": 504},
-            {"ticker": "DECAY", "bars_held": 252},
-            {"ticker": "DEAD_MONEY", "bars_held": 504},
-            {"ticker": "EARLY_LAG", "bars_held": 252},
-            {"ticker": "HALTED", "bars_held": 504},
+            {"ticker": "KEEP", "bars_held": 504, "entry_price": 100.0, "current_price": 140.0},
+            {"ticker": "DECAY", "bars_held": 252, "entry_price": 100.0, "current_price": 110.0},
+            {"ticker": "DEAD_MONEY", "bars_held": 504, "entry_price": 100.0, "current_price": 95.0},
+            {"ticker": "WINNER_PAUSE", "bars_held": 504, "entry_price": 100.0, "current_price": 500.0},  # 20% tax hurdle
+            {"ticker": "STALE_WINNER", "bars_held": 504, "entry_price": 100.0, "current_price": 500.0},  # 20% tax hurdle
+            {"ticker": "EARLY_LAG", "bars_held": 252, "entry_price": 100.0, "current_price": 90.0},
+            {"ticker": "HALTED", "bars_held": 504, "entry_price": 100.0, "current_price": 90.0},
         ],
         [
             {"ticker": "KEEP", "prof_pct": 65.0, "conviction": 40.0, "rel_ret_2y_vs_spy": 0.12},
             {"ticker": "DECAY", "prof_pct": 42.0, "conviction": 70.0, "rel_ret_2y_vs_spy": 0.15},
             {"ticker": "DEAD_MONEY", "prof_pct": 90.0, "conviction": 65.0, "rel_ret_2y_vs_spy": -0.18},
+            {"ticker": "WINNER_PAUSE", "prof_pct": 90.0, "conviction": 65.0, "rel_ret_2y_vs_spy": -0.12},
+            {"ticker": "STALE_WINNER", "prof_pct": 90.0, "conviction": 65.0, "rel_ret_2y_vs_spy": -0.25},
             {"ticker": "EARLY_LAG", "prof_pct": 85.0, "conviction": 60.0, "rel_ret_2y_vs_spy": -0.10},
         ],
         cfg,
     )
-    assert reviewed == {"KEEP", "DECAY", "DEAD_MONEY", "EARLY_LAG"}
-    assert "KEEP" not in exits and "EARLY_LAG" not in exits and "HALTED" not in exits
+    assert reviewed == {"KEEP", "DECAY", "DEAD_MONEY", "WINNER_PAUSE", "STALE_WINNER", "EARLY_LAG"}
+    assert "KEEP" not in exits and "WINNER_PAUSE" not in exits and "EARLY_LAG" not in exits and "HALTED" not in exits
     assert "PROF_RANK_DECAY" in exits["DECAY"]
     assert "PROF_2Y_LAGGARD_VS_SPY" in exits["DEAD_MONEY"]
+    assert "PROF_2Y_LAGGARD_VS_SPY" in exits["STALE_WINNER"]
 
 
 def test_backtest_lookup_and_profitability_manage_position_are_strictly_causal():

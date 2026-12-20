@@ -43,8 +43,9 @@ Execution & risk rules (zero tuned thresholds):
       (a) industry-adjusted profitability falls below the S&P 500 median
           (`prof_pct < 50.0`), OR
       (b) after 2 full years held (`>= 504` bars), trailing 2-year return
-          underperformed `SPY` (`rel_ret_2y_vs_spy < 0.0`) — evicting multi-year
-          dead money without daily whipsaw.
+          underperformed `SPY` by more than its exact 25% Israeli exit-tax
+          hurdle (`rel_ret_2y_vs_spy < -tax_hurdle`, where `tax_hurdle = 0`
+          for flat/losing positions and `0.25 * gain / (1 + gain)` for winners).
 """
 
 from __future__ import annotations
@@ -87,6 +88,7 @@ ANNUAL_REVIEW_BARS = 252
 DEAD_MONEY_LOOKBACK_BARS = 504  # 2 trading years
 MOM_LONG_BARS = 252
 MOM_SKIP_BARS = 21
+ISRAELI_TAX_RATE = 0.25
 
 
 @dataclass(frozen=True)
@@ -274,6 +276,22 @@ def _sector_median_adjusted(
             ref = sec_meds.get(s, global_med)
             out.append(v - ref)
     return out
+
+
+def _exit_tax_hurdle_pct(pos: dict[str, Any]) -> float:
+    """
+    Exact fraction of current position value forfeited to the 25% Israeli
+    real capital gains tax if liquidated today (`0.0` for flat/losing positions,
+    approaching `0.25` only for very large unrealized gains).
+    """
+    entry_px = _finite_float(pos.get("entry_price"))
+    cur_px = _finite_float(pos.get("current_price"))
+    if not (math.isfinite(entry_px) and entry_px > 0.0 and math.isfinite(cur_px) and cur_px > 0.0):
+        return 0.0
+    gain = (cur_px / entry_px) - 1.0
+    if gain <= 0.0:
+        return 0.0
+    return ISRAELI_TAX_RATE * (gain / (1.0 + gain))
 
 
 def _compute_price_metrics(
@@ -654,8 +672,12 @@ class ProfitabilityStrategy(BaseStrategy):
                 continue
             bars_held = int(pos.get("bars_held", 0))
             rel_2y = _finite_float(rec.get("rel_ret_2y_vs_spy"))
-            if bars_held >= DEAD_MONEY_LOOKBACK_BARS and math.isfinite(rel_2y) and rel_2y < 0.0:
-                exits[tk] = f"PROF_2Y_LAGGARD_VS_SPY ({rel_2y * 100:+.1f}%)"
+            tax_hurdle = _exit_tax_hurdle_pct(pos)
+            if bars_held >= DEAD_MONEY_LOOKBACK_BARS and math.isfinite(rel_2y) and rel_2y < -tax_hurdle:
+                exits[tk] = (
+                    f"PROF_2Y_LAGGARD_VS_SPY (vsSPY={rel_2y * 100:+.1f}%, "
+                    f"tax_hurdle={tax_hurdle * 100:.1f}%)"
+                )
         return exits, reviewed
 
     def manage_position(
