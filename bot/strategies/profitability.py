@@ -49,7 +49,9 @@ Execution & risk rules (zero tuned thresholds):
   - No price stop-losses (`initial_stop = 0.0`) and no arbitrary concentration
     trim. Exits immediately on a filing sign-gate failure or excluded sector;
     after 1 full year (`>= 252` bars), exits if both revenue and operating
-    income contract YoY.
+    income contract YoY, or on each annual holding anniversary (`252, 504, ...`
+    bars) if industry-adjusted profitability drops below the S&P 500 median
+    (`conviction < 50.0`).
 """
 
 from __future__ import annotations
@@ -552,8 +554,54 @@ class ProfitabilityStrategy(BaseStrategy):
             "gross_profitability": round(gp, 4) if math.isfinite(gp) else None,
             "cash_profitability": round(ocf, 4) if math.isfinite(ocf) else None,
             "last_checked_filed_d": int(cand.get("filed_d", -1)),
+            "last_rank_review_bars": 0,
         })
         return fields
+
+    def positions_needing_rank_review(
+        self,
+        open_positions: list[dict[str, Any]],
+        cfg: Any,
+    ) -> list[str]:
+        review_bars = int(getattr(cfg, "annual_review_bars", ANNUAL_REVIEW_BARS))
+        due: list[str] = []
+        for pos in open_positions:
+            if pos.get("is_cash_sweep"):
+                continue
+            bars_held = int(pos.get("bars_held", 0))
+            last_rev = int(pos.get("last_rank_review_bars", 0))
+            if bars_held >= review_bars and (bars_held - last_rev) >= review_bars:
+                tk = str(pos.get("ticker") or "").upper().strip()
+                if tk:
+                    due.append(tk)
+        return due
+
+    def select_rank_decay_exits(
+        self,
+        due_positions: list[dict[str, Any]],
+        ranked_universe: list[dict[str, Any]],
+        cfg: Any,
+    ) -> tuple[dict[str, str], set[str]]:
+        if not due_positions or not ranked_universe:
+            return {}, set()
+        ranked_by_tk = {
+            str(c.get("ticker") or "").upper().strip(): c
+            for c in ranked_universe
+            if str(c.get("ticker") or "").strip()
+        }
+        exits: dict[str, str] = {}
+        reviewed: set[str] = set()
+        for pos in due_positions:
+            tk = str(pos.get("ticker") or "").upper().strip()
+            rec = ranked_by_tk.get(tk)
+            if rec is None:
+                # Skip on a single-day halt/data gap; retry next trading session
+                continue
+            reviewed.add(tk)
+            conv = _finite_float(rec.get("conviction"))
+            if math.isfinite(conv) and conv < 50.0:
+                exits[tk] = f"PROF_RANK_DECAY (pct={conv:.1f}<50)"
+        return exits, reviewed
 
     def manage_position(
         self,

@@ -482,3 +482,29 @@ class BaseStrategy(ABC):
           - `{"exit": True, "exit_reason": str}`: trigger a discretionary close-of-bar exit.
         """
         return None
+
+    def positions_needing_rank_review(
+        self,
+        open_positions: list[dict[str, Any]],
+        cfg: Any,
+    ) -> list[str]:
+        """
+        Optional hook returning tickers of open positions due for cross-sectional
+        rank-decay review on this session. Empty list by default (zero extra scan cost).
+        """
+        return []
+
+    def select_rank_decay_exits(
+        self,
+        due_positions: list[dict[str, Any]],
+        ranked_universe: list[dict[str, Any]],
+        cfg: Any,
+    ) -> tuple[dict[str, str], set[str]]:
+        """
+        Optional cross-sectional exit hook called when `positions_needing_rank_review()`
+        is non-empty. Receives the full ranked qualifying universe (including held peers).
+        Returns `(exits_by_ticker, reviewed_tickers)` where `reviewed_tickers` marks
+        positions successfully evaluated this session.
+        """
+        return {}, set()
+

@@ -1764,6 +1764,30 @@ def test_profitability_gates_ranking_and_tax_deferred_exits():
     assert exit_brk is not None and exit_brk.get("exit") is True
     assert exit_brk["exit_reason"] == "PROF_NON_POSITIVE_OCF"
 
+    # Annual median rank-decay review hooks (no timer forced sale of strong winners)
+    due = strat.positions_needing_rank_review(
+        [
+            {"ticker": "NEW", "bars_held": 100, "last_rank_review_bars": 0},
+            {"ticker": "JUST_CHECKED", "bars_held": 300, "last_rank_review_bars": 252},
+            {"ticker": "KEEP", "bars_held": 252, "last_rank_review_bars": 0},
+            {"ticker": "DECAY", "bars_held": 504, "last_rank_review_bars": 252},
+            {"ticker": "SPY", "is_cash_sweep": True, "bars_held": 504, "last_rank_review_bars": 0},
+        ],
+        cfg,
+    )
+    assert due == ["KEEP", "DECAY"]
+    exits, reviewed = strat.select_rank_decay_exits(
+        [{"ticker": "KEEP"}, {"ticker": "DECAY"}, {"ticker": "HALTED"}],
+        [
+            {"ticker": "KEEP", "conviction": 65.0},
+            {"ticker": "DECAY", "conviction": 42.0},
+        ],
+        cfg,
+    )
+    assert reviewed == {"KEEP", "DECAY"}
+    assert "KEEP" not in exits and "HALTED" not in exits
+    assert "PROF_RANK_DECAY" in exits["DECAY"]
+
 
 def test_backtest_lookup_and_profitability_manage_position_are_strictly_causal():
     """Future prices later in precomputed history must never leak out of _lookup_bar_at_date."""

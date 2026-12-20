@@ -1532,7 +1532,14 @@ def step_portfolio_session(
             held_tickers.add(str(p["underlying_ticker"]))
     candidates: list[dict[str, Any]] = []
 
-    skip_scan_when_full = bool(is_backtest and not log_verbose and stock_open_count >= max_positions)
+    due_rank_tickers = {
+        str(tk).upper().strip()
+        for tk in strategy.positions_needing_rank_review(open_positions, cfg)
+        if str(tk).strip()
+    }
+    skip_scan_when_full = bool(
+        is_backtest and not log_verbose and stock_open_count >= max_positions and not due_rank_tickers
+    )
     if allow_new_entries and not skip_scan_when_full:
         scan_t0 = time.monotonic()
         total_scan_pool = len(precomputed_universe) if precomputed_universe is not None else len(raw_market_data)
@@ -1541,7 +1548,7 @@ def step_portfolio_session(
         if precomputed_universe is not None:
             if not cfg.is_weekly and breakouts_by_day is not None and not has_unindexed_breakouts:
                 for tk, bar_idx in breakouts_by_day.get(session_day_i64, []):
-                    if tk in held_tickers:
+                    if tk in held_tickers and not due_rank_tickers:
                         continue
                     if eligible_scan_tickers is not None and tk not in eligible_scan_tickers:
                         continue
@@ -1572,7 +1579,7 @@ def step_portfolio_session(
                     else (breakout_tickers if breakout_tickers is not None else list(precomputed_universe.keys()))
                 )
                 for tk in scan_list:
-                    if tk in held_tickers:
+                    if tk in held_tickers and not due_rank_tickers:
                         continue
                     if eligible_scan_tickers is not None and tk not in eligible_scan_tickers:
                         continue
@@ -1614,7 +1621,7 @@ def step_portfolio_session(
             eligible_items = [
                 (tk, raw_df)
                 for tk, raw_df in raw_market_data.items()
-                if tk not in held_tickers
+                if (due_rank_tickers or tk not in held_tickers)
                 and (eligible_scan_tickers is None or tk in eligible_scan_tickers)
                 and raw_df is not None
                 and not raw_df.empty
@@ -1712,6 +1719,68 @@ def step_portfolio_session(
 
         # Deterministic strategy sort (best candidate first; supports cross-sectional ranking)
         candidates = strategy.rank_candidates(candidates)
+
+        if due_rank_tickers:
+            due_positions = [
+                p for p in open_positions
+                if not _is_cash_sweep_pos(p) and str(p.get("ticker", "")).upper().strip() in due_rank_tickers
+            ]
+            decay_exits, reviewed_tks = strategy.select_rank_decay_exits(due_positions, candidates, cfg)
+            exited_by_decay: set[str] = set()
+            if reviewed_tks or decay_exits:
+                kept_after_review: list[dict[str, Any]] = []
+                slip_d = SLIPPAGE_BPS / 10_000.0
+                for pos in open_positions:
+                    tk_p = str(pos.get("ticker", "")).upper().strip()
+                    if not _is_cash_sweep_pos(pos) and tk_p in reviewed_tks:
+                        pos["last_rank_review_bars"] = int(pos.get("bars_held", 0))
+                    if not _is_cash_sweep_pos(pos) and tk_p in decay_exits:
+                        bar_info = _lookup_bar_at_date(
+                            ticker=tk_p,
+                            session_date=session_date,
+                            session_day_i64=session_day_i64,
+                            raw_market_data=raw_market_data,
+                            precomputed_universe=precomputed_universe,
+                            qqq_bars=qqq_bars,
+                            strategy=strategy,
+                            cfg=cfg,
+                            bars_pre_finalized=bars_pre_finalized,
+                            is_backtest=is_backtest,
+                        )
+                        if bar_info is not None and bar_info[3] > 0:
+                            exit_fill = round(max(0.01, bar_info[2] * (1.0 - slip_d)), 4)
+                            exit_reason = str(decay_exits[tk_p] or "RANK_DECAY_EXIT")
+                            trade_rec, cash_delta = _close_position_record(
+                                pos=pos,
+                                exit_fill=exit_fill,
+                                exit_reason=exit_reason,
+                                session_date=session_date,
+                                session_fx=session_fx,
+                                tax_ledger=tax_ledger,
+                                bars_held_override=int(pos.get("bars_held", 0)),
+                            )
+                            cash = round(cash + cash_delta, 2)
+                            closed_trades.append(trade_rec)
+                            new_exits.append(trade_rec)
+                            exited_by_decay.add(tk_p)
+                            held_tickers.discard(str(pos["ticker"]))
+                            if pos.get("underlying_ticker"):
+                                held_tickers.discard(str(pos["underlying_ticker"]))
+                            stock_open_count = max(0, stock_open_count - 1)
+                            _log(
+                                "trade",
+                                f"{session_str} EXIT {tk_p} ({exit_reason}) {trade_rec['shares']}sh @ ${exit_fill:.2f} | "
+                                f"net=${trade_rec['net_usd_gain']:+,.2f} ({trade_rec['r_multiple']:+.2f}R) | "
+                                f"tax=${trade_rec['tax_delta_usd']:+,.2f} (₪{trade_rec['tax_delta_ils']:+,.2f})",
+                            )
+                            continue
+                    kept_after_review.append(pos)
+                open_positions = kept_after_review
+            candidates = [
+                c for c in candidates
+                if str(c.get("ticker", "")) not in held_tickers
+                and str(c.get("ticker", "")).upper().strip() not in exited_by_decay
+            ]
 
         if log_verbose:
             _log(
