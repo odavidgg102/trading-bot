@@ -337,7 +337,6 @@ class ProfitabilityStrategy(BaseStrategy):
     def rank_candidates(
         self,
         candidates: list[dict[str, Any]],
-        cfg: Any,
     ) -> list[dict[str, Any]]:
         return compute_profitability_scores(candidates)
 
