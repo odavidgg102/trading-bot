@@ -6,11 +6,11 @@ This folder (`bot/`), together with `.github/workflows/` and `data/`, is complet
 
 Parsimonious, peer-reviewed, zero-magic-threshold fundamental stock-picking strategy on the point-in-time S&P 500 (`universe_scope = "sp500"`), indexed strictly by SEC EDGAR XBRL `filed` dates (`filed <= session_date`):
 
-1. **Gross Profitability** (*Novy-Marx, 2013; Novy-Marx & Medhat, 2025 NBER*): `TTM Gross Profit / Operating Assets`.
-2. **Cash Operating Profitability** (*Ball, Gerakos, Linnainmaa & Nikolaev, 2016 JFE*): `TTM Operating Cash Flow / Operating Assets`.
+1. **Gross Profitability** (*Novy-Marx, 2013; Novy-Marx & Medhat, 2025 NBER*): `TTM Gross Profit / Operating Assets` (sector-median adjusted).
+2. **Cash Operating Profitability** (*Ball, Gerakos, Linnainmaa & Nikolaev, 2016 JFE*): `TTM Operating Cash Flow / Operating Assets` (sector-median adjusted).
 3. **Classic `12-1` Month Momentum** (*Jegadeesh & Titman, 1993; Asness et al., 2013*): `Close[t-21] / Close[t-252] - 1`.
 
-Uses **Operating Assets** (`Total Assets - Cash & ST Investments`, 10% floor guard) so cash-rich balance sheets aren't penalized, and ranks **cross-sectionally** without subtracting sector medians so high-ROA platform and technology leaders are not penalized relative to lower-return sectors. Excludes Financials, Real Estate, and Utilities; requires positive Revenue, Gross Profit, OCF, and Total Assets. Ranks passing candidates equal-weight (1/3 each) across percentile ranks, holding up to 15 equal-weight positions (`6.67%` each, residual cash swept into `SPY`). Exits immediately on a sign-gate failure or excluded sector, after 1 year (`>= 252` bars) on simultaneous revenue and operating-income contraction, or on each annual holding anniversary (`252, 504, ...` bars) if profitability drops below the S&P 500 median (`prof_pct < 50.0`) or if—after 2 full years (`>= 504` bars)—its trailing 2-year return lagged `SPY`.
+Uses **Operating Assets** (`Total Assets - Cash & ST Investments`, 10% floor guard) so cash-rich balance sheets aren't penalized, and subtracts each sector's median (Novy-Marx 2013, Sec. 3.3) to remove baseline sector asset-intensity bias without hardcoded sector quotas. Excludes Financials, Real Estate, and Utilities; requires positive Revenue, Gross Profit, OCF, and Total Assets. Ranks passing candidates equal-weight (1/3 each) across percentile ranks, holding up to 15 equal-weight positions (`6.67%` each, residual cash swept into `SPY`). Exits immediately on a sign-gate failure or excluded sector, after 1 year (`>= 252` bars) on simultaneous revenue and operating-income contraction, or on each annual holding anniversary (`252, 504, ...` bars) if profitability drops below the S&P 500 median (`prof_pct < 50.0`) or if—after 2 full years (`>= 504` bars)—its trailing 2-year return lagged `SPY`.
 
 ## Directory Layout
 - `strategies/base.py` — `BaseStrategy` & `BaseStrategyConfig` contract.

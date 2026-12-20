@@ -5,16 +5,16 @@ Parsimonious, peer-reviewed, zero-magic-threshold fundamental stock-picking
 strategy grounded in the empirical large-cap asset-pricing literature:
 
   1. Gross Profitability (Novy-Marx, 2013, JFE; Novy-Marx & Medhat, 2025, NBER):
-       `TTM Gross Profit / Operating Assets`
+       `TTM Gross Profit / Operating Assets` (sector-median adjusted)
   2. Cash Operating Profitability (Ball, Gerakos, Linnainmaa & Nikolaev, 2016, JFE):
-       `TTM Operating Cash Flow / Operating Assets`
+       `TTM Operating Cash Flow / Operating Assets` (sector-median adjusted)
   3. Classic 12-1 Month Momentum (Jegadeesh & Titman, 1993; Asness et al., 2013):
        `Close[t-21] / Close[t-252] - 1`
 
 Both profitability ratios use **Operating Assets** (`Total Assets - Cash & ST
 Investments`, 10% floor guard) so cash-rich balance sheets are not penalized,
-and rank **cross-sectionally** (without subtracting sector medians) so high-ROA
-platform and technology compounders are not pushed below lower-return sectors.
+and are **industry-adjusted** by subtracting each sector's median
+(Novy-Marx 2013, Sec. 3.3).
 
 Portfolio rules:
   - Universe: point-in-time S&P 500 (excluding Financials, Real Estate, Utilities)
@@ -31,6 +31,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+from statistics import median
 from typing import Any
 
 import numpy as np
@@ -248,11 +249,47 @@ def _compute_price_metrics(
     return mom_12_1, rel_2y
 
 
+def _sector_median_adjusted(
+    values: list[float],
+    sectors: list[str],
+    min_peer_count: int = 5,
+) -> list[float]:
+    """
+    Novy-Marx (2013, Sec. 3.3) industry adjustment: subtract each sector's median
+    so asset-light leased sectors do not dominate capital-intensive ones.
+    Falls back to the cross-sectional median when a sector is unknown or has
+    fewer than `min_peer_count` peers.
+    """
+    global_finite = [v for v in values if math.isfinite(v)]
+    if not global_finite:
+        return [float("nan")] * len(values)
+    global_med = float(median(global_finite))
+
+    by_sec: dict[str, list[float]] = {}
+    for v, s in zip(values, sectors):
+        if s and s != "unknown" and math.isfinite(v):
+            by_sec.setdefault(s, []).append(v)
+
+    sec_meds = {
+        s: float(median(vals))
+        for s, vals in by_sec.items()
+        if len(vals) >= min_peer_count
+    }
+
+    out: list[float] = []
+    for v, s in zip(values, sectors):
+        if not math.isfinite(v):
+            out.append(float("nan"))
+        else:
+            out.append(v - sec_meds.get(s, global_med))
+    return out
+
+
 def compute_profitability_scores(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """
-    Cross-sectionally rank qualifying candidates equal-weight (1/3 each) on raw:
-      1. Gross Profitability (`GP / Operating Assets`)
-      2. Cash Operating Profitability (`OCF / Operating Assets`)
+    Cross-sectionally rank qualifying candidates equal-weight (1/3 each) on:
+      1. Industry-adjusted Gross Profitability (`GP / Operating Assets`)
+      2. Industry-adjusted Cash Operating Profitability (`OCF / Operating Assets`)
       3. Classic `12-1` Month Price Momentum (`Close[t-21] / Close[t-252] - 1`)
 
     Preserves `prof_pct` (2-pillar profitability percentile in `[0, 100]`) so
@@ -261,12 +298,16 @@ def compute_profitability_scores(candidates: list[dict[str, Any]]) -> list[dict[
     """
     if not candidates:
         return []
+    sectors = [str(c.get("sector") or "").strip().lower() for c in candidates]
     gp_vals = [_finite_float(c.get("gross_profitability")) for c in candidates]
     ocf_vals = [_finite_float(c.get("cash_profitability")) for c in candidates]
     mom_vals = [_finite_float(c.get("mom_12_1")) for c in candidates]
 
-    gp_ranks = _percentile_ranks(gp_vals)
-    ocf_ranks = _percentile_ranks(ocf_vals)
+    gp_adj = _sector_median_adjusted(gp_vals, sectors)
+    ocf_adj = _sector_median_adjusted(ocf_vals, sectors)
+
+    gp_ranks = _percentile_ranks(gp_adj)
+    ocf_ranks = _percentile_ranks(ocf_adj)
     mom_ranks = _percentile_ranks(mom_vals)
 
     for i, cand in enumerate(candidates):
@@ -274,6 +315,8 @@ def compute_profitability_scores(candidates: list[dict[str, Any]]) -> list[dict[
         prof_01 = (sum(prof_parts) / float(len(prof_parts))) if prof_parts else 0.0
         all_parts = [r for r in (gp_ranks[i], ocf_ranks[i], mom_ranks[i]) if r is not None]
         score_01 = (sum(all_parts) / float(len(all_parts))) if all_parts else 0.0
+        cand["sector_adj_gp"] = round(gp_adj[i], 4) if math.isfinite(gp_adj[i]) else None
+        cand["sector_adj_ocf"] = round(ocf_adj[i], 4) if math.isfinite(ocf_adj[i]) else None
         cand["prof_pct"] = round(prof_01 * 100.0, 2)
         cand["conviction"] = round(score_01 * 100.0, 2)
 
@@ -282,7 +325,7 @@ def compute_profitability_scores(candidates: list[dict[str, Any]]) -> list[dict[
         key=lambda c: (
             float(c.get("conviction", 0.0)),
             float(c.get("prof_pct", 0.0)),
-            _finite_float(c.get("gross_profitability")) if math.isfinite(_finite_float(c.get("gross_profitability"))) else -1e9,
+            _finite_float(c.get("sector_adj_gp")) if math.isfinite(_finite_float(c.get("sector_adj_gp"))) else -1e9,
             float(c.get("dollar_volume", 0.0)),
         ),
         reverse=True,
@@ -290,13 +333,13 @@ def compute_profitability_scores(candidates: list[dict[str, Any]]) -> list[dict[
 
 
 class ProfitabilityStrategy(BaseStrategy):
-    """Cross-sectional operating-asset profitability + 12-1 momentum strategy (Daily 1D)."""
+    """Industry-adjusted operating-asset profitability + 12-1 momentum strategy (Daily 1D)."""
 
     name = "profitability"
     timeframe = "daily"
     universe_scope = "sp500"
     description = (
-        "Cross-sectional operating-asset profitability (GP/OA + OCF/OA) + classic "
+        "Industry-adjusted operating-asset profitability (GP/OA + OCF/OA) + classic "
         "12-1 momentum on the point-in-time S&P 500."
     )
 

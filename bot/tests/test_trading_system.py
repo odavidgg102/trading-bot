@@ -1704,19 +1704,19 @@ def test_profitability_gates_ranking_and_tax_deferred_exits():
     assert ranked[1]["conviction"] == pytest.approx(50.0)
     assert ranked[2]["conviction"] == pytest.approx(0.0)
 
-    # Raw cross-sectional ranking: high absolute GP/OA + OCF/OA ranks above lower-return peers regardless of sector
+    # Industry adjustment (Novy-Marx 2013 Sec. 3.3): removes sector baseline asset-intensity bias
     retail_peers = [
-        {"ticker": f"R{i}", "sector": "Retail", "gross_profitability": 0.40, "cash_profitability": 0.20}
+        {"ticker": f"R{i}", "sector": "Retail", "gross_profitability": 0.80, "cash_profitability": 0.40}
         for i in range(5)
-    ] + [{"ticker": "R_HIGH", "sector": "Retail", "gross_profitability": 0.55, "cash_profitability": 0.25}]
+    ] + [{"ticker": "R_AVG", "sector": "Retail", "gross_profitability": 0.82, "cash_profitability": 0.41}]
     tech_peers = [
-        {"ticker": f"T{i}", "sector": "Technology", "gross_profitability": 0.70, "cash_profitability": 0.35}
+        {"ticker": f"T{i}", "sector": "Technology", "gross_profitability": 0.30, "cash_profitability": 0.20}
         for i in range(5)
-    ] + [{"ticker": "T_LEAD", "sector": "Technology", "gross_profitability": 0.85, "cash_profitability": 0.50}]
-    raw_ranked = compute_profitability_scores(retail_peers + tech_peers)
-    assert raw_ranked[0]["ticker"] == "T_LEAD"
-    assert "sector_adj_gp" not in raw_ranked[0]
-    assert raw_ranked[-1]["sector"] == "Retail"
+    ] + [{"ticker": "T_LEAD", "sector": "Technology", "gross_profitability": 0.65, "cash_profitability": 0.45}]
+    ind_ranked = compute_profitability_scores(retail_peers + tech_peers)
+    assert ind_ranked[0]["ticker"] == "T_LEAD"
+    assert ind_ranked[0]["sector_adj_gp"] == pytest.approx(0.35)
+    assert ind_ranked[0]["sector_adj_ocf"] == pytest.approx(0.25)
 
     # Exit & hold rules: no arbitrary concentration trim, tax-deferred hold
     dates = pd.bdate_range("2024-01-02", periods=20)
