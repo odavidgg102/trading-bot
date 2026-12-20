@@ -1764,52 +1764,38 @@ def test_profitability_gates_ranking_and_tax_deferred_exits():
     assert exit_brk is not None and exit_brk.get("exit") is True
     assert exit_brk["exit_reason"] == "PROF_NON_POSITIVE_OCF"
 
-    assert strat.max_positions_per_sector(cfg) == 3
-
-    # Positive time-series 12-1 momentum entry gate (no falling-knife entries)
-    assert strat.accept_candidate({"mom_12_1": 0.12}, cfg)[0] is True
-    assert strat.accept_candidate({"mom_12_1": float("nan")}, cfg)[0] is True
-    assert strat.accept_candidate({"mom_12_1": -0.05}, cfg)[0] is False
-    assert strat.accept_candidate({"mom_12_1": 0.0}, cfg)[0] is False
-
-    # Quarterly (63-bar) rank & tax-aware dead-money review hooks
+    # Annual median rank-decay review hooks (no timer forced sale of strong winners)
     due = strat.positions_needing_rank_review(
         [
-            {"ticker": "NEW", "bars_held": 40, "last_rank_review_bars": 0},
-            {"ticker": "JUST_CHECKED", "bars_held": 100, "last_rank_review_bars": 63},
-            {"ticker": "Q1", "bars_held": 63, "last_rank_review_bars": 0},
-            {"ticker": "Q2", "bars_held": 126, "last_rank_review_bars": 63},
+            {"ticker": "NEW", "bars_held": 100, "last_rank_review_bars": 0},
+            {"ticker": "JUST_CHECKED", "bars_held": 300, "last_rank_review_bars": 252},
+            {"ticker": "KEEP", "bars_held": 252, "last_rank_review_bars": 0},
+            {"ticker": "DECAY", "bars_held": 504, "last_rank_review_bars": 252},
             {"ticker": "SPY", "is_cash_sweep": True, "bars_held": 504, "last_rank_review_bars": 0},
         ],
         cfg,
     )
-    assert due == ["Q1", "Q2"]
+    assert due == ["KEEP", "DECAY"]
     exits, reviewed = strat.select_rank_decay_exits(
         [
-            {"ticker": "KEEP", "bars_held": 504, "entry_price": 100.0, "current_price": 140.0},
-            {"ticker": "DECAY", "bars_held": 63, "entry_price": 100.0, "current_price": 110.0},
-            {"ticker": "DEAD_1Y", "bars_held": 252, "entry_price": 100.0, "current_price": 85.0},
-            {"ticker": "WINNER_PAUSE", "bars_held": 504, "entry_price": 100.0, "current_price": 500.0},  # 20% tax hurdle
-            {"ticker": "STALE_WINNER", "bars_held": 504, "entry_price": 100.0, "current_price": 500.0},  # 20% tax hurdle
-            {"ticker": "FLAT_LAG", "bars_held": 504, "entry_price": 100.0, "current_price": 98.0},  # 0% tax hurdle
-            {"ticker": "HALTED", "bars_held": 504, "entry_price": 100.0, "current_price": 90.0},
+            {"ticker": "KEEP", "bars_held": 504},
+            {"ticker": "DECAY", "bars_held": 252},
+            {"ticker": "DEAD_MONEY", "bars_held": 504},
+            {"ticker": "EARLY_LAG", "bars_held": 252},
+            {"ticker": "HALTED", "bars_held": 504},
         ],
         [
-            {"ticker": "KEEP", "prof_pct": 65.0, "conviction": 40.0, "ret_12m": 0.15, "rel_ret_1y_vs_spy": 0.05, "rel_ret_2y_vs_spy": 0.12},
-            {"ticker": "DECAY", "prof_pct": 42.0, "conviction": 70.0, "ret_12m": 0.10, "rel_ret_1y_vs_spy": 0.02, "rel_ret_2y_vs_spy": 0.15},
-            {"ticker": "DEAD_1Y", "prof_pct": 85.0, "conviction": 60.0, "ret_12m": -0.12, "rel_ret_1y_vs_spy": -0.25, "rel_ret_2y_vs_spy": float("nan")},
-            {"ticker": "WINNER_PAUSE", "prof_pct": 90.0, "conviction": 65.0, "ret_12m": 0.05, "rel_ret_1y_vs_spy": -0.05, "rel_ret_2y_vs_spy": -0.08},
-            {"ticker": "STALE_WINNER", "prof_pct": 90.0, "conviction": 65.0, "ret_12m": -0.05, "rel_ret_1y_vs_spy": -0.15, "rel_ret_2y_vs_spy": -0.28},
-            {"ticker": "FLAT_LAG", "prof_pct": 80.0, "conviction": 55.0, "ret_12m": 0.01, "rel_ret_1y_vs_spy": -0.05, "rel_ret_2y_vs_spy": -0.04},
+            {"ticker": "KEEP", "prof_pct": 65.0, "conviction": 40.0, "rel_ret_2y_vs_spy": 0.12},
+            {"ticker": "DECAY", "prof_pct": 42.0, "conviction": 70.0, "rel_ret_2y_vs_spy": 0.15},
+            {"ticker": "DEAD_MONEY", "prof_pct": 90.0, "conviction": 65.0, "rel_ret_2y_vs_spy": -0.18},
+            {"ticker": "EARLY_LAG", "prof_pct": 85.0, "conviction": 60.0, "rel_ret_2y_vs_spy": -0.10},
         ],
         cfg,
     )
-    assert reviewed == {"KEEP", "DECAY", "DEAD_1Y", "WINNER_PAUSE", "STALE_WINNER", "FLAT_LAG"}
-    assert "KEEP" not in exits and "WINNER_PAUSE" not in exits and "HALTED" not in exits
+    assert reviewed == {"KEEP", "DECAY", "DEAD_MONEY", "EARLY_LAG"}
+    assert "KEEP" not in exits and "EARLY_LAG" not in exits and "HALTED" not in exits
     assert "PROF_RANK_DECAY" in exits["DECAY"]
-    assert "PROF_1Y_DEAD_MONEY" in exits["DEAD_1Y"]
-    assert "PROF_2Y_LAGGARD_VS_SPY" in exits["STALE_WINNER"]
-    assert "PROF_2Y_LAGGARD_VS_SPY" in exits["FLAT_LAG"]
+    assert "PROF_2Y_LAGGARD_VS_SPY" in exits["DEAD_MONEY"]
 
 
 def test_backtest_lookup_and_profitability_manage_position_are_strictly_causal():

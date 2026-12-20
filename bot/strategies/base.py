@@ -508,7 +508,3 @@ class BaseStrategy(ABC):
         """
         return {}, set()
 
-    def max_positions_per_sector(self, cfg: Any) -> int:
-        """Optional cap on concurrent open positions per normalized sector (0 = unlimited)."""
-        return 0
-

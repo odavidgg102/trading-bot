@@ -26,7 +26,7 @@ This project contains **two completely decoupled components** that communicate *
 ```
 
 - Currently registered strategy (isolated `$100,000` account):
-  - **`profitability`** (`Daily 1D`): **Pure Asset Profitability + Momentum Strategy** (`data/accounts/profitability/portfolio_state.json`) — point-in-time S&P 500, equal-weight cross-sectional rank across industry-adjusted Novy-Marx Gross Profitability (`GP/OA`), BGLN Cash Operating Profitability (`OCF/OA`), and `12-1` month momentum with positive-momentum entry gate, 15 equal-weight positions (max 3 per sector), quarterly tax-aware dead-money / rank-decay reviews, zero stops/trims, and residual cash swept into `SPY`.
+  - **`profitability`** (`Daily 1D`): **Pure Asset Profitability + Momentum Strategy** (`data/accounts/profitability/portfolio_state.json`) — point-in-time S&P 500, equal-weight cross-sectional rank across industry-adjusted Novy-Marx Gross Profitability (`GP/OA`), BGLN Cash Operating Profitability (`OCF/OA`), and `12-1` month momentum, 15 equal-weight positions with annual review exits (below-median profitability or 2-year underperformance vs `SPY`), zero stops/trims, and residual cash swept into `SPY`.
 - The local React dashboard persists imported account snapshots in browser `localStorage` (`breakout_ledger_accounts_v2`) and starts empty until JSON account files are imported.
 
 ---
@@ -41,7 +41,7 @@ This project contains **two completely decoupled components** that communicate *
 | `bot/strategies/base.py` | `BaseStrategy` abstract contract (including `rank_candidates`) & `BaseStrategyConfig`. |
 | `bot/strategies/_common.py` | Shared causal vectorized technical helpers (`rolling_mean`, `rolling_median`, `shifted_ret`, `true_range`, `wilder_rsi`, `spy_sma_regime_ok`, `spy_return_at`, `relative_return_vs_qqq`, `is_above_sma`, `compute_conviction_allocation_pct`, `SINGLE_STOCK_LEVERAGED_ETFS`) and `NON_EQUITY_EXCLUSIONS`. |
 | `bot/strategies/_sec_fundamentals.py` | Keyless, polite rate-limited SEC EDGAR `companyfacts` XBRL engine building causal point-in-time TTM Income/FCF, Gross Profitability, Asset Growth, Operating Cash Accruals, and 5Y FCF snapshots strictly indexed by SEC `filed` date (`filed <= session_date`). |
-| `bot/strategies/profitability.py` | Daily (`1D`) profitability + momentum strategy (`profitability`): sector-median-adjusted `GP/OA`, `OCF/OA`, and `12-1` month momentum, positive-momentum entry gate, 3-per-sector cap, and quarterly tax-aware dead-money / rank-decay reviews. |
+| `bot/strategies/profitability.py` | Daily (`1D`) profitability + momentum strategy (`profitability`): sector-median-adjusted `GP/OA`, `OCF/OA`, and `12-1` month momentum, with annual median-decay and 2-year vs-`SPY` exits. |
 | `bot/time_utils.py` | Shared timestamp normalization, Good Friday / holiday schedule checks, and OHLCV cleaning (`prepare_ohlcv_df`). |
 | `bot/scanner.py` | Market data & universe layer: live Finviz + official NASDAQ/NYSE validation, keyless point-in-time historical US & S&P 500 universes, and batch `yfinance` downloading/caching. |
 | `bot/israeli_tax.py` | Israeli capital gains tax engine (`IsraeliTaxLedger`, `compute_mozes_real_ils_gain_loss`, `FxRateProvider`): 25% statutory rate, Bank of Israel USD/ILS FX rates, *Mozes* FX neutralization, Section 92 netting, and carryforward. |
