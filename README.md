@@ -26,7 +26,7 @@ This project contains **two completely decoupled components** that communicate *
 ```
 
 - Currently registered strategy (isolated `$100,000` account):
-  - **`quality_value`** (`Daily 1D`): **Academic 4-Pillar Quality + Value Factor Strategy** (`data/accounts/quality_value/portfolio_state.json`) — point-in-time S&P 500, equal-weight cross-sectional rank across Novy-Marx Gross Profitability (`GP/Assets`), Greenblatt/Acquirer's Multiple (`EBIT/EV`), FF5 Conservative Asset Growth (`-YoY Assets`), and Sloan Operating Cash Accruals (`(OCF - NI) / Assets`), 15 equal-weight positions with tax-deferred holds and residual cash swept into `SPY`.
+  - **`profitability`** (`Daily 1D`): **Pure Asset Profitability Strategy** (`data/accounts/profitability/portfolio_state.json`) — point-in-time S&P 500, equal-weight cross-sectional rank across Novy-Marx Gross Profitability (`GP/Assets`) and BGLN Cash Operating Profitability (`OCF/Assets`), 15 equal-weight positions with tax-deferred holds, zero stops/trims, and residual cash swept into `SPY`.
 - The local React dashboard persists imported account snapshots in browser `localStorage` (`breakout_ledger_accounts_v2`) and starts empty until JSON account files are imported.
 
 ---
@@ -37,16 +37,16 @@ This project contains **two completely decoupled components** that communicate *
 | File | Role |
 |---|---|
 | `bot/portfolio_bot.py` | Main CLI entrypoint & $100,000 account engine (`run_all_strategies`, `run_single_strategy_session`, `step_portfolio_session`): enforces timeframe locks, handles notional/risk sizing, RTH execution, Israeli tax accounting, and non-liquidation historical replay (`--sim-start`/`--sim-end`, `close_positions_at_end=False`). |
-| `bot/strategies/__init__.py` | Strategy plugin registry (`STRATEGIES`, `get_strategy`, `get_all_strategies`, `list_strategies`), registering `quality_value` (`Daily 1D`). |
+| `bot/strategies/__init__.py` | Strategy plugin registry (`STRATEGIES`, `get_strategy`, `get_all_strategies`, `list_strategies`), registering `profitability` (`Daily 1D`). |
 | `bot/strategies/base.py` | `BaseStrategy` abstract contract (including `rank_candidates`) & `BaseStrategyConfig`. |
 | `bot/strategies/_common.py` | Shared causal vectorized technical helpers (`rolling_mean`, `rolling_median`, `shifted_ret`, `true_range`, `wilder_rsi`, `spy_sma_regime_ok`, `spy_return_at`, `relative_return_vs_qqq`, `is_above_sma`, `compute_conviction_allocation_pct`, `SINGLE_STOCK_LEVERAGED_ETFS`) and `NON_EQUITY_EXCLUSIONS`. |
 | `bot/strategies/_sec_fundamentals.py` | Keyless, polite rate-limited SEC EDGAR `companyfacts` XBRL engine building causal point-in-time TTM Income/FCF, Gross Profitability, Asset Growth, Operating Cash Accruals, and 5Y FCF snapshots strictly indexed by SEC `filed` date (`filed <= session_date`). |
-| `bot/strategies/quality_value.py` | Daily (`1D`) academic 4-pillar **Quality-Value** strategy (`quality_value`): Novy-Marx `GP/Assets`, Greenblatt/Acquirer's Multiple `EBIT/EV`, FF5 `CMA` (`-asset_growth_yoy`), and Sloan Cash Accruals (`(OCF - NI)/Assets`). |
+| `bot/strategies/profitability.py` | Daily (`1D`) pure asset profitability strategy (`profitability`): Novy-Marx `GP/Assets` and BGLN `OCF/Assets`. |
 | `bot/time_utils.py` | Shared timestamp normalization, Good Friday / holiday schedule checks, and OHLCV cleaning (`prepare_ohlcv_df`). |
 | `bot/scanner.py` | Market data & universe layer: live Finviz + official NASDAQ/NYSE validation, keyless point-in-time historical US & S&P 500 universes, and batch `yfinance` downloading/caching. |
 | `bot/israeli_tax.py` | Israeli capital gains tax engine (`IsraeliTaxLedger`, `compute_mozes_real_ils_gain_loss`, `FxRateProvider`): 25% statutory rate, Bank of Israel USD/ILS FX rates, *Mozes* FX neutralization, Section 92 netting, and carryforward. |
 | `bot/telegram_report.py` | Telegram message formatter (`format_report_text`), `matplotlib` equity/drawdown PNG generator (`SPY` & `QQQ` benchmarks), and alert senders. |
-| `bot/tests/test_trading_system.py` | Core `pytest` suite covering Israeli tax, real-market execution, historical universes, SEC EDGAR point-in-time causality, and `quality_value` tests. |
+| `bot/tests/test_trading_system.py` | Core `pytest` suite covering Israeli tax, real-market execution, historical universes, SEC EDGAR point-in-time causality, and `profitability` tests. |
 | `.github/workflows/run_strategies.yml` | Scheduled daily CI workflow (`30 23 * * *` `Asia/Jerusalem`). |
 
 ### Local Analytics Dashboard (React + TypeScript + Vite)

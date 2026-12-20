@@ -3,9 +3,9 @@ Unit tests verifying:
 1. Israeli Capital Gains Tax Engine (Mozes FX neutralization + Section 92 carryforward).
 2. Real-market order sizing, commissions, slippage, halt skips, and gap-down stops.
 3. Strict fail-loudly live Finviz handling & keyless point-in-time historical universes.
-4. Academic 4-Pillar Quality-Value Strategy (`quality_value`, Daily 1D):
-   Novy-Marx GP/Assets, Greenblatt/Acquirer's Multiple EBIT/EV, FF5 CMA
-   (-Asset Growth), and Sloan Operating Cash Accruals ((OCF - NI) / Assets).
+4. Pure Asset Profitability Strategy (`profitability`, Daily 1D):
+   Novy-Marx Gross Profitability (GP/Assets) and BGLN Cash Operating
+   Profitability (OCF/Assets).
 """
 
 from __future__ import annotations
@@ -464,17 +464,17 @@ def test_close_all_positions_at_test_period_end():
 
 
 def test_built_in_strategies_registry_and_single_timeframe_enforcement():
-    assert DEFAULT_STRATEGY == "quality_value"
-    assert list_strategies() == ["quality_value"]
-    assert [s.name for s in get_all_strategies("daily")] == ["quality_value"]
+    assert DEFAULT_STRATEGY == "profitability"
+    assert list_strategies() == ["profitability"]
+    assert [s.name for s in get_all_strategies("daily")] == ["profitability"]
     assert get_all_strategies("weekly") == []
 
     strat = get_strategy()
-    assert strat.name == "quality_value"
-    assert get_strategy("quality_value").name == "quality_value"
+    assert strat.name == "profitability"
+    assert get_strategy("profitability").name == "profitability"
 
     with pytest.raises(ValueError, match="locked to timeframe 'daily'"):
-        get_strategy("quality_value").prepare_config("weekly")
+        get_strategy("profitability").prepare_config("weekly")
 
     class _InvalidTfStrategy(BaseStrategy):
         name = "bad_tf"
@@ -1644,13 +1644,13 @@ def test_sec_assets_asset_growth_gross_profitability_and_accruals():
     assert snap["cash_accruals_ratio"] == pytest.approx(0.10, rel=1e-4)
 
 
-def test_quality_value_gates_ranking_splits_exits_and_trim():
-    from strategies.quality_value import (
-        compute_composite_factor_scores,
-        score_quality_value,
+def test_profitability_gates_ranking_and_tax_deferred_exits():
+    from strategies.profitability import (
+        compute_profitability_scores,
+        score_profitability,
     )
 
-    strat = get_strategy("quality_value")
+    strat = get_strategy("profitability")
     cfg = strat.prepare_config()
     assert strat.universe_scope == "sp500"
     assert strat.max_positions(cfg) == 15
@@ -1664,68 +1664,41 @@ def test_quality_value_gates_ranking_splits_exits_and_trim():
         "ttm_revenue": 10e9,
         "ttm_gross_profit": 6e9,
         "ttm_op_income": 3e9,
-        "ttm_net_income": 2e9,
-        "ttm_ocf": 3.2e9,
-        "ttm_fcf": 2.6e9,
+        "ttm_ocf": 3.5e9,
+        "ttm_fcf": -0.5e9,  # Heavy growth CapEx must NOT disqualify OCF-based profitability
         "total_assets": 10e9,
-        "asset_growth_yoy": 0.04,
-        "total_cash": 2e9,
-        "total_debt": 1e9,
-        "diluted_shares": 100_000_000.0,  # At $100 -> Mkt cap $10B, EV $9B -> EBIT/EV = 33.3%
-        "has_capex_data": 1.0,
+        "asset_growth_yoy": 0.40,  # Rapid organic expansion must NOT disqualify
+        "has_capex_data": 0.0,
         "sec_sector_flag": 0.0,
-        "rev_growth": 0.12,
-        "op_income_growth": 0.15,
+        "rev_growth": 0.25,
+        "op_income_growth": 0.30,
     }
-    ok = score_quality_value(rec, price=100.0, sector="Technology", cfg=cfg)
+    ok = score_profitability(rec, sector="Technology")
     assert ok["qualified"] is True
     assert ok["gross_profitability"] == pytest.approx(0.60)
-    assert ok["earnings_yield"] == pytest.approx(3.0 / 9.0, rel=1e-4)
-    assert ok["conservative_asset_growth"] == pytest.approx(-0.04)
-    assert ok["cash_accruals_ratio"] == pytest.approx(0.12)
+    assert ok["cash_profitability"] == pytest.approx(0.35)
 
-    # Split-adjusted shares: 2:1 split after filing -> Mkt cap $20B, EV $19B
-    split_ok = score_quality_value(rec, price=100.0, sector="Technology", cfg=cfg, share_split_mult=2.0)
-    assert split_ok["earnings_yield"] == pytest.approx(3.0 / 19.0, rel=1e-4)
-
-    # Excluded sectors and accounting sign failures
+    # Excluded sectors and minimal accounting sign gates
     for bad_sec in ("Financials", "Real Estate", "Utilities"):
-        assert score_quality_value(rec, 100.0, bad_sec, cfg)["exit_reason"] == "QV_EXCLUDED_SECTOR"
-    assert score_quality_value(dict(rec, sec_sector_flag=2.0), 100.0, "", cfg)["exit_reason"] == "QV_EXCLUDED_SECTOR"
-    assert score_quality_value(dict(rec, has_capex_data=0.0), 100.0, "Technology", cfg)["exit_reason"] == "QV_MISSING_CAPEX"
-    assert score_quality_value(dict(rec, ttm_gross_profit=0.0), 100.0, "Technology", cfg)["exit_reason"] == "QV_NON_POSITIVE_GROSS_PROFIT"
-    assert score_quality_value(dict(rec, ttm_fcf=-1.0), 100.0, "Technology", cfg)["exit_reason"] == "QV_NON_POSITIVE_EBIT_OR_FCF"
-    assert score_quality_value(dict(rec, total_assets=0.0), 100.0, "Technology", cfg)["exit_reason"] == "QV_MISSING_ASSETS"
+        assert score_profitability(rec, bad_sec)["exit_reason"] == "PROF_EXCLUDED_SECTOR"
+    assert score_profitability(dict(rec, sec_sector_flag=2.0), "")["exit_reason"] == "PROF_EXCLUDED_SECTOR"
+    assert score_profitability(dict(rec, ttm_revenue=0.0), "Technology")["exit_reason"] == "PROF_NON_POSITIVE_REVENUE"
+    assert score_profitability(dict(rec, ttm_gross_profit=0.0), "Technology")["exit_reason"] == "PROF_NON_POSITIVE_GROSS_PROFIT"
+    assert score_profitability(dict(rec, ttm_ocf=0.0), "Technology")["exit_reason"] == "PROF_NON_POSITIVE_OCF"
+    assert score_profitability(dict(rec, total_assets=0.0), "Technology")["exit_reason"] == "PROF_MISSING_ASSETS"
 
-    # Cross-sectional equal-weight percentile rank across all 4 academic pillars
-    c_best = {
-        "ticker": "BEST",
-        "gross_profitability": 0.70,
-        "earnings_yield": 0.14,
-        "conservative_asset_growth": -0.02,
-        "cash_accruals_ratio": 0.08,
-    }
-    c_mid = {
-        "ticker": "MID",
-        "gross_profitability": 0.45,
-        "earnings_yield": 0.08,
-        "conservative_asset_growth": -0.08,
-        "cash_accruals_ratio": 0.02,
-    }
-    c_weak = {
-        "ticker": "WEAK",
-        "gross_profitability": 0.20,
-        "earnings_yield": 0.03,
-        "conservative_asset_growth": -0.25,
-        "cash_accruals_ratio": -0.05,
-    }
-    ranked = compute_composite_factor_scores([c_weak, c_mid, c_best])
+    # Cross-sectional equal-weight percentile rank (50% GP/A + 50% OCF/A)
+    ranked = compute_profitability_scores([
+        {"ticker": "WEAK", "gross_profitability": 0.20, "cash_profitability": 0.08},
+        {"ticker": "MID", "gross_profitability": 0.45, "cash_profitability": 0.20},
+        {"ticker": "BEST", "gross_profitability": 0.70, "cash_profitability": 0.35},
+    ])
     assert [c["ticker"] for c in ranked] == ["BEST", "MID", "WEAK"]
     assert ranked[0]["conviction"] == pytest.approx(100.0)
     assert ranked[1]["conviction"] == pytest.approx(50.0)
     assert ranked[2]["conviction"] == pytest.approx(0.0)
 
-    # Thesis break vs annual contraction hold/exit + concentration trim
+    # Exit & hold rules: no arbitrary concentration trim, tax-deferred hold
     dates = pd.bdate_range("2024-01-02", periods=20)
     df = pd.DataFrame({
         "Date": dates,
@@ -1737,17 +1710,17 @@ def test_quality_value_gates_ranking_splits_exits_and_trim():
     })
     strat.set_fundamental_data({
         "CONT": [dict(rec, filed="2024-01-10", rev_growth=-0.03, op_income_growth=-0.06)],
-        "BRK": [dict(rec, filed="2024-01-10", ttm_fcf=-1e8)],
+        "BRK": [dict(rec, filed="2024-01-10", ttm_ocf=-1e8)],
     })
-    # Before 252 bars: contraction alone does not force exit (low-turnover hold)
-    hold_early = strat.manage_position(
-        {"ticker": "CONT", "sector": "Technology", "shares": 50, "current_price": 100.0, "bars_held": 100, "last_checked_filed_d": -1},
+    # Large winning position (25% weight) must NOT trigger an arbitrary concentration trim
+    hold_winner = strat.manage_position(
+        {"ticker": "CONT", "sector": "Technology", "shares": 250, "current_price": 100.0, "bars_held": 100, "last_checked_filed_d": -1},
         df,
         dates[-1],
         cfg,
         portfolio_equity=100_000.0,
     )
-    assert hold_early is not None and not hold_early.get("exit")
+    assert hold_winner is not None and not hold_winner.get("exit") and "trim_pct" not in hold_winner
 
     # At >= 252 bars: simultaneous revenue & operating income contraction exits
     exit_annual = strat.manage_position(
@@ -1758,9 +1731,9 @@ def test_quality_value_gates_ranking_splits_exits_and_trim():
         portfolio_equity=100_000.0,
     )
     assert exit_annual is not None and exit_annual.get("exit") is True
-    assert exit_annual["exit_reason"] == "QV_FUNDAMENTAL_CONTRACTION"
+    assert exit_annual["exit_reason"] == "PROF_FUNDAMENTAL_CONTRACTION"
 
-    # Accounting failure (negative FCF) exits immediately regardless of bars_held
+    # Non-positive OCF exits immediately regardless of bars_held
     exit_brk = strat.manage_position(
         {"ticker": "BRK", "sector": "Technology", "shares": 50, "current_price": 100.0, "bars_held": 10, "last_checked_filed_d": -1},
         df,
@@ -1769,25 +1742,13 @@ def test_quality_value_gates_ranking_splits_exits_and_trim():
         portfolio_equity=100_000.0,
     )
     assert exit_brk is not None and exit_brk.get("exit") is True
-    assert exit_brk["exit_reason"] == "QV_NON_POSITIVE_EBIT_OR_FCF"
-
-    # Concentration trim: > 2.5 * (1/15) = 16.67% trims back to 6.67%
-    trim_res = strat.manage_position(
-        {"ticker": "CONT", "sector": "Technology", "shares": 250, "current_price": 100.0, "bars_held": 100, "last_checked_filed_d": -1},
-        df,
-        dates[-1],
-        cfg,
-        portfolio_equity=100_000.0,
-    )
-    assert trim_res is not None and not trim_res.get("exit")
-    assert trim_res["trim_pct"] == pytest.approx(0.25 - (1.0 / 15.0), abs=1e-4)
-    assert "QV_CONCENTRATION_TRIM" in trim_res["trim_reason"]
+    assert exit_brk["exit_reason"] == "PROF_NON_POSITIVE_OCF"
 
 
-def test_backtest_lookup_and_quality_value_manage_position_are_strictly_causal():
-    """Future prices later in precomputed history must never leak into _lookup_bar_at_date or trigger premature trims."""
+def test_backtest_lookup_and_profitability_manage_position_are_strictly_causal():
+    """Future prices later in precomputed history must never leak out of _lookup_bar_at_date."""
     from portfolio_bot import _lookup_bar_at_date
-    from strategies.quality_value import QualityValueStrategy
+    from strategies.profitability import ProfitabilityStrategy
     from time_utils import to_day_i64
 
     dates = pd.bdate_range("2024-01-02", periods=30)
@@ -1802,12 +1763,12 @@ def test_backtest_lookup_and_quality_value_manage_position_are_strictly_causal()
     })
     df.attrs["ticker"] = "GWW"
 
-    strat = QualityValueStrategy()
+    strat = ProfitabilityStrategy()
     cfg = strat.prepare_config()
     precomp = strat.precompute_history(df, dates[-1], cfg)
     assert precomp is not None
 
-    as_of = dates[9]  # price is $100 on this day, $1000 at end of full history
+    as_of = dates[9]
     as_of_d = to_day_i64(as_of)
     hit = _lookup_bar_at_date(
         ticker="GWW",
@@ -1825,35 +1786,6 @@ def test_backtest_lookup_and_quality_value_manage_position_are_strictly_causal()
     assert causal_bars is not None
     assert len(causal_bars) == 10
     assert float(causal_bars["Close"].iloc[-1]) == pytest.approx(100.0)
-
-    # Even if an unsliced DataFrame is passed directly, manage_position must use causal price ($100, 6.6% weight)
-    pos = {
-        "ticker": "GWW",
-        "sector": "Industrials",
-        "shares": 66,
-        "current_price": 100.0,
-        "bars_held": 10,
-        "last_checked_filed_d": -1,
-    }
-    res_with_precomp = strat.manage_position(
-        pos=pos,
-        bars_df=df,  # deliberately unsliced (ends at $1000)
-        as_of_day=as_of,
-        cfg=cfg,
-        precomputed=precomp,
-        portfolio_equity=100_000.0,
-    )
-    assert res_with_precomp is None or "trim_pct" not in res_with_precomp
-
-    res_no_precomp = strat.manage_position(
-        pos=pos,
-        bars_df=df,  # deliberately unsliced (ends at $1000)
-        as_of_day=as_of,
-        cfg=cfg,
-        precomputed=None,
-        portfolio_equity=100_000.0,
-    )
-    assert res_no_precomp is None or "trim_pct" not in res_no_precomp
 
 
 

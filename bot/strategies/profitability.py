@@ -1,0 +1,535 @@
+"""
+Pure Asset Profitability Strategy (`profitability`, Daily 1D)
+=============================================================
+Parsimonious, peer-reviewed, zero-magic-threshold fundamental stock-picking
+strategy grounded in the empirical large-cap asset-pricing literature:
+
+  1. Gross Profitability (Novy-Marx, 2013, JFE; Novy-Marx & Medhat, 2025, NBER):
+       `TTM Gross Profit / Total Assets`
+     Top-line asset productivity; immune to R&D/SG&A expensing distortions and
+     bottom-line accounting noise. Subsumes broad "quality", defensive equity,
+     and intangible-adjusted value strategies in empirical retrospectives.
+
+  2. Cash Operating Profitability (Ball, Gerakos, Linnainmaa & Nikolaev, 2016, JFE):
+       `TTM Operating Cash Flow / Total Assets`
+     Strips out working-capital accruals directly, subsuming Sloan's (1996)
+     standalone accruals anomaly without rewarding depressed-earnings cyclicals
+     or penalizing growth CapEx (uses OCF, not FCF).
+
+Deliberately omitted (dragged down post-2010 U.S. large-cap performance):
+  - Valuation multiples (`EBIT/EV`, `P/B`): GAAP expenses R&D/intangibles,
+    misclassifying high-return compounders as "expensive" and tilting into
+    cyclicals/value traps.
+  - Asset-growth penalty (`-asset_growth_yoy`): penalizes organic reinvestment
+    by high-return businesses.
+  - Standalone Sloan accruals (`(OCF - NI) / Assets`): rewards low net income
+    relative to cash flow (depreciation-heavy cyclicals) rather than true
+    profitability.
+  - Concentration trim (`2.5x`): triggers premature 25% Israeli capital gains
+    tax on compounding winners.
+
+Execution & risk rules (zero tuned thresholds):
+  - Point-in-time S&P 500 (`universe_scope = "sp500"`), indexed strictly by
+    SEC EDGAR XBRL `filed` dates (`filed <= session_date`).
+  - Excludes Financials (1), Real Estate (2), and Utilities (3) because
+    balance-sheet total assets are structurally incomparable.
+  - Accounting sign gates only: `TTM Revenue > 0`, `TTM Gross Profit > 0`,
+    `TTM OCF > 0`, `Total Assets > 0`.
+  - Equal-weight cross-sectional percentile rank across the 2 asset-scaled
+    profitability ratios (50% / 50%).
+  - Up to 15 equal-weight positions (`6.67%` each), residual cash swept into
+    `SPY` (overridable via `CASH_SWEEP_TICKER`).
+  - No price stop-losses (`initial_stop = 0.0`) and no arbitrary concentration
+    trim. Exits immediately on a filing sign-gate failure or excluded sector;
+    after 1 full year (`>= 252` bars), exits if both revenue and operating
+    income contract YoY.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+from typing import Any
+
+import numpy as np
+import pandas as pd
+
+from strategies._common import (
+    NON_EQUITY_EXCLUSIONS,
+    resolve_cash_sweep_ticker,
+    resolve_float_override,
+    resolve_int_override,
+)
+from strategies._sec_fundamentals import (
+    FundamentalTimeline,
+    get_fundamental_timeline,
+    prefetch_fundamental_timelines,
+)
+from strategies.base import BaseStrategy, BaseStrategyConfig
+from time_utils import day_i64_to_str, prepare_ohlcv_df, series_to_day_i64, to_day_i64
+
+EXCLUDED_SECTORS = frozenset({
+    "financial",
+    "financials",
+    "financial services",
+    "finance",
+    "real estate",
+    "reit",
+    "utilities",
+    "utility",
+    "public utilities",
+})
+EXCLUDED_SEC_SECTOR_FLAGS = frozenset({1, 2, 3})  # Financials, REITs, Regulated Utilities
+ANNUAL_REVIEW_BARS = 252
+
+
+@dataclass(frozen=True)
+class ProfitabilityConfig(BaseStrategyConfig):
+    """Configuration for the pure asset profitability strategy."""
+
+    timeframe: str = "daily"
+    min_price: float = 5.0
+    min_dollar_vol: float = 3_000_000.0
+    max_positions: int = 15
+    max_total_exposure: float = 1.0
+    cash_sweep_ticker: str | None = "SPY"
+    annual_review_bars: int = ANNUAL_REVIEW_BARS
+
+    @property
+    def slot_budget(self) -> float:
+        return float(self.max_total_exposure) / float(max(1, self.max_positions))
+
+    @property
+    def min_strategy_bars(self) -> int:
+        return 20
+
+
+def _is_excluded_sector(sector: str, sec_sector_flag: float) -> bool:
+    try:
+        flag_int = int(round(float(sec_sector_flag)))
+    except (TypeError, ValueError):
+        flag_int = 0
+    if flag_int in EXCLUDED_SEC_SECTOR_FLAGS:
+        return True
+    sec_norm = str(sector or "").strip().lower()
+    if sec_norm in EXCLUDED_SECTORS:
+        return True
+    return any(tok in sec_norm for tok in ("bank", "insurance", "reit", "real estate", "utility", "utilities"))
+
+
+def _finite_float(val: Any) -> float:
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return float("nan")
+    return f if math.isfinite(f) else float("nan")
+
+
+def score_profitability(
+    snap: dict[str, Any] | None,
+    sector: str = "",
+) -> dict[str, Any]:
+    """
+    Evaluate a point-in-time SEC snapshot against minimal accounting sign gates
+    and compute the two asset-scaled profitability metrics:
+      - `gross_profitability` (Novy-Marx, 2013): `TTM Gross Profit / Total Assets`
+      - `cash_profitability` (BGLN, 2016): `TTM OCF / Total Assets`
+    """
+    out: dict[str, Any] = {
+        "qualified": False,
+        "hold_ok": False,
+        "exit_reason": "PROF_MISSING_FUNDAMENTALS",
+        "gross_profitability": float("nan"),
+        "cash_profitability": float("nan"),
+        "rev_growth": float("nan"),
+        "op_income_growth": float("nan"),
+    }
+    if not snap:
+        return out
+
+    sec_flag = _finite_float(snap.get("sec_sector_flag", 0.0))
+    if _is_excluded_sector(sector, sec_flag if math.isfinite(sec_flag) else 0.0):
+        out["exit_reason"] = "PROF_EXCLUDED_SECTOR"
+        return out
+
+    ttm_rev = _finite_float(snap.get("ttm_revenue"))
+    ttm_ocf = _finite_float(snap.get("ttm_ocf"))
+    total_assets = _finite_float(snap.get("total_assets"))
+
+    ttm_gp = _finite_float(snap.get("ttm_gross_profit"))
+    if not math.isfinite(ttm_gp):
+        gm = _finite_float(snap.get("gross_margin"))
+        if math.isfinite(gm) and math.isfinite(ttm_rev):
+            ttm_gp = gm * ttm_rev
+
+    if not (math.isfinite(ttm_rev) and ttm_rev > 0.0):
+        out["exit_reason"] = "PROF_NON_POSITIVE_REVENUE"
+        return out
+    if not (math.isfinite(ttm_gp) and ttm_gp > 0.0):
+        out["exit_reason"] = "PROF_NON_POSITIVE_GROSS_PROFIT"
+        return out
+    if not (math.isfinite(ttm_ocf) and ttm_ocf > 0.0):
+        out["exit_reason"] = "PROF_NON_POSITIVE_OCF"
+        return out
+    if not (math.isfinite(total_assets) and total_assets > 0.0):
+        out["exit_reason"] = "PROF_MISSING_ASSETS"
+        return out
+
+    gross_prof = _finite_float(snap.get("gross_profitability"))
+    if not math.isfinite(gross_prof):
+        gross_prof = ttm_gp / total_assets
+    cash_prof = ttm_ocf / total_assets
+
+    out.update({
+        "qualified": True,
+        "hold_ok": True,
+        "exit_reason": "",
+        "gross_profitability": float(gross_prof),
+        "cash_profitability": float(cash_prof),
+        "rev_growth": _finite_float(snap.get("rev_growth")),
+        "op_income_growth": _finite_float(snap.get("op_income_growth")),
+    })
+    return out
+
+
+def _percentile_ranks(values: list[float]) -> list[float | None]:
+    """
+    Assign average-tie percentile ranks in `[0.0, 1.0]` (higher value -> higher rank).
+    Non-finite values return `None`. A single finite value returns `1.0`.
+    """
+    finite_idx = [i for i, v in enumerate(values) if math.isfinite(v)]
+    out: list[float | None] = [None] * len(values)
+    m = len(finite_idx)
+    if m == 0:
+        return out
+    if m == 1:
+        out[finite_idx[0]] = 1.0
+        return out
+
+    ordered = sorted(finite_idx, key=lambda idx: values[idx])
+    pos = 0
+    while pos < m:
+        end = pos + 1
+        while end < m and values[ordered[end]] == values[ordered[pos]]:
+            end += 1
+        avg_rank = 0.5 * (pos + (end - 1))
+        pct = avg_rank / float(m - 1)
+        for k in range(pos, end):
+            out[ordered[k]] = pct
+        pos = end
+    return out
+
+
+def compute_profitability_scores(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """
+    Cross-sectionally rank qualifying candidates equal-weight (50% / 50%) on
+    `gross_profitability` (GP/Assets) and `cash_profitability` (OCF/Assets).
+    Writes `conviction` in `[0, 100]` and sorts best-first.
+    """
+    if not candidates:
+        return []
+    n = len(candidates)
+    gp_ranks = _percentile_ranks([_finite_float(c.get("gross_profitability")) for c in candidates])
+    ocf_ranks = _percentile_ranks([_finite_float(c.get("cash_profitability")) for c in candidates])
+
+    for i, cand in enumerate(candidates):
+        parts = [r for r in (gp_ranks[i], ocf_ranks[i]) if r is not None]
+        score_01 = (sum(parts) / float(len(parts))) if parts else 0.0
+        cand["conviction"] = round(score_01 * 100.0, 2)
+
+    return sorted(
+        candidates,
+        key=lambda c: (
+            float(c.get("conviction", 0.0)),
+            _finite_float(c.get("gross_profitability")) if math.isfinite(_finite_float(c.get("gross_profitability"))) else -1e9,
+            _finite_float(c.get("cash_profitability")) if math.isfinite(_finite_float(c.get("cash_profitability"))) else -1e9,
+            float(c.get("dollar_volume", 0.0)),
+        ),
+        reverse=True,
+    )
+
+
+class ProfitabilityStrategy(BaseStrategy):
+    """Academic pure asset profitability strategy (GP/Assets + OCF/Assets, Daily 1D)."""
+
+    name = "profitability"
+    timeframe = "daily"
+    universe_scope = "sp500"
+    description = (
+        "Pure asset profitability on the point-in-time S&P 500: equal-weight "
+        "cross-sectional rank of Novy-Marx Gross Profitability (GP/Assets) and "
+        "BGLN Cash Operating Profitability (OCF/Assets). Zero valuation/asset-growth "
+        "penalties, zero stops, zero concentration trims."
+    )
+
+    def __init__(self) -> None:
+        self._custom_timelines: dict[str, FundamentalTimeline | None] | None = None
+
+    def set_fundamental_data(self, records_by_ticker: dict[str, list[dict[str, Any]]]) -> None:
+        """Inject synthetic point-in-time SEC records for deterministic unit testing."""
+        self._custom_timelines = {
+            str(tk).upper().strip().replace(".", "-"): FundamentalTimeline.from_synthetic_records(recs)
+            for tk, recs in records_by_ticker.items()
+        }
+
+    def prepare_config(
+        self,
+        timeframe: str | None = None,
+        max_tickers: int | None = None,
+    ) -> ProfitabilityConfig:
+        self.enforce_timeframe(timeframe)
+        sweep = resolve_cash_sweep_ticker(default="SPY")
+        return ProfitabilityConfig(
+            timeframe="daily",
+            min_price=resolve_float_override("PROF_MIN_PRICE", 5.0, min_val=1.0),
+            min_dollar_vol=resolve_float_override("PROF_MIN_DOLLAR_VOL", 3_000_000.0, min_val=0.0),
+            max_positions=resolve_int_override("PROF_MAX_POSITIONS", 15, min_val=1, max_val=50),
+            max_total_exposure=resolve_float_override("PROF_MAX_EXPOSURE", 1.0, min_val=0.1, max_val=1.0),
+            cash_sweep_ticker=sweep,
+            annual_review_bars=resolve_int_override("PROF_ANNUAL_REVIEW_BARS", ANNUAL_REVIEW_BARS, min_val=20),
+            max_tickers=max_tickers,
+        )
+
+    def prefetch_data(self, tickers: list[str], cfg: Any) -> None:
+        if self._custom_timelines is not None:
+            return
+        clean = [
+            str(tk).upper().strip().replace(".", "-")
+            for tk in tickers
+            if str(tk).strip() and str(tk).upper().strip() not in NON_EQUITY_EXCLUSIONS
+        ]
+        if clean:
+            prefetch_fundamental_timelines(clean)
+
+    def _get_timeline(self, ticker: str) -> FundamentalTimeline | None:
+        tk = str(ticker or "").upper().strip().replace(".", "-")
+        if self._custom_timelines is not None:
+            return self._custom_timelines.get(tk)
+        return get_fundamental_timeline(tk)
+
+    def max_positions(self, cfg: Any) -> int:
+        return int(getattr(cfg, "max_positions", 15))
+
+    def max_total_exposure(self, cfg: Any) -> float:
+        return float(getattr(cfg, "max_total_exposure", 1.0))
+
+    def max_position_weight(self, cfg: Any) -> float:
+        return float(getattr(cfg, "slot_budget", 1.0 / max(1, self.max_positions(cfg))))
+
+    def entry_notional_pct(self, cand: dict[str, Any], cfg: Any) -> float | None:
+        return float(getattr(cfg, "slot_budget", 1.0 / max(1, self.max_positions(cfg))))
+
+    def initial_stop_price(self, cand: dict[str, Any]) -> float:
+        return 0.0
+
+    def cash_sweep_ticker(self, cfg: Any) -> str | None:
+        return getattr(cfg, "cash_sweep_ticker", None)
+
+    def min_cash_sweep_usd(self, cfg: Any) -> float:
+        return 0.0
+
+    def min_history_bars(self, cfg: Any) -> int:
+        return int(getattr(cfg, "min_strategy_bars", 20))
+
+    def min_dollar_vol(self, cfg: Any) -> float:
+        return float(getattr(cfg, "min_dollar_vol", 3_000_000.0))
+
+    def rank_candidates(
+        self,
+        candidates: list[dict[str, Any]],
+        cfg: Any,
+    ) -> list[dict[str, Any]]:
+        return compute_profitability_scores(candidates)
+
+    def _build_entry_candidate(
+        self,
+        ticker: str,
+        as_of_d: int,
+        session_str: str,
+        close_now: float,
+        vol_now: float,
+        dollar_vol: float,
+        sector: str,
+        sector_rs_pct: float | None,
+    ) -> dict[str, Any] | None:
+        tk = str(ticker or "").upper().strip().replace(".", "-")
+        if not tk or tk in NON_EQUITY_EXCLUSIONS:
+            return None
+        tl = self._get_timeline(tk)
+        if tl is None:
+            return None
+        snap = tl.as_of(as_of_d)
+        if snap is None:
+            return None
+        sc = score_profitability(snap, sector=sector)
+        if not sc["qualified"]:
+            return None
+        gp = _finite_float(sc["gross_profitability"])
+        ocf = _finite_float(sc["cash_profitability"])
+        return {
+            "date": session_str,
+            "ticker": tk,
+            "close": float(close_now),
+            "volume": float(vol_now),
+            "dollar_volume": float(dollar_vol),
+            "initial_stop": 0.0,
+            "consol_low": 0.0,
+            "consol_high": float(close_now),
+            "conviction": 50.0,  # Overwritten cross-sectionally in rank_candidates()
+            "potential": round(ocf * 100.0, 2) if math.isfinite(ocf) else 0.0,
+            "headroom_r": 0.0,
+            "sector": sector or "Unknown",
+            "sector_rs_pct": sector_rs_pct,
+            "is_recovery_base": False,
+            "cleanliness_score": round(min(100.0, max(0.0, gp * 100.0)), 1) if math.isfinite(gp) else 0.0,
+            "gross_profitability": sc["gross_profitability"],
+            "cash_profitability": sc["cash_profitability"],
+            "filed_d": int(snap.get("filed_d", as_of_d)),
+        }
+
+    def evaluate_entry(
+        self,
+        df: pd.DataFrame,
+        as_of_day: pd.Timestamp,
+        cfg: Any,
+        bench_close: pd.Series | None = None,
+        sector: str = "",
+        sector_rs_pct: float | None = None,
+        is_backtest: bool = False,
+        pre_cleaned: bool = False,
+    ) -> dict[str, Any]:
+        if df is None or df.empty:
+            return {"date": None}
+        tk = str(df.attrs.get("ticker") or "").upper().strip()
+        if not tk or tk in NON_EQUITY_EXCLUSIONS:
+            return {"date": None}
+        work = df if pre_cleaned else prepare_ohlcv_df(df, as_of_day)
+        if len(work) < self.min_history_bars(cfg):
+            return {"date": None}
+
+        arrays = work.attrs.get("_ohlc_arrays")
+        if arrays is not None:
+            closes = arrays["close"]
+            vols = arrays["volume"]
+        else:
+            closes = work["Close"].to_numpy(dtype=float)
+            vols = work["Volume"].to_numpy(dtype=float)
+
+        close_now = float(closes[-1])
+        vol_now = float(vols[-1])
+        if not (math.isfinite(close_now) and close_now >= self.min_price(cfg) and vol_now > 0.0):
+            return {"date": None}
+        dvol = float(np.mean(closes[-20:] * vols[-20:]))
+        if dvol < self.min_dollar_vol(cfg):
+            return {"date": None}
+
+        dates_d = series_to_day_i64(work["Date"])
+        as_of_d = int(to_day_i64(as_of_day))
+        session_str = day_i64_to_str(int(dates_d[-1]))
+
+        cand = self._build_entry_candidate(
+            ticker=tk,
+            as_of_d=as_of_d,
+            session_str=session_str,
+            close_now=close_now,
+            vol_now=vol_now,
+            dollar_vol=dvol,
+            sector=sector,
+            sector_rs_pct=sector_rs_pct,
+        )
+        return cand if cand is not None else {"date": None}
+
+    def evaluate_precomputed_entry(
+        self,
+        precomp: dict[str, Any],
+        bar_idx: int,
+        cfg: Any,
+        bench_close: pd.Series | None = None,
+        sector: str = "",
+        sector_rs_pct: float | None = None,
+        is_backtest: bool = True,
+    ) -> dict[str, Any] | None:
+        if bar_idx + 1 < self.min_history_bars(cfg):
+            return None
+        tk = str(precomp.get("ticker") or "").upper().strip().replace(".", "-")
+        if not tk or tk in NON_EQUITY_EXCLUSIONS:
+            return None
+        arrays = precomp["arrays"]
+        close_now = float(arrays["close"][bar_idx])
+        vol_now = float(arrays["volume"][bar_idx])
+        if not (math.isfinite(close_now) and close_now >= self.min_price(cfg) and vol_now > 0.0):
+            return None
+        c20 = arrays["close"][max(0, bar_idx - 19):bar_idx + 1]
+        v20 = arrays["volume"][max(0, bar_idx - 19):bar_idx + 1]
+        dvol = float(np.mean(c20 * v20))
+        if dvol < self.min_dollar_vol(cfg):
+            return None
+
+        as_of_d = int(precomp["dates_d"][bar_idx])
+        session_str = day_i64_to_str(as_of_d)
+        return self._build_entry_candidate(
+            ticker=tk,
+            as_of_d=as_of_d,
+            session_str=session_str,
+            close_now=close_now,
+            vol_now=vol_now,
+            dollar_vol=dvol,
+            sector=sector,
+            sector_rs_pct=sector_rs_pct,
+        )
+
+    def init_position_fields(self, cand: dict[str, Any], session_str: str) -> dict[str, Any]:
+        fields = super().init_position_fields(cand, session_str)
+        gp = _finite_float(cand.get("gross_profitability"))
+        ocf = _finite_float(cand.get("cash_profitability"))
+        fields.update({
+            "gross_profitability": round(gp, 4) if math.isfinite(gp) else None,
+            "cash_profitability": round(ocf, 4) if math.isfinite(ocf) else None,
+            "last_checked_filed_d": int(cand.get("filed_d", -1)),
+        })
+        return fields
+
+    def manage_position(
+        self,
+        pos: dict[str, Any],
+        bars_df: pd.DataFrame,
+        as_of_day: pd.Timestamp,
+        cfg: Any,
+        precomputed: dict[str, Any] | None = None,
+        closed_trades: list[dict[str, Any]] | None = None,
+        portfolio_equity: float | None = None,
+    ) -> dict[str, Any] | None:
+        tk = str(pos.get("ticker") or "").upper().strip().replace(".", "-")
+        sector = str(pos.get("sector") or "")
+        bars_held = int(pos.get("bars_held", 0))
+        tl = self._get_timeline(tk)
+        if tl is None:
+            return None
+        as_of_d = int(to_day_i64(as_of_day))
+        snap = tl.as_of(as_of_d)
+        if snap is None:
+            return None
+        filed_d = int(snap.get("filed_d", -1))
+        prev_filed_d = int(pos.get("last_checked_filed_d", -1))
+        if filed_d <= prev_filed_d:
+            return None
+
+        sc = score_profitability(snap, sector=sector)
+        if not sc["hold_ok"]:
+            return {"exit": True, "exit_reason": sc["exit_reason"]}
+
+        review_bars = int(getattr(cfg, "annual_review_bars", ANNUAL_REVIEW_BARS))
+        rev_g = _finite_float(sc.get("rev_growth"))
+        op_g = _finite_float(sc.get("op_income_growth"))
+        if bars_held >= review_bars and math.isfinite(rev_g) and math.isfinite(op_g) and rev_g < 0.0 and op_g < 0.0:
+            return {"exit": True, "exit_reason": "PROF_FUNDAMENTAL_CONTRACTION"}
+
+        gp = _finite_float(sc["gross_profitability"])
+        ocf = _finite_float(sc["cash_profitability"])
+        return {
+            "update_fields": {
+                "last_checked_filed_d": filed_d,
+                "gross_profitability": round(gp, 4) if math.isfinite(gp) else None,
+                "cash_profitability": round(ocf, 4) if math.isfinite(ocf) else None,
+            }
+        }

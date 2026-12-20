@@ -2,11 +2,10 @@
 Strategy Registry (Per-Timeframe, Separate Account)
 ===================================================
 Registers the active `BaseStrategy` implementation:
-  - `quality_value` (Daily 1D): Academic 4-pillar Quality + Value stock picker
-    on the point-in-time S&P 500 — equal-weight cross-sectional percentile rank
-    across Novy-Marx Gross Profitability (GP/Assets), Greenblatt/Acquirer's
-    Multiple (EBIT/EV), Fama-French 5-Factor Conservative Asset Growth
-    (-YoY Assets), and Sloan Operating Cash Accruals ((OCF - NI) / Assets).
+  - `profitability` (Daily 1D): Pure asset profitability stock picker on the
+    point-in-time S&P 500 — equal-weight cross-sectional percentile rank across
+    Novy-Marx Gross Profitability (GP/Assets) and BGLN Cash Operating
+    Profitability (OCF/Assets).
 
 Each strategy runs on its fixed native timeframe inside its isolated $100,000
 account (`data/accounts/<account_id>/portfolio_state.json`).
@@ -17,13 +16,13 @@ from __future__ import annotations
 import os
 
 from strategies.base import VALID_TIMEFRAMES, BaseStrategy, BaseStrategyConfig
-from strategies.quality_value import QualityValueStrategy
+from strategies.profitability import ProfitabilityStrategy
 
 STRATEGIES: dict[str, type[BaseStrategy]] = {
-    QualityValueStrategy.name: QualityValueStrategy,
+    ProfitabilityStrategy.name: ProfitabilityStrategy,
 }
 
-DEFAULT_STRATEGY: str | None = QualityValueStrategy.name
+DEFAULT_STRATEGY: str | None = ProfitabilityStrategy.name
 
 
 def register_strategy(strategy_cls: type[BaseStrategy], name: str | None = None) -> None:
