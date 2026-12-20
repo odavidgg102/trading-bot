@@ -281,12 +281,12 @@ class ProfitabilityStrategy(BaseStrategy):
         sweep = resolve_cash_sweep_ticker(default="SPY")
         return ProfitabilityConfig(
             timeframe="daily",
-            min_price=resolve_float_override("PROF_MIN_PRICE", 5.0, min_val=1.0),
-            min_dollar_vol=resolve_float_override("PROF_MIN_DOLLAR_VOL", 3_000_000.0, min_val=0.0),
-            max_positions=resolve_int_override("PROF_MAX_POSITIONS", 15, min_val=1, max_val=50),
-            max_total_exposure=resolve_float_override("PROF_MAX_EXPOSURE", 1.0, min_val=0.1, max_val=1.0),
+            min_price=resolve_float_override("PROF_MIN_PRICE", 5.0, lo=1.0, hi=10_000.0),
+            min_dollar_vol=resolve_float_override("PROF_MIN_DOLLAR_VOL", 3_000_000.0, lo=0.0, hi=1e12),
+            max_positions=resolve_int_override("PROF_MAX_POSITIONS", 15, lo=1, hi=50),
+            max_total_exposure=resolve_float_override("PROF_MAX_EXPOSURE", 1.0, lo=0.1, hi=1.0),
             cash_sweep_ticker=sweep,
-            annual_review_bars=resolve_int_override("PROF_ANNUAL_REVIEW_BARS", ANNUAL_REVIEW_BARS, min_val=20),
+            annual_review_bars=resolve_int_override("PROF_ANNUAL_REVIEW_BARS", ANNUAL_REVIEW_BARS, lo=20, hi=2_000),
             max_tickers=max_tickers,
         )
 
