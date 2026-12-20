@@ -464,10 +464,9 @@ def test_close_all_positions_at_test_period_end():
 
 
 def test_built_in_strategies_registry_and_single_timeframe_enforcement():
-    expected = ["dual_momentum", "growth_momentum", "prof_regime", "profitability"]
     assert DEFAULT_STRATEGY == "profitability"
-    assert list_strategies() == expected
-    assert [s.name for s in get_all_strategies("daily")] == expected
+    assert list_strategies() == ["profitability"]
+    assert [s.name for s in get_all_strategies("daily")] == ["profitability"]
     assert get_all_strategies("weekly") == []
 
     strat = get_strategy()
