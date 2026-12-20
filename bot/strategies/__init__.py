@@ -1,15 +1,15 @@
 """
 Strategy Registry (Per-Timeframe, Separate Account)
 ===================================================
-Registers the sole active `BaseStrategy` implementation:
-  - `qqq_alpha` (Daily 1D): QQQ-Core Unified Flagship Strategy — keeps >=55%
-    compounding tax-deferred in `QQQ` (`max_positions=3`, `max_total_exposure=0.45`),
-    rotating 8-15% by 4-pillar conviction into high-ROIC quality+value+momentum
-    leaders (real 2x single-stock ETF when available), with broken-momentum
-    exits, low-turnover annual review, and >25% -> 20% concentration trims.
+Registers the active `BaseStrategy` implementation:
+  - `quality_value` (Daily 1D): Academic 4-pillar Quality + Value stock picker
+    on the point-in-time S&P 500 — equal-weight cross-sectional percentile rank
+    across Novy-Marx Gross Profitability (GP/Assets), Greenblatt/Acquirer's
+    Multiple (EBIT/EV), Fama-French 5-Factor Conservative Asset Growth
+    (-YoY Assets), and Sloan Operating Cash Accruals ((OCF - NI) / Assets).
 
-Runs on its fixed native timeframe inside its isolated $100,000 account
-(`data/accounts/qqq_alpha/portfolio_state.json`).
+Each strategy runs on its fixed native timeframe inside its isolated $100,000
+account (`data/accounts/<account_id>/portfolio_state.json`).
 """
 
 from __future__ import annotations
@@ -17,13 +17,13 @@ from __future__ import annotations
 import os
 
 from strategies.base import VALID_TIMEFRAMES, BaseStrategy, BaseStrategyConfig
-from strategies.qqq_alpha import QqqAlphaStrategy
+from strategies.quality_value import QualityValueStrategy
 
 STRATEGIES: dict[str, type[BaseStrategy]] = {
-    QqqAlphaStrategy.name: QqqAlphaStrategy,
+    QualityValueStrategy.name: QualityValueStrategy,
 }
 
-DEFAULT_STRATEGY: str | None = QqqAlphaStrategy.name
+DEFAULT_STRATEGY: str | None = QualityValueStrategy.name
 
 
 def register_strategy(strategy_cls: type[BaseStrategy], name: str | None = None) -> None:

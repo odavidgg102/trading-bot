@@ -109,6 +109,9 @@ INSTANT_TAG_GROUPS: dict[str, tuple[tuple[str, str], ...]] = {
         ("us-gaap", "ShortTermBorrowings"),
         ("us-gaap", "CommercialPaper"),
     ),
+    "assets": (
+        ("us-gaap", "Assets"),
+    ),
     "equity": (
         ("us-gaap", "StockholdersEquity"),
         ("us-gaap", "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest"),
@@ -143,7 +146,7 @@ def _sec_headers() -> dict[str, str]:
 
 
 def _cache_dir() -> str:
-    d = os.path.join(tempfile.gettempdir(), "breakout_ledger_cache", "sec_edgar_v5")
+    d = os.path.join(tempfile.gettempdir(), "breakout_ledger_cache", "sec_edgar_v6")
     os.makedirs(d, exist_ok=True)
     return d
 
@@ -590,6 +593,7 @@ def _snapshot_as_of(raw_series: dict[str, Any], filed_cutoff: int) -> dict[str, 
     lt_cur_l = _dedup_instant_as_of(inst.get("lt_debt_cur", []), filed_cutoff)
     lt_total_l = _dedup_instant_as_of(inst.get("lt_debt_total", []), filed_cutoff)
     st_debt_l = _dedup_instant_as_of(inst.get("st_debt", []), filed_cutoff)
+    assets_l = _dedup_instant_as_of(inst.get("assets", []), filed_cutoff)
     eq_l = _dedup_instant_as_of(inst.get("equity", []), filed_cutoff)
     sh_inst_l = _dedup_instant_as_of(inst.get("shares_inst", []), filed_cutoff)
 
@@ -629,6 +633,17 @@ def _snapshot_as_of(raw_series: dict[str, Any], filed_cutoff: int) -> dict[str, 
     eq_val = _latest_instant_near(eq_l, bs_end)
     if eq_val is None:
         return None
+
+    assets_raw = _inst_on_date(assets_l, bs_end)
+    if assets_raw is None:
+        assets_raw = _latest_instant_near(assets_l, bs_end)
+    total_assets = float(assets_raw) if assets_raw is not None and np.isfinite(assets_raw) and assets_raw > 0 else float("nan")
+    asset_growth_yoy = float("nan")
+    if np.isfinite(total_assets) and assets_l:
+        for ed_a, val_a in assets_l:
+            if 300 <= (bs_end - ed_a) <= 430 and np.isfinite(val_a) and val_a > 0:
+                asset_growth_yoy = float((total_assets / float(val_a)) - 1.0)
+                break
 
     sh_dur_p = _dedup_duration_as_of(dur.get("diluted_shares_dur", []), filed_cutoff)
     diluted_shares = float("nan")
@@ -697,6 +712,16 @@ def _snapshot_as_of(raw_series: dict[str, Any], filed_cutoff: int) -> dict[str, 
     if not np.isfinite(gp_val) and cor_res is not None and np.isfinite(cor_res[0]):
         gp_val = float(ttm_rev - cor_res[0])
     gross_margin = float(gp_val / ttm_rev) if np.isfinite(gp_val) else float("nan")
+    gross_profitability = (
+        float(gp_val / total_assets)
+        if np.isfinite(gp_val) and np.isfinite(total_assets) and total_assets > 0
+        else float("nan")
+    )
+    cash_accruals_ratio = (
+        float((ttm_ocf - ttm_ni) / total_assets)
+        if np.isfinite(ttm_ocf) and np.isfinite(ttm_ni) and np.isfinite(total_assets) and total_assets > 0
+        else float("nan")
+    )
 
     op_income_growth = (
         (ttm_op / prev_op) - 1.0
@@ -793,21 +818,28 @@ def _snapshot_as_of(raw_series: dict[str, Any], filed_cutoff: int) -> dict[str, 
         "period_end_d": float(rev_end),
         "ttm_revenue": float(ttm_rev),
         "rev_growth": float(rev_growth),
+        "ttm_gross_profit": float(gp_val),
         "gross_margin": float(gross_margin),
+        "gross_profitability": float(gross_profitability),
         "ttm_op_income": float(ttm_op),
         "op_margin": float(op_margin),
         "prev_op_margin": float(prev_op_margin),
         "op_income_growth": float(op_income_growth),
         "scalable": float(scalable),
+        "ttm_net_income": float(ttm_ni),
+        "ttm_ocf": float(ttm_ocf),
         "ttm_fcf": float(ttm_fcf),
         "prev_ttm_fcf": float(prev_ttm_fcf),
         "fcf_margin": float(fcf_margin),
         "cash_conversion": float(cash_conversion),
+        "cash_accruals_ratio": float(cash_accruals_ratio),
         "fcf_roic": float(fcf_roic_cur),
         "avg_5y_fcf_margin": float(avg_5y_fcf_margin),
         "avg_5y_fcf_roic": float(avg_5y_fcf_roic),
         "consec_pos_fcf_years": float(consec_pos_fcf_years),
         "annual_history_years": float(len(ocf_annual)),
+        "total_assets": float(total_assets),
+        "asset_growth_yoy": float(asset_growth_yoy),
         "total_cash": float(total_cash),
         "total_debt": float(debt_val),
         "equity": float(eq_val),
@@ -863,6 +895,7 @@ class FundamentalTimeline:
                 round(snap["ttm_fcf"], 1),
                 round(snap["total_cash"], 1),
                 round(snap["total_debt"], 1),
+                round(snap["total_assets"], 1) if np.isfinite(snap["total_assets"]) else None,
                 round(snap["equity"], 1),
                 round(snap["diluted_shares"], 0) if np.isfinite(snap["diluted_shares"]) else None,
                 int(snap["consec_pos_fcf_years"]),
@@ -891,21 +924,28 @@ class FundamentalTimeline:
                 "period_end_d": float(rec.get("period_end_d", fd)),
                 "ttm_revenue": float(rec.get("ttm_revenue", 1_000_000_000.0)),
                 "rev_growth": float(rec.get("rev_growth", 0.20)),
+                "ttm_gross_profit": float(rec.get("ttm_gross_profit", float("nan"))),
                 "gross_margin": float(rec.get("gross_margin", float("nan"))),
+                "gross_profitability": float(rec.get("gross_profitability", float("nan"))),
                 "ttm_op_income": float(rec.get("ttm_op_income", 250_000_000.0)),
                 "op_margin": float(rec.get("op_margin", 0.25)),
                 "prev_op_margin": float(rec.get("prev_op_margin", float("nan"))),
                 "op_income_growth": float(rec.get("op_income_growth", float("nan"))),
                 "scalable": float(rec.get("scalable", 1.0)),
+                "ttm_net_income": float(rec.get("ttm_net_income", float("nan"))),
+                "ttm_ocf": float(rec.get("ttm_ocf", float("nan"))),
                 "ttm_fcf": float(rec.get("ttm_fcf", 200_000_000.0)),
                 "prev_ttm_fcf": float(rec.get("prev_ttm_fcf", float("nan"))),
                 "fcf_margin": float(rec.get("fcf_margin", 0.20)),
                 "cash_conversion": float(rec.get("cash_conversion", float("nan"))),
+                "cash_accruals_ratio": float(rec.get("cash_accruals_ratio", float("nan"))),
                 "fcf_roic": float(rec.get("fcf_roic", rec.get("roic", 0.25))),
                 "avg_5y_fcf_margin": float(rec.get("avg_5y_fcf_margin", rec.get("fcf_margin", 0.20))),
                 "avg_5y_fcf_roic": float(rec.get("avg_5y_fcf_roic", rec.get("roic", 0.25))),
                 "consec_pos_fcf_years": float(rec.get("consec_pos_fcf_years", 10.0)),
                 "annual_history_years": float(rec.get("annual_history_years", 10.0)),
+                "total_assets": float(rec.get("total_assets", float("nan"))),
+                "asset_growth_yoy": float(rec.get("asset_growth_yoy", float("nan"))),
                 "total_cash": float(rec.get("total_cash", 500_000_000.0)),
                 "total_debt": float(rec.get("total_debt", 100_000_000.0)),
                 "equity": float(rec.get("equity", 800_000_000.0)),

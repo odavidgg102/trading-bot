@@ -11,7 +11,7 @@ interface ImportModalProps {
   isOpen: boolean;
   onClose: () => void;
   onImportStates: (states: PortfolioState[]) => void;
-  onResetSamples: () => void;
+  onClearAccounts: () => void;
 }
 
 function validatePortfolioJson(raw: unknown): PortfolioState {
@@ -22,7 +22,7 @@ export function ImportModal({
   isOpen,
   onClose,
   onImportStates,
-  onResetSamples,
+  onClearAccounts,
 }: ImportModalProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [dragging, setDragging] = useState(false);
@@ -149,13 +149,13 @@ export function ImportModal({
           <button
             type="button"
             onClick={() => {
-              onResetSamples();
+              onClearAccounts();
               setError(null);
-              setStatusMessage('Restored built-in sample simulation.');
+              setStatusMessage('Cleared saved accounts.');
             }}
             className="text-xs font-medium text-slate-600 hover:text-slate-900 underline underline-offset-2 cursor-pointer"
           >
-            Load Sample Simulation
+            Clear Saved Accounts
           </button>
           <button
             type="button"

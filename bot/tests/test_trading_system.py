@@ -3,12 +3,9 @@ Unit tests verifying:
 1. Israeli Capital Gains Tax Engine (Mozes FX neutralization + Section 92 carryforward).
 2. Real-market order sizing, commissions, slippage, halt skips, and gap-down stops.
 3. Strict fail-loudly live Finviz handling & keyless point-in-time historical universes.
-4. Fundamental Compounding Flagship Strategy (1D):
-   - `qqq_alpha`: QQQ-Core Compounding Strategy (>=50% preserved in QQQ via
-     max 5 picks and 50% exposure cap; accounting/durability sign checks > 0;
-     durable ROIC and Higgins owner return > causal QQQ CAGR above SMA(252);
-     unified owner-return (%/yr) ranking; owner-return edge sizing;
-     tax-deferred Fundamental Hold on 1x; real 2x ETFs de-leveraged below SMA(252)).
+4. Academic 4-Pillar Quality-Value Strategy (`quality_value`, Daily 1D):
+   Novy-Marx GP/Assets, Greenblatt/Acquirer's Multiple EBIT/EV, FF5 CMA
+   (-Asset Growth), and Sloan Operating Cash Accruals ((OCF - NI) / Assets).
 """
 
 from __future__ import annotations
@@ -467,19 +464,17 @@ def test_close_all_positions_at_test_period_end():
 
 
 def test_built_in_strategies_registry_and_single_timeframe_enforcement():
-    assert DEFAULT_STRATEGY == "qqq_alpha"
-    assert list_strategies() == ["qqq_alpha"]
-    assert [s.name for s in get_all_strategies("daily")] == ["qqq_alpha"]
+    assert DEFAULT_STRATEGY == "quality_value"
+    assert list_strategies() == ["quality_value"]
+    assert [s.name for s in get_all_strategies("daily")] == ["quality_value"]
     assert get_all_strategies("weekly") == []
 
-    # Returns default strategy cleanly
     strat = get_strategy()
-    assert strat.name == "qqq_alpha"
-    assert get_strategy("qqq_alpha").name == "qqq_alpha"
+    assert strat.name == "quality_value"
+    assert get_strategy("quality_value").name == "quality_value"
 
-    # Incompatible timeframe requests must strictly raise
     with pytest.raises(ValueError, match="locked to timeframe 'daily'"):
-        get_strategy("qqq_alpha").prepare_config("weekly")
+        get_strategy("quality_value").prepare_config("weekly")
 
     class _InvalidTfStrategy(BaseStrategy):
         name = "bad_tf"
@@ -800,63 +795,6 @@ def test_official_share_class_validation_and_nan_json_guard(tmp_path):
         save_portfolio_state(str(tmp_path / "bad.json"), bad_state)
 
 
-def test_tz_aware_references_for_qqq_alpha():
-    n = 260
-    dates_tz = pd.bdate_range(end="2025-10-20", periods=n, tz="America/New_York")
-    dates_naive = dates_tz.tz_localize(None)
-
-    t = np.arange(n, dtype=float)
-    c = np.linspace(100.0, 145.0, n) * (1.0 + 0.015 * np.sin(t / 3.0))
-    q_c = np.linspace(400.0, 440.0, n) * (1.0 + 0.010 * np.sin(t / 3.0))
-    df_stk = pd.DataFrame({
-        "Date": dates_naive,
-        "Open": c * 0.995,
-        "High": c * 1.01,
-        "Low": c * 0.99,
-        "Close": c,
-        "Volume": np.full(n, 2_000_000.0),
-    })
-    df_stk.attrs["ticker"] = "QUAL"
-    df_qqq = pd.DataFrame({
-        "Date": dates_naive,
-        "Open": q_c * 0.995,
-        "High": q_c * 1.005,
-        "Low": q_c * 0.995,
-        "Close": q_c,
-        "Volume": np.full(n, 10_000_000.0),
-    })
-
-    rec = {
-        "filed": "2025-02-01",
-        "ttm_revenue": 10_000_000_000.0,
-        "rev_growth": 0.18,
-        "ttm_op_income": 3_200_000_000.0,
-        "op_income_growth": 0.22,
-        "ttm_fcf": 2_800_000_000.0,
-        "prev_ttm_fcf": 2_300_000_000.0,
-        "total_cash": 5_000_000_000.0,
-        "total_debt": 1_000_000_000.0,
-        "roic": 0.30,
-        "avg_5y_fcf_roic": 0.28,
-        "diluted_shares": 400_000_000.0,
-        "share_dilution_yoy": -0.01,
-    }
-
-    strat = get_strategy("qqq_alpha")
-    cfg = strat.prepare_config()
-    strat.set_qqq_data(df_qqq)
-    strat.set_fundamental_data({"QUAL": [rec]})
-    cand = strat.evaluate_entry(df_stk, dates_naive[-1], cfg, sector="Technology", is_backtest=True)
-    assert cand.get("date") == "2025-10-20"
-    assert cand["initial_stop"] == 0.0
-    assert cand["fcf_yield"] > 0.0
-    assert cand["shareholder_yield"] > 0.0
-    assert cand["above_sma"] is True
-    assert cand["durable_roic"] == pytest.approx(0.28)
-    assert cand["sustainable_growth"] > 0.0
-    assert cand["owner_return"] > cand["qqq_bench"]
-
-
 def test_good_friday_week_final_trading_day_and_dual_spy_qqq_benchmarks():
     from portfolio_bot import compute_portfolio_summary
     from telegram_report import render_equity_chart_png
@@ -897,7 +835,17 @@ def test_good_friday_week_final_trading_day_and_dual_spy_qqq_benchmarks():
     assert s_empty_loss["payoff_ratio"] == 0.0
 
     # step_portfolio_session records both benchmark_spy_norm and benchmark_qqq_norm
-    strat = get_strategy("qqq_alpha")
+    class _NoOpDailyStrategy(BaseStrategy):
+        name = "noop_daily"
+        timeframe = "daily"
+
+        def prepare_config(self, timeframe=None, max_tickers=None):
+            return BaseStrategyConfig(timeframe=self.enforce_timeframe(timeframe), max_tickers=max_tickers)
+
+        def evaluate_entry(self, df, as_of_day, cfg, **kwargs):
+            return {"date": None}
+
+    strat = _NoOpDailyStrategy()
     cfg = strat.prepare_config()
     n = 150
     dates = pd.bdate_range("2025-05-01", periods=n)
@@ -1129,87 +1077,8 @@ def test_sec_multi_year_fcf_streak_gross_margin_and_cash_conversion():
     assert snap["avg_5y_fcf_roic"] > 0.20
 
 
-def test_qqq_alpha_core_sign_gates_and_qqq_hurdle():
-    from strategies.qqq_alpha import score_qqq_alpha
-
-    strat = get_strategy("qqq_alpha")
-    cfg = strat.prepare_config()
-    assert strat.universe_scope == "all"
-    assert strat.max_positions(cfg) == 5
-    assert strat.max_total_exposure(cfg) == pytest.approx(0.50)
-    assert strat.max_position_weight(cfg) == pytest.approx(0.10)
-    assert strat.cash_sweep_ticker(cfg) == "QQQ"
-    assert strat.min_cash_sweep_usd(cfg) == 0.0
-    assert strat.initial_stop_price({"initial_stop": 0.0}) == 0.0
-
-    good_rec = {
-        "filed": "2024-02-01",
-        "ttm_revenue": 10e9,
-        "rev_growth": 0.18,
-        "ttm_op_income": 3.0e9,
-        "op_income_growth": 0.22,
-        "ttm_fcf": 2.4e9,
-        "prev_ttm_fcf": 2.0e9,
-        "total_cash": 4e9,
-        "total_debt": 1e9,
-        "roic": 0.32,
-        "avg_5y_fcf_roic": 0.28,
-        "consec_pos_fcf_years": 8.0,
-        "diluted_shares": 400_000_000.0,  # Mkt cap $48B at $120 -> EV $45B -> FCF/EV ~5.33%
-        "share_dilution_yoy": -0.01,
-    }
-    res_ok = score_qqq_alpha(
-        good_rec,
-        price=120.0,
-        sector="Technology",
-        cfg=cfg,
-        above_sma=True,
-        qqq_bench=0.16,
-    )
-    assert res_ok["qualified"] is True
-    assert res_ok["hold_ok"] is True
-    assert res_ok["durable_roic"] == pytest.approx(0.28)
-    assert res_ok["median_growth"] == pytest.approx(0.20)
-    assert res_ok["sustainable_growth"] == pytest.approx(0.20)
-    assert res_ok["owner_return"] == pytest.approx(res_ok["shareholder_yield"] + 0.20)
-    assert res_ok["edge_ratio"] == pytest.approx((res_ok["owner_return"] - 0.16) / res_ok["owner_return"])
-
-    # Excluded sectors
-    for bad_sec in ("Utilities", "Financials", "Real Estate"):
-        r = score_qqq_alpha(good_rec, 120.0, bad_sec, cfg)
-        assert r["qualified"] is False
-        assert r["exit_reason"] == "QQQ_ALPHA_EXCLUDED_SECTOR"
-
-    # Cyclical 1-year spike (huge op/rev growth, weak multi-year ROIC < QQQ CAGR) is rejected
-    cyclical = dict(good_rec, roic=0.22, avg_5y_fcf_roic=0.10, rev_growth=0.35, op_income_growth=1.20)
-    res_cyc = score_qqq_alpha(cyclical, 120.0, "Energy", cfg, above_sma=True, qqq_bench=0.16)
-    assert res_cyc["qualified"] is False
-    assert res_cyc["durable_roic"] == pytest.approx(0.10)
-    assert res_cyc["sustainable_growth"] == pytest.approx(0.10)
-
-    # Below SMA(252) or owner_return <= QQQ CAGR rejected on entry
-    assert score_qqq_alpha(good_rec, 120.0, "Technology", cfg, above_sma=False, qqq_bench=0.16)["qualified"] is False
-    assert score_qqq_alpha(good_rec, 120.0, "Technology", cfg, above_sma=True, qqq_bench=0.30)["qualified"] is False
-
-    # Prior negative FCF or zero consecutive positive FCF years rejected on entry
-    assert score_qqq_alpha(dict(good_rec, prev_ttm_fcf=-1e8), 120.0, "Technology", cfg, above_sma=True, qqq_bench=0.16)["qualified"] is False
-    assert score_qqq_alpha(dict(good_rec, consec_pos_fcf_years=0.0), 120.0, "Technology", cfg, above_sma=True, qqq_bench=0.16)["qualified"] is False
-
-    # Exact accounting sign exits (zero arbitrary thresholds)
-    assert score_qqq_alpha(dict(good_rec, ttm_fcf=-1e8), 120.0, "Technology", cfg)["exit_reason"] == "QQQ_ALPHA_NON_POSITIVE_CASH_OR_EBIT"
-    assert score_qqq_alpha(dict(good_rec, ttm_op_income=0.0), 120.0, "Technology", cfg)["exit_reason"] == "QQQ_ALPHA_NON_POSITIVE_CASH_OR_EBIT"
-    assert score_qqq_alpha(dict(good_rec, roic=-0.02), 120.0, "Technology", cfg)["exit_reason"] == "QQQ_ALPHA_NON_POSITIVE_ROIC"
-    # Modest SBC dilution exceeding cash yield alone stays qualified when total owner_return > QQQ CAGR
-    assert score_qqq_alpha(dict(good_rec, share_dilution_yoy=0.06), 120.0, "Technology", cfg, above_sma=True, qqq_bench=0.16)["qualified"] is True
-    # Extreme dilution wiping out total owner_return (5.33% + 20% - 26% < 0) triggers exit
-    assert score_qqq_alpha(dict(good_rec, share_dilution_yoy=0.26), 120.0, "Technology", cfg)["exit_reason"] == "QQQ_ALPHA_NON_POSITIVE_OWNER_RETURN"
-    # Simultaneous revenue and operating-income contraction triggers exit
-    assert score_qqq_alpha(dict(good_rec, rev_growth=-0.05, op_income_growth=-0.10), 120.0, "Technology", cfg)["exit_reason"] == "QQQ_ALPHA_FUNDAMENTAL_CONTRACTION"
-
-
 def test_sec_sector_flag_reit_financial_utility_exclusion():
     from strategies._sec_fundamentals import FundamentalTimeline, _extract_raw_fact_series
-    from strategies.qqq_alpha import score_qqq_alpha
 
     def _companyfacts_with_tag(extra_tag: str) -> dict:
         rev_entries = []
@@ -1254,8 +1123,6 @@ def test_sec_sector_flag_reit_financial_utility_exclusion():
             }
         }
 
-    strat = get_strategy("qqq_alpha")
-    cfg = strat.prepare_config()
     check_day = to_day_i64(pd.Timestamp("2025-03-01"))
 
     for tag, expected_flag in (
@@ -1270,63 +1137,6 @@ def test_sec_sector_flag_reit_financial_utility_exclusion():
         snap = tl.as_of(check_day)
         assert snap is not None
         assert snap["sec_sector_flag"] == expected_flag
-
-        # qqq_alpha excludes Financials (1), Real Estate (2), and Utilities (3) even when sector metadata is missing
-        res = score_qqq_alpha(snap, 60.0, "", cfg)
-        assert res["qualified"] is False
-        assert res["exit_reason"] == "QQQ_ALPHA_EXCLUDED_SECTOR"
-
-
-def test_qqq_alpha_split_adjusted_market_cap_and_ev():
-    strat = get_strategy("qqq_alpha")
-    cfg = strat.prepare_config()
-
-    # Simulate a compounder with two splits strictly between filing (2019-02-15) and eval_idx (2020-02-03):
-    # 4:1 on 2019-06-15 and 10:1 on 2019-10-15 -> 40x factor.
-    # Adjusted close is $0.50 ($20.00 pre-split equivalent), filed shares = 500M unsplit -> $10B market cap, $9B EV.
-    dates = pd.bdate_range("2019-01-02", "2020-03-02")
-    eval_idx = int(np.searchsorted(dates, pd.Timestamp("2020-02-03")))
-    closes = np.linspace(0.49, 0.50, len(dates))
-    closes[eval_idx] = 0.50
-    splits = np.zeros(len(dates))
-    split1_idx = int(np.searchsorted(dates, pd.Timestamp("2019-06-15")))
-    split2_idx = int(np.searchsorted(dates, pd.Timestamp("2019-10-15")))
-    splits[split1_idx] = 4.0
-    splits[split2_idx] = 10.0
-
-    # Keep dollar volume strong ($0.50 * 80M = $40M >= $3M)
-    df = pd.DataFrame({
-        "Date": dates,
-        "Open": closes * 0.99,
-        "High": closes * 1.01,
-        "Low": closes * 0.98,
-        "Close": closes,
-        "Volume": np.full(len(dates), 80_000_000.0),
-        "Stock Splits": splits,
-    })
-    df.attrs["ticker"] = "SPLT"
-
-    strat.set_fundamental_data({
-        "SPLT": [{
-            "filed": "2019-02-15",
-            "ttm_revenue": 4.0e9,
-            "ttm_op_income": 1.0e9,
-            "ttm_fcf": 500_000_000.0,
-            "total_cash": 1.5e9,
-            "total_debt": 500_000_000.0,
-            "roic": 0.30,
-            "diluted_shares": 500_000_000.0,
-            "share_dilution_yoy": 0.0,
-        }]
-    })
-    strat.set_qqq_data(None)
-
-    precomp = strat.precompute_history(df, dates[-1], cfg)
-    assert precomp is not None and len(precomp["breakouts"]) > 0
-    cand_pre = strat.evaluate_precomputed_entry(precomp, eval_idx, cfg, sector="Technology", is_backtest=True)
-    assert cand_pre is not None and cand_pre["date"] == dates[eval_idx].strftime("%Y-%m-%d")
-    assert cand_pre["fcf_yield"] == pytest.approx(500_000_000.0 / 9_000_000_000.0, rel=1e-3)
-    assert cand_pre["ebit_yield"] == pytest.approx(1_000_000_000.0 / 9_000_000_000.0, rel=1e-3)
 
 
 def test_summary_includes_open_positions_mark_to_market_metrics():
@@ -1399,7 +1209,7 @@ def test_summary_includes_open_positions_mark_to_market_metrics():
     assert sm["avg_duration_days"] > 900.0
     assert sm["avg_duration_bars"] > 600.0
 
-    state = create_empty_portfolio_state("daily", mode="backtest", max_positions=3, strategy_name="qqq_alpha")
+    state = create_empty_portfolio_state("daily", mode="backtest", max_positions=3, strategy_name="test_strategy")
     state["metadata"]["last_processed_date"] = "2024-01-02"
     state["open_positions"] = open_pos
     state["closed_trades"] = closed
@@ -1412,7 +1222,6 @@ def test_summary_includes_open_positions_mark_to_market_metrics():
 
 def test_sec_audit_fixes_debt_capex_ni_and_capital_floor():
     from strategies._sec_fundamentals import FundamentalTimeline, _extract_raw_fact_series
-    from strategies.qqq_alpha import score_qqq_alpha
     from time_utils import to_day_i64
 
     # 1) LongTermDebt (total) + LongTermDebtCurrent must NOT double-count current portion
@@ -1487,57 +1296,6 @@ def test_sec_audit_fixes_debt_capex_ni_and_capital_floor():
     assert np.isnan(snap["share_dilution_yoy"])
     # Negative equity (-600M) + 500M debt = -100M -> floored at max(debt=500M, 20% rev=200M) = 500M -> FCF ROIC = 250/500 = 0.50
     assert snap["fcf_roic"] == pytest.approx(0.50, rel=1e-4)
-
-    a_cfg = get_strategy("qqq_alpha").prepare_config()
-    assert score_qqq_alpha(snap, 50.0, "Technology", a_cfg)["exit_reason"] == "QQQ_ALPHA_MISSING_CAPEX"
-
-
-def test_strategy_guardrails_dilution_and_concentration_trim():
-    from strategies.qqq_alpha import score_qqq_alpha
-
-    strat = get_strategy("qqq_alpha")
-    cfg = strat.prepare_config()
-    dates = pd.bdate_range("2024-07-01", "2024-09-20")
-    df = pd.DataFrame({
-        "Date": dates,
-        "Open": 80.0,
-        "High": 81.0,
-        "Low": 79.0,
-        "Close": 80.0,
-        "Volume": 2_000_000.0,
-    })
-
-    base_rec = {
-        "filed": "2024-02-01",
-        "ttm_revenue": 10e9,
-        "ttm_op_income": 2.8e9,
-        "ttm_fcf": 1.6e9,
-        "total_cash": 2e9,
-        "total_debt": 500e6,
-        "roic": 0.28,
-        "diluted_shares": 400_000_000.0,  # At $80 -> EV $30.5B -> FCF/EV ~5.25%
-        "share_dilution_yoy": 0.0,
-    }
-    assert score_qqq_alpha(base_rec, 80.0, "Technology", cfg)["qualified"] is True
-    # Extreme dilution wiping out total owner_return fails owner-return sign check
-    assert score_qqq_alpha(dict(base_rec, share_dilution_yoy=0.35), 80.0, "Technology", cfg)["qualified"] is False
-
-    # Weight > half of active sleeve (25% of total equity) trims back to slot_budget (10%)
-    strat.set_fundamental_data({"MEGA": [base_rec]})
-    strat.set_qqq_data(None)
-    pos_mega = {
-        "ticker": "MEGA",
-        "sector": "Technology",
-        "entry_price": 40.0,
-        "current_price": 80.0,
-        "shares": 400,  # $32,000 / $100,000 = 32% (> 25% trigger)
-        "bars_held": 100,
-        "last_checked_filed_d": -1,
-    }
-    trim_res = strat.manage_position(pos_mega, df, dates[-1], cfg, portfolio_equity=100_000.0)
-    assert trim_res is not None and not trim_res.get("exit")
-    assert trim_res["trim_pct"] == pytest.approx(0.22, abs=1e-4)
-    assert "QQQ_ALPHA_CONCENTRATION_TRIM" in trim_res["trim_reason"]
 
 
 def test_after_tax_benchmarks_exit_tax_and_report_entry_dates():
@@ -1614,7 +1372,7 @@ def test_after_tax_benchmarks_exit_tax_and_report_entry_dates():
     assert summary["qqq_after_tax_equity"] == 130_000.0
     assert summary["cagr_pct"] > 0.0
 
-    state = create_empty_portfolio_state("daily", mode="backtest", max_positions=3, strategy_name="qqq_alpha", account_id="qqq_alpha")
+    state = create_empty_portfolio_state("daily", mode="backtest", max_positions=3, strategy_name="test_strategy", account_id="test_strategy")
     state["metadata"]["last_processed_date"] = "2025-01-02"
     state["open_positions"] = open_pos
     state["equity_curve"] = curve
@@ -1628,33 +1386,10 @@ def test_after_tax_benchmarks_exit_tax_and_report_entry_dates():
     assert "CAGR:" in txt and "Calmar:" in txt
 
 
-def test_split_adjusted_yield_and_remaining_slot_sizing():
+def test_remaining_slot_sizing():
     from strategies.base import BaseStrategy, BaseStrategyConfig
-    from strategies.qqq_alpha import score_qqq_alpha
 
-    # 1) Split-adjusted close ($100) with unsplit pre-10:1 SEC diluted shares (100M):
-    #    Without share_split_mult=10.0, EV looks like $10B -> 10% FCF yield.
-    #    With share_split_mult=10.0, EV is $100B -> 1.0% FCF yield.
-    cfg = get_strategy("qqq_alpha").prepare_config()
-    snap = {
-        "ttm_revenue": 10e9,
-        "ttm_op_income": 2.5e9,
-        "ttm_fcf": 1.0e9,
-        "roic": 0.30,
-        "diluted_shares": 100_000_000.0,
-        "total_debt": 0.0,
-        "total_cash": 0.0,
-        "share_dilution_yoy": 0.0,
-    }
-    unadjusted = score_qqq_alpha(snap, 100.0, "Technology", cfg, share_split_mult=1.0)
-    assert unadjusted["qualified"] is True
-    assert unadjusted["fcf_yield"] == pytest.approx(0.10, abs=1e-4)
-
-    adjusted = score_qqq_alpha(snap, 100.0, "Technology", cfg, share_split_mult=10.0)
-    assert adjusted["qualified"] is True
-    assert adjusted["fcf_yield"] == pytest.approx(0.01, abs=1e-4)
-
-    # 2) Replacement entry respects exact strategy notional_pct (no timing-luck cash dump into 1 slot)
+    # Replacement entry respects exact strategy notional_pct (no timing-luck cash dump into 1 slot)
     class _FakeSlotStrategy(BaseStrategy):
         name = "fake_slot"
         timeframe = "daily"
@@ -1748,266 +1483,12 @@ def test_expected_return_ranking_and_env_overrides(monkeypatch):
     assert est_g == pytest.approx(0.45 * 0.20 + 0.35 * 0.10 + 0.20 * 0.15, abs=1e-6)
     assert exp_ret == pytest.approx(0.04 + est_g, abs=1e-6)
 
-    # qqq_alpha ranks directly by unified owner_return (%/yr) so a high-growth
-    # compounder beats a mature buyback stock without ordinal distortion!
-    strat = get_strategy("qqq_alpha")
-    compounder = {"ticker": "NVDA", "durable_roic": 0.40, "shareholder_yield": 0.02, "sustainable_growth": 0.35, "owner_return": 0.37}
-    buyback = {"ticker": "DPZ", "durable_roic": 0.45, "shareholder_yield": 0.07, "sustainable_growth": 0.11, "owner_return": 0.18}
-    mid = {"ticker": "MSFT", "durable_roic": 0.28, "shareholder_yield": 0.025, "sustainable_growth": 0.20, "owner_return": 0.225}
-    ranked = strat.rank_candidates([buyback, mid, compounder])
-    assert [c["ticker"] for c in ranked] == ["NVDA", "MSFT", "DPZ"]
 
-    # Ties break by durable_roic, then shareholder_yield
-    tie_lo = {"ticker": "T1", "durable_roic": 0.25, "shareholder_yield": 0.03, "owner_return": 0.25}
-    tie_hi = {"ticker": "T2", "durable_roic": 0.35, "shareholder_yield": 0.02, "owner_return": 0.25}
-    assert sorted([tie_lo, tie_hi], key=strat.rank_key)[0]["ticker"] == "T2"
-
-    # Env overrides cleanly toggle QQQ cash sweep, max_positions, and max_exposure
-    monkeypatch.setenv("CASH_SWEEP_TICKER", "off")
-    monkeypatch.setenv("QQQ_ALPHA_MAX_POSITIONS", "4")
-    monkeypatch.setenv("QQQ_ALPHA_MAX_EXPOSURE", "0.40")
-    cfg_ovr = strat.prepare_config()
-    assert strat.cash_sweep_ticker(cfg_ovr) is None
-    assert strat.max_positions(cfg_ovr) == 4
-    assert strat.max_total_exposure(cfg_ovr) == pytest.approx(0.40)
-    assert strat.max_position_weight(cfg_ovr) == pytest.approx(0.10)
-
-    for truthy in ("on", "ON", "true", "yes", "1"):
-        monkeypatch.setenv("CASH_SWEEP_TICKER", truthy)
-        assert strat.cash_sweep_ticker(strat.prepare_config()) == "QQQ"
-
-
-def test_qqq_cash_sweep_and_auto_redemption_for_stock_entry():
-    from portfolio_bot import create_empty_portfolio_state, step_portfolio_session
-    from telegram_report import format_report_text
-
-    strat = get_strategy("qqq_alpha")
-    cfg = strat.prepare_config()
-    assert strat.cash_sweep_ticker(cfg) == "QQQ"
-
-    dates = pd.bdate_range("2024-01-02", periods=260)
-    t = np.arange(len(dates), dtype=float)
-
-    def _mk_bars(c0: float, c1: float, tk: str, amp: float = 0.01) -> pd.DataFrame:
-        cl = np.linspace(c0, c1, len(dates)) * (1.0 + amp * np.sin(t / 3.0))
-        df = pd.DataFrame({
-            "Date": dates,
-            "Open": cl * 0.999,
-            "High": cl * 1.005,
-            "Low": cl * 0.995,
-            "Close": cl,
-            "Volume": np.full(len(dates), 5_000_000.0),
-        })
-        df.attrs["ticker"] = tk
-        return df
-
-    spy_df = _mk_bars(450.0, 490.0, "SPY", amp=0.01)
-    qqq_df = _mk_bars(400.0, 440.0, "QQQ", amp=0.012)
-    cmpd_df = _mk_bars(80.0, 120.0, "CMPD", amp=0.015)
-
-    # SEC filing only appears on dates[-1], so dates[-10] has idle cash swept into QQQ first
-    strat.set_fundamental_data({
-        "CMPD": [{
-            "filed": dates[-1].strftime("%Y-%m-%d"),
-            "ttm_revenue": 10e9,
-            "ttm_op_income": 3.0e9,
-            "ttm_fcf": 2.4e9,
-            "total_cash": 4e9,
-            "total_debt": 1e9,
-            "roic": 0.32,
-            "diluted_shares": 400_000_000.0,
-            "share_dilution_yoy": -0.01,
-        }]
-    })
-
-    fx = FxRateProvider(
-        preload_history=False,
-        static_rates={
-            dates[-10].strftime("%Y-%m-%d"): 3.65,
-            dates[-1].strftime("%Y-%m-%d"): 3.65,
-        },
-    )
-    st = create_empty_portfolio_state(
-        "daily",
-        mode="backtest",
-        max_positions=strat.max_positions(cfg),
-        strategy_name=strat.name,
-        account_id=strat.account_id,
-    )
-
-    # Day 1: no qualifying stock -> sweeps 100% idle cash into QQQ
-    st = step_portfolio_session(
-        state=st,
-        session_date=dates[-10],
-        raw_market_data={"CMPD": cmpd_df},
-        sector_map={"CMPD": "Technology"},
-        spy_bars=spy_df,
-        qqq_bars=qqq_df,
-        sector_rs_map={},
-        fx_provider=fx,
-        cfg=cfg,
-        is_backtest=True,
-        bars_pre_finalized=True,
-        log_verbose=False,
-        strategy=strat,
-        reference_data_ready=True,
-    )
-    assert st["summary"]["stock_positions_count"] == 0
-    assert st["summary"]["cash_sweep_value"] > 99_000.0
-    assert st["cash"] >= 0.0
-    assert any(p.get("is_cash_sweep") and p["ticker"] == "QQQ" for p in st["open_positions"])
-
-    # Day 2: CMPD qualifies -> auto-redeems just enough QQQ (with tax/fees) to buy CMPD
-    st = step_portfolio_session(
-        state=st,
-        session_date=dates[-1],
-        raw_market_data={"CMPD": cmpd_df},
-        sector_map={"CMPD": "Technology"},
-        spy_bars=spy_df,
-        qqq_bars=qqq_df,
-        sector_rs_map={},
-        fx_provider=fx,
-        cfg=cfg,
-        is_backtest=True,
-        bars_pre_finalized=True,
-        log_verbose=False,
-        strategy=strat,
-        reference_data_ready=True,
-    )
-    assert st["cash"] >= 0.0
-    assert st["summary"]["stock_positions_count"] == 1
-    assert st["summary"]["cash_sweep_value"] > 85_000.0
-    assert any(p["ticker"] == "CMPD" and not p.get("is_cash_sweep") for p in st["open_positions"])
-    assert any(p["ticker"] == "QQQ" and p.get("is_cash_sweep") for p in st["open_positions"])
-    assert any(t["ticker"] == "QQQ" and t["exit_reason"] == "CASH_SWEEP_FUND_ENTRY" for t in st["closed_trades"])
-
-    txt = format_report_text(st, report_kind="daily")
-    assert "Open Positions (1/5 + 1 sweep):" in txt
-    assert "QQQ [CASH SWEEP]" in txt
-
-
-def test_qqq_alpha_adaptive_sizing_exits_2x_etfs_and_stats_exclusion():
+def test_cash_sweep_excluded_from_stock_trade_stats():
     from israeli_tax import IsraeliTaxLedger
     from portfolio_bot import compute_portfolio_summary
-    from strategies.qqq_alpha import compute_adaptive_allocation_pct
 
-    # Expected-return edge sizing inside slot_budget=0.10 (zero vol penalty on compounders):
-    # 0 when owner_return <= qqq_bench
-    assert compute_adaptive_allocation_pct(0.10, 0.14, 0.16) == 0.0
-    # owner_return 32% vs QQQ 16% -> edge_ratio=0.50 -> 5.0%
-    assert compute_adaptive_allocation_pct(0.10, 0.32, 0.16) == pytest.approx(0.05)
-    # owner_return 48% vs QQQ 16% -> edge_ratio=2/3 -> 6.67%
-    assert compute_adaptive_allocation_pct(0.10, 0.48, 0.16) == pytest.approx(0.0667)
-    # Bear benchmark (qqq_bench <= 0), positive owner_return -> full slot_budget 10%
-    assert compute_adaptive_allocation_pct(0.10, 0.25, -0.10) == pytest.approx(0.10)
-
-    strat = get_strategy("qqq_alpha")
-    cfg = strat.prepare_config()
-    assert strat.cash_sweep_ticker(cfg) == "QQQ"
-    assert strat.min_cash_sweep_usd(cfg) == 0.0
-    assert strat.max_positions(cfg) == 5
-    assert strat.max_total_exposure(cfg) == pytest.approx(0.50)
-    assert strat.max_position_weight(cfg) == pytest.approx(0.10)
-    assert cfg.use_leveraged_etfs is True
-    assert strat.accept_candidate({"above_sma": False, "durable_roic": 0.30, "owner_return": 0.30, "qqq_bench": 0.16}, cfg)[0] is False
-    assert strat.accept_candidate({"above_sma": True, "durable_roic": 0.12, "owner_return": 0.30, "qqq_bench": 0.16}, cfg)[0] is False
-    assert strat.accept_candidate({"above_sma": True, "durable_roic": 0.30, "owner_return": 0.15, "qqq_bench": 0.16}, cfg)[0] is False
-    assert strat.accept_candidate({"above_sma": True, "durable_roic": 0.30, "owner_return": 0.30, "qqq_bench": 0.16}, cfg)[0] is True
-    assert strat.leveraged_etf_for_candidate({"ticker": "NVDA", "above_sma": True}, cfg) == "NVDL"
-    assert strat.leveraged_etf_for_candidate({"ticker": "NVDA", "above_sma": False}, cfg) is None
-
-    dates = pd.bdate_range("2023-01-02", periods=260)
-    t = np.arange(len(dates), dtype=float)
-    qqq_up_cl = np.linspace(300.0, 400.0, len(dates)) * (1.0 + 0.01 * np.sin(t / 3.0))
-    qqq_df = pd.DataFrame({
-        "Date": dates,
-        "Open": qqq_up_cl,
-        "High": qqq_up_cl * 1.01,
-        "Low": qqq_up_cl * 0.99,
-        "Close": qqq_up_cl,
-        "Volume": np.full(len(dates), 10_000_000.0),
-    })
-    falling_cl = np.concatenate([np.full(130, 120.0), np.linspace(120.0, 80.0, 130)])
-    falling_df = pd.DataFrame({
-        "Date": dates,
-        "Open": falling_cl,
-        "High": falling_cl * 1.01,
-        "Low": falling_cl * 0.99,
-        "Close": falling_cl,
-        "Volume": np.full(len(dates), 3_000_000.0),
-    })
-    strong_sec = {
-        "filed": dates[0].strftime("%Y-%m-%d"),
-        "ttm_revenue": 10e9,
-        "rev_growth": 0.18,
-        "ttm_op_income": 3.5e9,
-        "op_income_growth": 0.22,
-        "ttm_fcf": 3.0e9,
-        "prev_ttm_fcf": 2.4e9,
-        "total_cash": 4e9,
-        "total_debt": 1e9,
-        "roic": 0.32,
-        "avg_5y_fcf_roic": 0.30,
-        "diluted_shares": 400_000_000.0,
-        "share_dilution_yoy": -0.02,
-    }
-    shrinking_sec = dict(strong_sec, rev_growth=-0.04, op_income_growth=-0.09)
-    strat.set_qqq_data(qqq_df)
-    strat.set_fundamental_data({"NVDA": [strong_sec], "ADBE": [strong_sec], "SHRK": [shrinking_sec]})
-
-    # 1) Immediate 2x ETF de-leverage when underlying breaks below SMA(252)
-    lev_exit = strat.manage_position(
-        {
-            "ticker": "NVDL",
-            "underlying_ticker": "NVDA",
-            "is_leveraged_etf": True,
-            "sector": "Technology",
-            "entry_price": 50.0,
-            "current_price": 40.0,
-            "bars_held": 15,
-            "last_checked_filed_d": -1,
-        },
-        falling_df,
-        dates[-1],
-        cfg,
-    )
-    assert lev_exit is not None and lev_exit.get("exit") is True
-    assert lev_exit["exit_reason"] == "LEV_ETF_TREND_EXIT (below_SMA252)"
-
-    # 2) Tax-deferred Fundamental Hold: 1x compounder with intact fundamentals stays held below SMA(252)
-    hold_1x = strat.manage_position(
-        {
-            "ticker": "ADBE",
-            "sector": "Technology",
-            "entry_price": 120.0,
-            "current_price": 80.0,
-            "bars_held": 180,
-            "last_checked_filed_d": -1,
-        },
-        falling_df,
-        dates[-1],
-        cfg,
-    )
-    assert hold_1x is not None and not hold_1x.get("exit")
-
-    # 3) Fundamental contraction (revenue AND operating income both shrinking) exits 1x
-    fund_exit = strat.manage_position(
-        {
-            "ticker": "SHRK",
-            "sector": "Technology",
-            "entry_price": 120.0,
-            "current_price": 80.0,
-            "bars_held": 180,
-            "last_checked_filed_d": -1,
-        },
-        falling_df,
-        dates[-1],
-        cfg,
-    )
-    assert fund_exit is not None and fund_exit.get("exit") is True
-    assert fund_exit["exit_reason"] == "QQQ_ALPHA_FUNDAMENTAL_CONTRACTION"
-
-    # 4) Stock-level trade metrics exclude QQQ cash-sweep sleeves while equity keeps them
+    # Stock-level trade metrics exclude QQQ cash-sweep sleeves while equity keeps them
     ledger = IsraeliTaxLedger()
     sm = compute_portfolio_summary(
         initial_capital=100_000.0,
@@ -2050,7 +1531,7 @@ def test_qqq_alpha_adaptive_sizing_exits_2x_etfs_and_stats_exclusion():
             {
                 "ticker": "AAPL",
                 "net_usd_gain": 5_000.0,
-                "exit_reason": "QQQ_ALPHA_FUNDAMENTAL_CONTRACTION",
+                "exit_reason": "FUNDAMENTAL_EXIT",
                 "r_multiple": 2.5,
                 "duration_days": 200,
                 "duration_bars": 140,
@@ -2070,5 +1551,238 @@ def test_qqq_alpha_adaptive_sizing_exits_2x_etfs_and_stats_exclusion():
     assert sm["wins"] == 2
     assert sm["losses"] == 0
     assert sm["win_rate_pct"] == pytest.approx(100.0)
+
+
+def test_sec_assets_asset_growth_gross_profitability_and_accruals():
+    from strategies._sec_fundamentals import FundamentalTimeline, _extract_raw_fact_series
+    from time_utils import to_day_i64
+
+    companyfacts = {
+        "facts": {
+            "us-gaap": {
+                "Revenues": {
+                    "units": {
+                        "USD": [
+                            {"form": "10-K", "start": "2023-01-01", "end": "2023-12-31", "filed": "2024-02-15", "val": 1_000_000_000.0},
+                            {"form": "10-K", "start": "2024-01-01", "end": "2024-12-31", "filed": "2025-02-15", "val": 1_200_000_000.0},
+                        ]
+                    }
+                },
+                "GrossProfit": {
+                    "units": {
+                        "USD": [
+                            {"form": "10-K", "start": "2023-01-01", "end": "2023-12-31", "filed": "2024-02-15", "val": 500_000_000.0},
+                            {"form": "10-K", "start": "2024-01-01", "end": "2024-12-31", "filed": "2025-02-15", "val": 660_000_000.0},
+                        ]
+                    }
+                },
+                "OperatingIncomeLoss": {
+                    "units": {
+                        "USD": [
+                            {"form": "10-K", "start": "2023-01-01", "end": "2023-12-31", "filed": "2024-02-15", "val": 200_000_000.0},
+                            {"form": "10-K", "start": "2024-01-01", "end": "2024-12-31", "filed": "2025-02-15", "val": 300_000_000.0},
+                        ]
+                    }
+                },
+                "NetIncomeLoss": {
+                    "units": {
+                        "USD": [
+                            {"form": "10-K", "start": "2024-01-01", "end": "2024-12-31", "filed": "2025-02-15", "val": 200_000_000.0},
+                        ]
+                    }
+                },
+                "NetCashProvidedByUsedInOperatingActivities": {
+                    "units": {
+                        "USD": [
+                            {"form": "10-K", "start": "2024-01-01", "end": "2024-12-31", "filed": "2025-02-15", "val": 310_000_000.0},
+                        ]
+                    }
+                },
+                "PaymentsToAcquirePropertyPlantAndEquipment": {
+                    "units": {
+                        "USD": [
+                            {"form": "10-K", "start": "2024-01-01", "end": "2024-12-31", "filed": "2025-02-15", "val": 50_000_000.0},
+                        ]
+                    }
+                },
+                "CashAndCashEquivalentsAtCarryingValue": {
+                    "units": {
+                        "USD": [
+                            {"form": "10-K", "end": "2023-12-31", "filed": "2024-02-15", "val": 100_000_000.0},
+                            {"form": "10-K", "end": "2024-12-31", "filed": "2025-02-15", "val": 200_000_000.0},
+                        ]
+                    }
+                },
+                "Assets": {
+                    "units": {
+                        "USD": [
+                            {"form": "10-K", "end": "2023-12-31", "filed": "2024-02-15", "val": 1_000_000_000.0},
+                            {"form": "10-K", "end": "2024-12-31", "filed": "2025-02-15", "val": 1_100_000_000.0},
+                        ]
+                    }
+                },
+                "StockholdersEquity": {
+                    "units": {
+                        "USD": [
+                            {"form": "10-K", "end": "2023-12-31", "filed": "2024-02-15", "val": 600_000_000.0},
+                            {"form": "10-K", "end": "2024-12-31", "filed": "2025-02-15", "val": 700_000_000.0},
+                        ]
+                    }
+                },
+            }
+        }
+    }
+    raw = _extract_raw_fact_series(companyfacts)
+    tl = FundamentalTimeline.from_raw_series(raw)
+    assert tl is not None
+    snap = tl.as_of(to_day_i64(pd.Timestamp("2025-03-01")))
+    assert snap is not None
+    assert snap["total_assets"] == pytest.approx(1_100_000_000.0)
+    assert snap["asset_growth_yoy"] == pytest.approx(0.10, rel=1e-4)
+    assert snap["gross_profitability"] == pytest.approx(660_000_000.0 / 1_100_000_000.0, rel=1e-4)
+    # Sloan operating cash accruals: (OCF 310M - NI 200M) / Assets 1.1B = +0.10
+    assert snap["cash_accruals_ratio"] == pytest.approx(0.10, rel=1e-4)
+
+
+def test_quality_value_gates_ranking_splits_exits_and_trim():
+    from strategies.quality_value import (
+        compute_composite_factor_scores,
+        score_quality_value,
+    )
+
+    strat = get_strategy("quality_value")
+    cfg = strat.prepare_config()
+    assert strat.universe_scope == "sp500"
+    assert strat.max_positions(cfg) == 15
+    assert strat.max_total_exposure(cfg) == pytest.approx(1.0)
+    assert strat.max_position_weight(cfg) == pytest.approx(1.0 / 15.0)
+    assert strat.cash_sweep_ticker(cfg) == "SPY"
+    assert strat.initial_stop_price({"initial_stop": 0.0}) == 0.0
+
+    rec = {
+        "filed": "2024-02-15",
+        "ttm_revenue": 10e9,
+        "ttm_gross_profit": 6e9,
+        "ttm_op_income": 3e9,
+        "ttm_net_income": 2e9,
+        "ttm_ocf": 3.2e9,
+        "ttm_fcf": 2.6e9,
+        "total_assets": 10e9,
+        "asset_growth_yoy": 0.04,
+        "total_cash": 2e9,
+        "total_debt": 1e9,
+        "diluted_shares": 100_000_000.0,  # At $100 -> Mkt cap $10B, EV $9B -> EBIT/EV = 33.3%
+        "has_capex_data": 1.0,
+        "sec_sector_flag": 0.0,
+        "rev_growth": 0.12,
+        "op_income_growth": 0.15,
+    }
+    ok = score_quality_value(rec, price=100.0, sector="Technology", cfg=cfg)
+    assert ok["qualified"] is True
+    assert ok["gross_profitability"] == pytest.approx(0.60)
+    assert ok["earnings_yield"] == pytest.approx(3.0 / 9.0, rel=1e-4)
+    assert ok["conservative_asset_growth"] == pytest.approx(-0.04)
+    assert ok["cash_accruals_ratio"] == pytest.approx(0.12)
+
+    # Split-adjusted shares: 2:1 split after filing -> Mkt cap $20B, EV $19B
+    split_ok = score_quality_value(rec, price=100.0, sector="Technology", cfg=cfg, share_split_mult=2.0)
+    assert split_ok["earnings_yield"] == pytest.approx(3.0 / 19.0, rel=1e-4)
+
+    # Excluded sectors and accounting sign failures
+    for bad_sec in ("Financials", "Real Estate", "Utilities"):
+        assert score_quality_value(rec, 100.0, bad_sec, cfg)["exit_reason"] == "QV_EXCLUDED_SECTOR"
+    assert score_quality_value(dict(rec, sec_sector_flag=2.0), 100.0, "", cfg)["exit_reason"] == "QV_EXCLUDED_SECTOR"
+    assert score_quality_value(dict(rec, has_capex_data=0.0), 100.0, "Technology", cfg)["exit_reason"] == "QV_MISSING_CAPEX"
+    assert score_quality_value(dict(rec, ttm_gross_profit=0.0), 100.0, "Technology", cfg)["exit_reason"] == "QV_NON_POSITIVE_GROSS_PROFIT"
+    assert score_quality_value(dict(rec, ttm_fcf=-1.0), 100.0, "Technology", cfg)["exit_reason"] == "QV_NON_POSITIVE_EBIT_OR_FCF"
+    assert score_quality_value(dict(rec, total_assets=0.0), 100.0, "Technology", cfg)["exit_reason"] == "QV_MISSING_ASSETS"
+
+    # Cross-sectional equal-weight percentile rank across all 4 academic pillars
+    c_best = {
+        "ticker": "BEST",
+        "gross_profitability": 0.70,
+        "earnings_yield": 0.14,
+        "conservative_asset_growth": -0.02,
+        "cash_accruals_ratio": 0.08,
+    }
+    c_mid = {
+        "ticker": "MID",
+        "gross_profitability": 0.45,
+        "earnings_yield": 0.08,
+        "conservative_asset_growth": -0.08,
+        "cash_accruals_ratio": 0.02,
+    }
+    c_weak = {
+        "ticker": "WEAK",
+        "gross_profitability": 0.20,
+        "earnings_yield": 0.03,
+        "conservative_asset_growth": -0.25,
+        "cash_accruals_ratio": -0.05,
+    }
+    ranked = compute_composite_factor_scores([c_weak, c_mid, c_best])
+    assert [c["ticker"] for c in ranked] == ["BEST", "MID", "WEAK"]
+    assert ranked[0]["conviction"] == pytest.approx(100.0)
+    assert ranked[1]["conviction"] == pytest.approx(50.0)
+    assert ranked[2]["conviction"] == pytest.approx(0.0)
+
+    # Thesis break vs annual contraction hold/exit + concentration trim
+    dates = pd.bdate_range("2024-01-02", periods=20)
+    df = pd.DataFrame({
+        "Date": dates,
+        "Open": 100.0,
+        "High": 101.0,
+        "Low": 99.0,
+        "Close": 100.0,
+        "Volume": 2_000_000.0,
+    })
+    strat.set_fundamental_data({
+        "CONT": [dict(rec, filed="2024-01-10", rev_growth=-0.03, op_income_growth=-0.06)],
+        "BRK": [dict(rec, filed="2024-01-10", ttm_fcf=-1e8)],
+    })
+    # Before 252 bars: contraction alone does not force exit (low-turnover hold)
+    hold_early = strat.manage_position(
+        {"ticker": "CONT", "sector": "Technology", "shares": 50, "current_price": 100.0, "bars_held": 100, "last_checked_filed_d": -1},
+        df,
+        dates[-1],
+        cfg,
+        portfolio_equity=100_000.0,
+    )
+    assert hold_early is not None and not hold_early.get("exit")
+
+    # At >= 252 bars: simultaneous revenue & operating income contraction exits
+    exit_annual = strat.manage_position(
+        {"ticker": "CONT", "sector": "Technology", "shares": 50, "current_price": 100.0, "bars_held": 260, "last_checked_filed_d": -1},
+        df,
+        dates[-1],
+        cfg,
+        portfolio_equity=100_000.0,
+    )
+    assert exit_annual is not None and exit_annual.get("exit") is True
+    assert exit_annual["exit_reason"] == "QV_FUNDAMENTAL_CONTRACTION"
+
+    # Accounting failure (negative FCF) exits immediately regardless of bars_held
+    exit_brk = strat.manage_position(
+        {"ticker": "BRK", "sector": "Technology", "shares": 50, "current_price": 100.0, "bars_held": 10, "last_checked_filed_d": -1},
+        df,
+        dates[-1],
+        cfg,
+        portfolio_equity=100_000.0,
+    )
+    assert exit_brk is not None and exit_brk.get("exit") is True
+    assert exit_brk["exit_reason"] == "QV_NON_POSITIVE_EBIT_OR_FCF"
+
+    # Concentration trim: > 2.5 * (1/15) = 16.67% trims back to 6.67%
+    trim_res = strat.manage_position(
+        {"ticker": "CONT", "sector": "Technology", "shares": 250, "current_price": 100.0, "bars_held": 100, "last_checked_filed_d": -1},
+        df,
+        dates[-1],
+        cfg,
+        portfolio_equity=100_000.0,
+    )
+    assert trim_res is not None and not trim_res.get("exit")
+    assert trim_res["trim_pct"] == pytest.approx(0.25 - (1.0 / 15.0), abs=1e-4)
+    assert "QV_CONCENTRATION_TRIM" in trim_res["trim_reason"]
+
+
 
 

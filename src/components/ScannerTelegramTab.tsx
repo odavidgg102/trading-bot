@@ -51,14 +51,6 @@ export function ScannerTelegramTab({ state }: ScannerTelegramTabProps) {
       label: 'Multi-Month Replay Across All Strategies (Dry Run -> data/accounts/<strategy>/test_sim_*.json)',
       cmd: 'python bot/portfolio_bot.py --all --sim-start 2026-08-01 --sim-end 2026-12-11 --dry-run',
     },
-    {
-      label: 'Target S&P 500 Quality FCF Aristocrats (quality_fcf)',
-      cmd: 'python bot/portfolio_bot.py --strategy quality_fcf --as-of-date 2026-11-20 --dry-run',
-    },
-    {
-      label: 'Target Fundsmith Quality Compounders (fundsmith)',
-      cmd: 'python bot/portfolio_bot.py --strategy fundsmith --as-of-date 2026-11-20 --dry-run',
-    },
   ];
 
   const copyText = (key: string, text: string) => {
