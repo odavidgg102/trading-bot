@@ -7,51 +7,44 @@ strategy grounded in the empirical large-cap asset-pricing literature:
   1. Gross Profitability (Novy-Marx, 2013, JFE; Novy-Marx & Medhat, 2025, NBER):
        `TTM Gross Profit / Operating Assets` (sector-median adjusted)
      Top-line asset productivity; immune to R&D/SG&A expensing distortions and
-     bottom-line accounting noise. Subsumes broad "quality", defensive equity,
-     and intangible-adjusted value strategies in empirical retrospectives.
+     bottom-line accounting noise.
 
   2. Cash Operating Profitability (Ball, Gerakos, Linnainmaa & Nikolaev, 2016, JFE):
        `TTM Operating Cash Flow / Operating Assets` (sector-median adjusted)
      Strips out working-capital accruals directly, subsuming Sloan's (1996)
-     standalone accruals anomaly without rewarding depressed-earnings cyclicals
-     or penalizing growth CapEx (uses OCF, not FCF).
+     standalone accruals anomaly without penalizing growth CapEx (uses OCF, not FCF).
 
-Both ratios use **Operating Assets** (`Total Assets - Cash & ST Investments`,
-guarded against misaligned XBRL tags) because excess cash earns interest income
-below operating profit, not gross profit or OCF. Both are **industry-adjusted**
-by subtracting each sector's median (Novy-Marx 2013, Sec. 3.3), removing the
-pre-ASC-842 off-balance-sheet retail lease distortion without hardcoded sector
-quotas or magic thresholds.
+  3. Classic 12-1 Month Momentum (Jegadeesh & Titman, 1993; Asness et al., 2013):
+       `Close[t-21] / Close[t-252] - 1`
+     Skips the most recent month to avoid short-term reversal. Paired with
+     profitability ("Quality + Momentum"), avoids buying collapsing falling
+     knives and stagnant monopolies.
 
-Deliberately omitted:
-  - Valuation multiples (`EBIT/EV`, `P/B`): GAAP expenses R&D/intangibles,
-    misclassifying high-return compounders as "expensive" and tilting into
-    cyclicals/value traps.
-  - Asset-growth penalty (`-asset_growth_yoy`): penalizes organic reinvestment
-    by high-return businesses.
-  - Standalone Sloan accruals (`(OCF - NI) / Assets`): rewards low net income
-    relative to cash flow (depreciation-heavy cyclicals) rather than true
-    profitability.
-  - Concentration trim (`2.5x`): triggers premature 25% Israeli capital gains
-    tax on compounding winners.
+Both profitability ratios use **Operating Assets** (`Total Assets - Cash & ST
+Investments`, 10% floor guard) and are **industry-adjusted** by subtracting each
+sector's median (Novy-Marx 2013, Sec. 3.3) to remove pre-ASC-842 retail lease
+distortion without hardcoded sector quotas.
 
 Execution & risk rules (zero tuned thresholds):
   - Point-in-time S&P 500 (`universe_scope = "sp500"`), indexed strictly by
     SEC EDGAR XBRL `filed` dates (`filed <= session_date`).
-  - Excludes Financials (1), Real Estate (2), and Utilities (3) because
-    balance-sheet total assets are structurally incomparable.
+  - Excludes Financials (1), Real Estate (2), and Utilities (3).
   - Accounting sign gates only: `TTM Revenue > 0`, `TTM Gross Profit > 0`,
     `TTM OCF > 0`, `Total Assets > 0`.
-  - Equal-weight cross-sectional percentile rank across the 2 industry-adjusted
-    operating-asset profitability ratios (50% / 50%).
+  - Equal-weight cross-sectional percentile rank across the 3 pillars (1/3 each;
+    averages available finite pillars for newer listings).
   - Up to 15 equal-weight positions (`6.67%` each), residual cash swept into
     `SPY` (overridable via `CASH_SWEEP_TICKER`).
   - No price stop-losses (`initial_stop = 0.0`) and no arbitrary concentration
     trim. Exits immediately on a filing sign-gate failure or excluded sector;
     after 1 full year (`>= 252` bars), exits if both revenue and operating
     income contract YoY, or on each annual holding anniversary (`252, 504, ...`
-    bars) if industry-adjusted profitability drops below the S&P 500 median
-    (`conviction < 50.0`).
+    bars) if:
+      (a) industry-adjusted profitability falls below the S&P 500 median
+          (`prof_pct < 50.0`), OR
+      (b) after 2 full years held (`>= 504` bars), trailing 2-year return
+          underperformed `SPY` (`rel_ret_2y_vs_spy < 0.0`) — evicting multi-year
+          dead money without daily whipsaw.
 """
 
 from __future__ import annotations
@@ -91,6 +84,9 @@ EXCLUDED_SECTORS = frozenset({
 })
 EXCLUDED_SEC_SECTOR_FLAGS = frozenset({1, 2, 3})  # Financials, REITs, Regulated Utilities
 ANNUAL_REVIEW_BARS = 252
+DEAD_MONEY_LOOKBACK_BARS = 504  # 2 trading years
+MOM_LONG_BARS = 252
+MOM_SKIP_BARS = 21
 
 
 @dataclass(frozen=True)
@@ -280,38 +276,80 @@ def _sector_median_adjusted(
     return out
 
 
+def _compute_price_metrics(
+    closes: np.ndarray,
+    bar_idx: int,
+    bench_close: pd.Series | None,
+) -> tuple[float, float]:
+    """
+    Strictly causal price metrics at `bar_idx`:
+      - `mom_12_1`: classic Jegadeesh-Titman `Close[t-21] / Close[t-252] - 1`
+      - `rel_ret_2y_vs_spy`: trailing 504-bar return minus SPY trailing 504-bar return
+    """
+    mom_12_1 = float("nan")
+    if bar_idx >= MOM_LONG_BARS:
+        c_lag = _finite_float(closes[bar_idx - MOM_LONG_BARS])
+        c_skip = _finite_float(closes[bar_idx - MOM_SKIP_BARS])
+        if math.isfinite(c_lag) and c_lag > 0.0 and math.isfinite(c_skip) and c_skip > 0.0:
+            mom_12_1 = (c_skip / c_lag) - 1.0
+
+    rel_2y = float("nan")
+    if bar_idx >= DEAD_MONEY_LOOKBACK_BARS and bench_close is not None and len(bench_close) > DEAD_MONEY_LOOKBACK_BARS:
+        c_now = _finite_float(closes[bar_idx])
+        c_2y = _finite_float(closes[bar_idx - DEAD_MONEY_LOOKBACK_BARS])
+        b_now = _finite_float(bench_close.iloc[-1])
+        b_2y = _finite_float(bench_close.iloc[-1 - DEAD_MONEY_LOOKBACK_BARS])
+        if (
+            math.isfinite(c_now) and c_now > 0.0
+            and math.isfinite(c_2y) and c_2y > 0.0
+            and math.isfinite(b_now) and b_now > 0.0
+            and math.isfinite(b_2y) and b_2y > 0.0
+        ):
+            rel_2y = ((c_now / c_2y) - 1.0) - ((b_now / b_2y) - 1.0)
+    return mom_12_1, rel_2y
+
+
 def compute_profitability_scores(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """
-    Cross-sectionally rank qualifying candidates equal-weight (50% / 50%) on
-    industry-adjusted `gross_profitability` (GP/Operating Assets) and
-    `cash_profitability` (OCF/Operating Assets).
-    Writes `conviction` in `[0, 100]` and sorts best-first.
+    Cross-sectionally rank qualifying candidates equal-weight (1/3 each) on:
+      1. Industry-adjusted Gross Profitability (`GP / Operating Assets`)
+      2. Industry-adjusted Cash Operating Profitability (`OCF / Operating Assets`)
+      3. Classic `12-1` Month Price Momentum (`Close[t-21] / Close[t-252] - 1`)
+
+    Also records `prof_pct` (2-pillar profitability percentile in `[0, 100]`) so
+    annual fundamental-decay exits never confuse a temporary price pullback with
+    deteriorating profitability.
     """
     if not candidates:
         return []
     sectors = [str(c.get("sector") or "").strip().lower() for c in candidates]
     gp_vals = [_finite_float(c.get("gross_profitability")) for c in candidates]
     ocf_vals = [_finite_float(c.get("cash_profitability")) for c in candidates]
+    mom_vals = [_finite_float(c.get("mom_12_1")) for c in candidates]
 
     gp_adj = _sector_median_adjusted(gp_vals, sectors)
     ocf_adj = _sector_median_adjusted(ocf_vals, sectors)
 
     gp_ranks = _percentile_ranks(gp_adj)
     ocf_ranks = _percentile_ranks(ocf_adj)
+    mom_ranks = _percentile_ranks(mom_vals)
 
     for i, cand in enumerate(candidates):
-        parts = [r for r in (gp_ranks[i], ocf_ranks[i]) if r is not None]
-        score_01 = (sum(parts) / float(len(parts))) if parts else 0.0
+        prof_parts = [r for r in (gp_ranks[i], ocf_ranks[i]) if r is not None]
+        prof_01 = (sum(prof_parts) / float(len(prof_parts))) if prof_parts else 0.0
+        all_parts = [r for r in (gp_ranks[i], ocf_ranks[i], mom_ranks[i]) if r is not None]
+        score_01 = (sum(all_parts) / float(len(all_parts))) if all_parts else 0.0
         cand["sector_adj_gp"] = round(gp_adj[i], 4) if math.isfinite(gp_adj[i]) else None
         cand["sector_adj_ocf"] = round(ocf_adj[i], 4) if math.isfinite(ocf_adj[i]) else None
+        cand["prof_pct"] = round(prof_01 * 100.0, 2)
         cand["conviction"] = round(score_01 * 100.0, 2)
 
     return sorted(
         candidates,
         key=lambda c: (
             float(c.get("conviction", 0.0)),
+            float(c.get("prof_pct", 0.0)),
             _finite_float(c.get("sector_adj_gp")) if math.isfinite(_finite_float(c.get("sector_adj_gp"))) else -1e9,
-            _finite_float(c.get("sector_adj_ocf")) if math.isfinite(_finite_float(c.get("sector_adj_ocf"))) else -1e9,
             float(c.get("dollar_volume", 0.0)),
         ),
         reverse=True,
@@ -319,16 +357,16 @@ def compute_profitability_scores(candidates: list[dict[str, Any]]) -> list[dict[
 
 
 class ProfitabilityStrategy(BaseStrategy):
-    """Industry-adjusted operating-asset profitability strategy (GP/OA + OCF/OA, Daily 1D)."""
+    """Industry-adjusted operating-asset profitability + 12-1 momentum strategy (Daily 1D)."""
 
     name = "profitability"
     timeframe = "daily"
     universe_scope = "sp500"
     description = (
-        "Industry-adjusted operating-asset profitability on the point-in-time S&P 500: "
-        "equal-weight rank of sector-median-adjusted Novy-Marx Gross Profitability "
-        "(GP / Operating Assets) and BGLN Cash Operating Profitability (OCF / Operating Assets). "
-        "Zero valuation/asset-growth penalties, zero stops, zero concentration trims."
+        "Industry-adjusted operating-asset profitability + classic 12-1 momentum on the "
+        "point-in-time S&P 500: equal-weight rank of sector-median-adjusted GP/OA, OCF/OA, "
+        "and 12-1 month momentum. Annual review exits below-median profitability or 2-year "
+        "underperformers vs SPY; zero stops, zero concentration trims."
     )
 
     def __init__(self) -> None:
@@ -419,6 +457,8 @@ class ProfitabilityStrategy(BaseStrategy):
         dollar_vol: float,
         sector: str,
         sector_rs_pct: float | None,
+        mom_12_1: float = float("nan"),
+        rel_ret_2y_vs_spy: float = float("nan"),
     ) -> dict[str, Any] | None:
         tk = str(ticker or "").upper().strip().replace(".", "-")
         if not tk or tk in NON_EQUITY_EXCLUSIONS:
@@ -444,6 +484,7 @@ class ProfitabilityStrategy(BaseStrategy):
             "consol_low": 0.0,
             "consol_high": float(close_now),
             "conviction": 50.0,  # Overwritten cross-sectionally in rank_candidates()
+            "prof_pct": 50.0,
             "potential": round(ocf * 100.0, 2) if math.isfinite(ocf) else 0.0,
             "headroom_r": 0.0,
             "sector": sector or "Unknown",
@@ -452,6 +493,8 @@ class ProfitabilityStrategy(BaseStrategy):
             "cleanliness_score": round(min(100.0, max(0.0, gp * 100.0)), 1) if math.isfinite(gp) else 0.0,
             "gross_profitability": sc["gross_profitability"],
             "cash_profitability": sc["cash_profitability"],
+            "mom_12_1": float(mom_12_1),
+            "rel_ret_2y_vs_spy": float(rel_ret_2y_vs_spy),
             "filed_d": int(snap.get("filed_d", as_of_d)),
         }
 
@@ -491,6 +534,7 @@ class ProfitabilityStrategy(BaseStrategy):
         if dvol < self.min_dollar_vol(cfg):
             return {"date": None}
 
+        mom_12_1, rel_2y = _compute_price_metrics(closes, len(closes) - 1, bench_close)
         dates_d = series_to_day_i64(work["Date"])
         as_of_d = int(to_day_i64(as_of_day))
         session_str = day_i64_to_str(int(dates_d[-1]))
@@ -504,6 +548,8 @@ class ProfitabilityStrategy(BaseStrategy):
             dollar_vol=dvol,
             sector=sector,
             sector_rs_pct=sector_rs_pct,
+            mom_12_1=mom_12_1,
+            rel_ret_2y_vs_spy=rel_2y,
         )
         return cand if cand is not None else {"date": None}
 
@@ -523,16 +569,18 @@ class ProfitabilityStrategy(BaseStrategy):
         if not tk or tk in NON_EQUITY_EXCLUSIONS:
             return None
         arrays = precomp["arrays"]
-        close_now = float(arrays["close"][bar_idx])
+        closes = arrays["close"]
+        close_now = float(closes[bar_idx])
         vol_now = float(arrays["volume"][bar_idx])
         if not (math.isfinite(close_now) and close_now >= self.min_price(cfg) and vol_now > 0.0):
             return None
-        c20 = arrays["close"][max(0, bar_idx - 19):bar_idx + 1]
+        c20 = closes[max(0, bar_idx - 19):bar_idx + 1]
         v20 = arrays["volume"][max(0, bar_idx - 19):bar_idx + 1]
         dvol = float(np.mean(c20 * v20))
         if dvol < self.min_dollar_vol(cfg):
             return None
 
+        mom_12_1, rel_2y = _compute_price_metrics(closes, bar_idx, bench_close)
         as_of_d = int(precomp["dates_d"][bar_idx])
         session_str = day_i64_to_str(as_of_d)
         return self._build_entry_candidate(
@@ -544,6 +592,8 @@ class ProfitabilityStrategy(BaseStrategy):
             dollar_vol=dvol,
             sector=sector,
             sector_rs_pct=sector_rs_pct,
+            mom_12_1=mom_12_1,
+            rel_ret_2y_vs_spy=rel_2y,
         )
 
     def init_position_fields(self, cand: dict[str, Any], session_str: str) -> dict[str, Any]:
@@ -598,9 +648,14 @@ class ProfitabilityStrategy(BaseStrategy):
                 # Skip on a single-day halt/data gap; retry next trading session
                 continue
             reviewed.add(tk)
-            conv = _finite_float(rec.get("conviction"))
-            if math.isfinite(conv) and conv < 50.0:
-                exits[tk] = f"PROF_RANK_DECAY (pct={conv:.1f}<50)"
+            prof_pct = _finite_float(rec.get("prof_pct", rec.get("conviction")))
+            if math.isfinite(prof_pct) and prof_pct < 50.0:
+                exits[tk] = f"PROF_RANK_DECAY (prof_pct={prof_pct:.1f}<50)"
+                continue
+            bars_held = int(pos.get("bars_held", 0))
+            rel_2y = _finite_float(rec.get("rel_ret_2y_vs_spy"))
+            if bars_held >= DEAD_MONEY_LOOKBACK_BARS and math.isfinite(rel_2y) and rel_2y < 0.0:
+                exits[tk] = f"PROF_2Y_LAGGARD_VS_SPY ({rel_2y * 100:+.1f}%)"
         return exits, reviewed
 
     def manage_position(
