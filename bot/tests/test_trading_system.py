@@ -1667,6 +1667,7 @@ def test_profitability_gates_ranking_and_tax_deferred_exits():
         "ttm_ocf": 3.5e9,
         "ttm_fcf": -0.5e9,  # Heavy growth CapEx must NOT disqualify OCF-based profitability
         "total_assets": 10e9,
+        "total_cash": 2e9,  # Operating Assets = $8B (cash earns interest, not GP/OCF)
         "asset_growth_yoy": 0.40,  # Rapid organic expansion must NOT disqualify
         "has_capex_data": 0.0,
         "sec_sector_flag": 0.0,
@@ -1675,8 +1676,13 @@ def test_profitability_gates_ranking_and_tax_deferred_exits():
     }
     ok = score_profitability(rec, sector="Technology")
     assert ok["qualified"] is True
-    assert ok["gross_profitability"] == pytest.approx(0.60)
-    assert ok["cash_profitability"] == pytest.approx(0.35)
+    assert ok["operating_assets"] == pytest.approx(8e9)
+    assert ok["gross_profitability"] == pytest.approx(6.0 / 8.0)
+    assert ok["cash_profitability"] == pytest.approx(3.5 / 8.0)
+
+    # Misaligned cash >= total_assets is guarded by 10% floor
+    guarded = score_profitability(dict(rec, total_cash=11e9), sector="Technology")
+    assert guarded["operating_assets"] == pytest.approx(1e9)
 
     # Excluded sectors and minimal accounting sign gates
     for bad_sec in ("Financials", "Real Estate", "Utilities"):
@@ -1687,16 +1693,30 @@ def test_profitability_gates_ranking_and_tax_deferred_exits():
     assert score_profitability(dict(rec, ttm_ocf=0.0), "Technology")["exit_reason"] == "PROF_NON_POSITIVE_OCF"
     assert score_profitability(dict(rec, total_assets=0.0), "Technology")["exit_reason"] == "PROF_MISSING_ASSETS"
 
-    # Cross-sectional equal-weight percentile rank (50% GP/A + 50% OCF/A)
+    # Cross-sectional equal-weight percentile rank (50% GP/OA + 50% OCF/OA, global fallback when <5 peers)
     ranked = compute_profitability_scores([
-        {"ticker": "WEAK", "gross_profitability": 0.20, "cash_profitability": 0.08},
-        {"ticker": "MID", "gross_profitability": 0.45, "cash_profitability": 0.20},
-        {"ticker": "BEST", "gross_profitability": 0.70, "cash_profitability": 0.35},
+        {"ticker": "WEAK", "sector": "Technology", "gross_profitability": 0.20, "cash_profitability": 0.08},
+        {"ticker": "MID", "sector": "Technology", "gross_profitability": 0.45, "cash_profitability": 0.20},
+        {"ticker": "BEST", "sector": "Technology", "gross_profitability": 0.70, "cash_profitability": 0.35},
     ])
     assert [c["ticker"] for c in ranked] == ["BEST", "MID", "WEAK"]
     assert ranked[0]["conviction"] == pytest.approx(100.0)
     assert ranked[1]["conviction"] == pytest.approx(50.0)
     assert ranked[2]["conviction"] == pytest.approx(0.0)
+
+    # Industry adjustment (Novy-Marx 2013 Sec. 3.3): removes sector baseline asset-intensity bias
+    retail_peers = [
+        {"ticker": f"R{i}", "sector": "Retail", "gross_profitability": 0.80, "cash_profitability": 0.40}
+        for i in range(5)
+    ] + [{"ticker": "R_AVG", "sector": "Retail", "gross_profitability": 0.82, "cash_profitability": 0.41}]
+    tech_peers = [
+        {"ticker": f"T{i}", "sector": "Technology", "gross_profitability": 0.30, "cash_profitability": 0.20}
+        for i in range(5)
+    ] + [{"ticker": "T_LEAD", "sector": "Technology", "gross_profitability": 0.65, "cash_profitability": 0.45}]
+    ind_ranked = compute_profitability_scores(retail_peers + tech_peers)
+    assert ind_ranked[0]["ticker"] == "T_LEAD"
+    assert ind_ranked[0]["sector_adj_gp"] == pytest.approx(0.35)
+    assert ind_ranked[0]["sector_adj_ocf"] == pytest.approx(0.25)
 
     # Exit & hold rules: no arbitrary concentration trim, tax-deferred hold
     dates = pd.bdate_range("2024-01-02", periods=20)

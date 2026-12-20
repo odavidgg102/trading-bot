@@ -6,10 +6,10 @@ This folder (`bot/`), together with `.github/workflows/` and `data/`, is complet
 
 Parsimonious, peer-reviewed, zero-magic-threshold fundamental stock-picking strategy on the point-in-time S&P 500 (`universe_scope = "sp500"`), indexed strictly by SEC EDGAR XBRL `filed` dates (`filed <= session_date`):
 
-1. **Gross Profitability** (*Novy-Marx, 2013; Novy-Marx & Medhat, 2025 NBER*): `TTM Gross Profit / Total Assets` (higher is better).
-2. **Cash Operating Profitability** (*Ball, Gerakos, Linnainmaa & Nikolaev, 2016 JFE*): `TTM Operating Cash Flow / Total Assets` (higher is better).
+1. **Gross Profitability** (*Novy-Marx, 2013; Novy-Marx & Medhat, 2025 NBER*): `TTM Gross Profit / Operating Assets` (sector-median adjusted).
+2. **Cash Operating Profitability** (*Ball, Gerakos, Linnainmaa & Nikolaev, 2016 JFE*): `TTM Operating Cash Flow / Operating Assets` (sector-median adjusted).
 
-Deliberately omits valuation multiples (`EBIT/EV`), asset-growth penalties (`-asset_growth_yoy`), standalone Sloan accruals, CapEx/FCF gates, price stop-losses, and concentration trims. Excludes Financials, Real Estate, and Utilities; requires positive Revenue, Gross Profit, OCF, and Total Assets. Ranks passing candidates equal-weight (50%/50%) across percentile ranks, holding up to 15 equal-weight positions (`6.67%` each, residual cash swept into `SPY`). Exits immediately on a sign-gate failure or excluded sector, or after 1 year (`>= 252` bars) on simultaneous revenue and operating-income contraction.
+Uses **Operating Assets** (`Total Assets - Cash & ST Investments`, 10% floor guard) so cash-rich balance sheets aren't penalized, and subtracts each sector's median (Novy-Marx 2013, Sec. 3.3) to remove pre-ASC-842 retail lease distortion without hardcoded sector quotas. Deliberately omits valuation multiples (`EBIT/EV`), asset-growth penalties (`-asset_growth_yoy`), standalone Sloan accruals, CapEx/FCF gates, price stop-losses, and concentration trims. Excludes Financials, Real Estate, and Utilities; requires positive Revenue, Gross Profit, OCF, and Total Assets. Ranks passing candidates equal-weight (50%/50%) across percentile ranks, holding up to 15 equal-weight positions (`6.67%` each, residual cash swept into `SPY`). Exits immediately on a sign-gate failure or excluded sector, or after 1 year (`>= 252` bars) on simultaneous revenue and operating-income contraction.
 
 ## Directory Layout
 - `strategies/base.py` — `BaseStrategy` & `BaseStrategyConfig` contract.

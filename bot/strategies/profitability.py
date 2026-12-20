@@ -5,18 +5,25 @@ Parsimonious, peer-reviewed, zero-magic-threshold fundamental stock-picking
 strategy grounded in the empirical large-cap asset-pricing literature:
 
   1. Gross Profitability (Novy-Marx, 2013, JFE; Novy-Marx & Medhat, 2025, NBER):
-       `TTM Gross Profit / Total Assets`
+       `TTM Gross Profit / Operating Assets` (sector-median adjusted)
      Top-line asset productivity; immune to R&D/SG&A expensing distortions and
      bottom-line accounting noise. Subsumes broad "quality", defensive equity,
      and intangible-adjusted value strategies in empirical retrospectives.
 
   2. Cash Operating Profitability (Ball, Gerakos, Linnainmaa & Nikolaev, 2016, JFE):
-       `TTM Operating Cash Flow / Total Assets`
+       `TTM Operating Cash Flow / Operating Assets` (sector-median adjusted)
      Strips out working-capital accruals directly, subsuming Sloan's (1996)
      standalone accruals anomaly without rewarding depressed-earnings cyclicals
      or penalizing growth CapEx (uses OCF, not FCF).
 
-Deliberately omitted (dragged down post-2010 U.S. large-cap performance):
+Both ratios use **Operating Assets** (`Total Assets - Cash & ST Investments`,
+guarded against misaligned XBRL tags) because excess cash earns interest income
+below operating profit, not gross profit or OCF. Both are **industry-adjusted**
+by subtracting each sector's median (Novy-Marx 2013, Sec. 3.3), removing the
+pre-ASC-842 off-balance-sheet retail lease distortion without hardcoded sector
+quotas or magic thresholds.
+
+Deliberately omitted:
   - Valuation multiples (`EBIT/EV`, `P/B`): GAAP expenses R&D/intangibles,
     misclassifying high-return compounders as "expensive" and tilting into
     cyclicals/value traps.
@@ -35,8 +42,8 @@ Execution & risk rules (zero tuned thresholds):
     balance-sheet total assets are structurally incomparable.
   - Accounting sign gates only: `TTM Revenue > 0`, `TTM Gross Profit > 0`,
     `TTM OCF > 0`, `Total Assets > 0`.
-  - Equal-weight cross-sectional percentile rank across the 2 asset-scaled
-    profitability ratios (50% / 50%).
+  - Equal-weight cross-sectional percentile rank across the 2 industry-adjusted
+    operating-asset profitability ratios (50% / 50%).
   - Up to 15 equal-weight positions (`6.67%` each), residual cash swept into
     `SPY` (overridable via `CASH_SWEEP_TICKER`).
   - No price stop-losses (`initial_stop = 0.0`) and no arbitrary concentration
@@ -49,6 +56,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+from statistics import median
 from typing import Any
 
 import numpy as np
@@ -125,15 +133,26 @@ def _finite_float(val: Any) -> float:
     return f if math.isfinite(f) else float("nan")
 
 
+def _operating_assets(total_assets: float, total_cash: float) -> float:
+    """
+    Exclude non-operating cash & ST investments from total assets so
+    numerator (GP / OCF) matches denominator (operating assets).
+    Guards against misaligned XBRL cash tags via a 10% total-asset floor.
+    """
+    if math.isfinite(total_cash) and total_cash > 0.0:
+        return max(total_assets - total_cash, total_assets * 0.10)
+    return total_assets
+
+
 def score_profitability(
     snap: dict[str, Any] | None,
     sector: str = "",
 ) -> dict[str, Any]:
     """
     Evaluate a point-in-time SEC snapshot against minimal accounting sign gates
-    and compute the two asset-scaled profitability metrics:
-      - `gross_profitability` (Novy-Marx, 2013): `TTM Gross Profit / Total Assets`
-      - `cash_profitability` (BGLN, 2016): `TTM OCF / Total Assets`
+    and compute the two operating-asset-scaled profitability metrics:
+      - `gross_profitability` (Novy-Marx, 2013): `TTM Gross Profit / Operating Assets`
+      - `cash_profitability` (BGLN, 2016): `TTM OCF / Operating Assets`
     """
     out: dict[str, Any] = {
         "qualified": False,
@@ -141,6 +160,7 @@ def score_profitability(
         "exit_reason": "PROF_MISSING_FUNDAMENTALS",
         "gross_profitability": float("nan"),
         "cash_profitability": float("nan"),
+        "operating_assets": float("nan"),
         "rev_growth": float("nan"),
         "op_income_growth": float("nan"),
     }
@@ -175,10 +195,10 @@ def score_profitability(
         out["exit_reason"] = "PROF_MISSING_ASSETS"
         return out
 
-    gross_prof = _finite_float(snap.get("gross_profitability"))
-    if not math.isfinite(gross_prof):
-        gross_prof = ttm_gp / total_assets
-    cash_prof = ttm_ocf / total_assets
+    total_cash = _finite_float(snap.get("total_cash"))
+    op_assets = _operating_assets(total_assets, total_cash)
+    gross_prof = ttm_gp / op_assets
+    cash_prof = ttm_ocf / op_assets
 
     out.update({
         "qualified": True,
@@ -186,6 +206,7 @@ def score_profitability(
         "exit_reason": "",
         "gross_profitability": float(gross_prof),
         "cash_profitability": float(cash_prof),
+        "operating_assets": float(op_assets),
         "rev_growth": _finite_float(snap.get("rev_growth")),
         "op_income_growth": _finite_float(snap.get("op_income_growth")),
     })
@@ -220,29 +241,75 @@ def _percentile_ranks(values: list[float]) -> list[float | None]:
     return out
 
 
+def _sector_median_adjusted(
+    values: list[float],
+    sectors: list[str],
+    min_peer_count: int = 5,
+) -> list[float]:
+    """
+    Novy-Marx (2013, Sec. 3.3) industry adjustment: subtract each sector's median
+    so asset-light leased sectors do not dominate capital-intensive ones.
+    Falls back to the cross-sectional median when a sector is unknown or has
+    fewer than `min_peer_count` peers.
+    """
+    global_finite = [v for v in values if math.isfinite(v)]
+    if not global_finite:
+        return [float("nan")] * len(values)
+    global_med = float(median(global_finite))
+
+    by_sec: dict[str, list[float]] = {}
+    for v, s in zip(values, sectors):
+        if s and s != "unknown" and math.isfinite(v):
+            by_sec.setdefault(s, []).append(v)
+
+    sec_meds = {
+        s: float(median(vals))
+        for s, vals in by_sec.items()
+        if len(vals) >= min_peer_count
+    }
+
+    out: list[float] = []
+    for v, s in zip(values, sectors):
+        if not math.isfinite(v):
+            out.append(float("nan"))
+        else:
+            ref = sec_meds.get(s, global_med)
+            out.append(v - ref)
+    return out
+
+
 def compute_profitability_scores(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """
     Cross-sectionally rank qualifying candidates equal-weight (50% / 50%) on
-    `gross_profitability` (GP/Assets) and `cash_profitability` (OCF/Assets).
+    industry-adjusted `gross_profitability` (GP/Operating Assets) and
+    `cash_profitability` (OCF/Operating Assets).
     Writes `conviction` in `[0, 100]` and sorts best-first.
     """
     if not candidates:
         return []
-    n = len(candidates)
-    gp_ranks = _percentile_ranks([_finite_float(c.get("gross_profitability")) for c in candidates])
-    ocf_ranks = _percentile_ranks([_finite_float(c.get("cash_profitability")) for c in candidates])
+    sectors = [str(c.get("sector") or "").strip().lower() for c in candidates]
+    gp_vals = [_finite_float(c.get("gross_profitability")) for c in candidates]
+    ocf_vals = [_finite_float(c.get("cash_profitability")) for c in candidates]
+
+    gp_adj = _sector_median_adjusted(gp_vals, sectors)
+    ocf_adj = _sector_median_adjusted(ocf_vals, sectors)
+
+    gp_ranks = _percentile_ranks(gp_adj)
+    ocf_ranks = _percentile_ranks(ocf_adj)
 
     for i, cand in enumerate(candidates):
         parts = [r for r in (gp_ranks[i], ocf_ranks[i]) if r is not None]
         score_01 = (sum(parts) / float(len(parts))) if parts else 0.0
+        cand["sector_adj_gp"] = round(gp_adj[i], 4) if math.isfinite(gp_adj[i]) else None
+        cand["sector_adj_ocf"] = round(ocf_adj[i], 4) if math.isfinite(ocf_adj[i]) else None
         cand["conviction"] = round(score_01 * 100.0, 2)
 
     return sorted(
         candidates,
         key=lambda c: (
             float(c.get("conviction", 0.0)),
-            _finite_float(c.get("gross_profitability")) if math.isfinite(_finite_float(c.get("gross_profitability"))) else -1e9,
-            _finite_float(c.get("cash_profitability")) if math.isfinite(_finite_float(c.get("cash_profitability"))) else -1e9,
+            _finite_float(c.get("sector_adj_gp")) if math.isfinite(_finite_float(c.get("sector_adj_gp"))) else -1e9,
+            _finite_float(c.get("sector_adj_ocf")) if math.isfinite(_finite_float(c.get("sector_adj_ocf"))) else -1e9,
             float(c.get("dollar_volume", 0.0)),
         ),
         reverse=True,
@@ -250,16 +317,16 @@ def compute_profitability_scores(candidates: list[dict[str, Any]]) -> list[dict[
 
 
 class ProfitabilityStrategy(BaseStrategy):
-    """Academic pure asset profitability strategy (GP/Assets + OCF/Assets, Daily 1D)."""
+    """Industry-adjusted operating-asset profitability strategy (GP/OA + OCF/OA, Daily 1D)."""
 
     name = "profitability"
     timeframe = "daily"
     universe_scope = "sp500"
     description = (
-        "Pure asset profitability on the point-in-time S&P 500: equal-weight "
-        "cross-sectional rank of Novy-Marx Gross Profitability (GP/Assets) and "
-        "BGLN Cash Operating Profitability (OCF/Assets). Zero valuation/asset-growth "
-        "penalties, zero stops, zero concentration trims."
+        "Industry-adjusted operating-asset profitability on the point-in-time S&P 500: "
+        "equal-weight rank of sector-median-adjusted Novy-Marx Gross Profitability "
+        "(GP / Operating Assets) and BGLN Cash Operating Profitability (OCF / Operating Assets). "
+        "Zero valuation/asset-growth penalties, zero stops, zero concentration trims."
     )
 
     def __init__(self) -> None:
