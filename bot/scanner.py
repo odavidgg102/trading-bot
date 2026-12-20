@@ -1,0 +1,1349 @@
+"""
+Audited Consolidation Breakout Scanner & Clean Trailing Range Engine
+====================================================================
+Upgrades over original scanner:
+1. Strict Fail-Loudly Live Universe: Finviz + official NASDAQ/NYSE validation
+   with ZERO silent fallback. Any failure raises immediately so CI fails loudly.
+2. Runtime Configuration (`ScannerConfig`): Fixes `--timeframe=weekly` / module
+   import state freezing so both daily (1D) and weekly (1W) run cleanly.
+3. Session-Date Freshness Guard: Prevents daily runs from re-triggering on a
+   prior session's bar during US market holidays.
+4. Trade-Potential & Alpha Conviction Ranking: Extends the original Potential
+   score with Overhead Resistance R:R Headroom, Strong-Stock-in-Strong-Sector
+   RS, Recovery/Stabilization base detection, and Clean Range Structure.
+5. Clean, Non-Overlapping Trailing Consolidation Tracker: Evaluates open
+   positions strictly forward from `last_range_end_date` with zero overlap and
+   strict cleanliness checks before ratcheting stops upward.
+"""
+
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, time as dtime, timedelta
+import hashlib
+import io
+import logging
+import os
+import pickle
+import re
+import subprocess
+import tempfile
+import threading
+import time
+from typing import Any
+
+import numpy as np
+import pandas as pd
+import requests
+import yfinance as yf
+
+from strategies.base import BaseStrategyConfig, SECTOR_TO_ETF
+from time_utils import (
+    _log,
+    current_market_day,
+    day_i64_to_str,
+    prepare_ohlcv_df,
+    series_to_day_i64,
+    to_day_i64,
+    to_naive_market_series,
+    to_naive_market_ts,
+)
+
+# Backwards-compatible alias for universe & data helpers
+ScannerConfig = BaseStrategyConfig
+
+TICKER_REGEX = re.compile(r"^[A-Z]{1,5}([.\-][A-Z]{1,2})?$")
+NASDAQ_TRADER_URLS = [
+    "https://www.nasdaqtrader.com/dynamic/SymDir/nasdaqlisted.txt",
+    "https://www.nasdaqtrader.com/dynamic/SymDir/otherlisted.txt",
+]
+US_STOCK_SYMBOLS_REPO = "rreichel3/US-Stock-Symbols"
+US_STOCK_SYMBOLS_START_DATE = pd.Timestamp("2021-01-30")
+US_STOCK_SYMBOLS_EXCHANGE_PATHS = (
+    "nasdaq/nasdaq_full_tickers.json",
+    "nyse/nyse_full_tickers.json",
+    "amex/amex_full_tickers.json",
+)
+FINRA_REGSHO_BASE = "https://cdn.finra.org/equity/regsho/daily"
+FINRA_CNMS_START_DATE = pd.Timestamp("2018-08-01")
+FINRA_MIN_DATE = pd.Timestamp("2009-08-03")
+HISTORICAL_SP500_URL = (
+    "https://raw.githubusercontent.com/hanshof/sp500_constituents/main/sp_500_historical_components.csv"
+)
+
+
+
+
+# ============================================================================
+# Official Symbol Validation & Strict Fail-Loudly Universe
+# ============================================================================
+_NON_COMMON_NAME_PATTERN = re.compile(
+    r"(?:"
+    r"\bwarrants?\b|\brights?\b|\bunits?\b|\bpreferred\b|\bdepositary\b|"
+    r"\bnextshares\b|\bnotes\s+due\b|\bdebentures?\b|\bsenior\s+notes\b|\bsubordinated\s+notes\b|"
+    r"\betfs?\b|\betns?\b|\bexchange[- ]traded\b|"
+    r"\b(?:proshares|direxion|ishares|spdr|wisdomtree|vaneck|kraneshares|yieldmax|graniteshares|global\s+x)\b|"
+    r"\b(?:ultrashort|ultrapro|daily\s+bull|daily\s+bear|2x|3x|-2x|-3x)\b|"
+    r"\b(?:acquisition\s+corp(?:oration)?|blank\s+check|merger\s+corp(?:oration)?)\b|"
+    r"\b(?:closed[- ]end\s+fund|municipal\s+(?:bond|income|fund)|treasury\s+(?:bond|bill|note)|"
+    r"bond\s+fund|income\s+fund|income\s+trust|tax[- ]free)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+# Major ETFs/ETNs/leveraged-inverse/bond/commodity funds traded in 2019-2021 FINRA Reg SHO
+# archives (which omit Security Name / ETF flags).
+_FINRA_NON_EQUITY_EXCLUSIONS = frozenset({
+    "BIL", "SHY", "SGOV", "SHV", "VGSH", "IEI", "IEF", "TLT", "TLH", "EDV",
+    "TMF", "TMV", "TBT", "AGG", "BND", "BNDX", "LQD", "HYG", "JNK", "EMB",
+    "TIP", "SCHP", "MINT", "JPST", "NEAR", "MUB", "SUB",
+    "SPY", "IVV", "VOO", "SPLG", "QQQ", "QQQM", "ONEQ", "DIA", "IWM", "VTWO",
+    "IWB", "IWF", "IWD", "IJH", "MDY", "IJR", "VTI", "VXUS", "VEA", "VWO",
+    "EFA", "EEM", "IEFA", "IEMG", "FXI", "KWEB", "EWJ", "EWZ", "EWG", "EWU",
+    "XLE", "XLF", "XLK", "XLV", "XLI", "XLP", "XLY", "XLU", "XLB", "XLRE", "XLC",
+    "SMH", "SOXX", "XBI", "IBB", "XOP", "OIH", "XHB", "ITB", "XRT", "KRE", "KBE",
+    "ARKK", "ARKW", "ARKG", "ARKF", "ARKQ",
+    "TQQQ", "SQQQ", "QLD", "QID", "PSQ", "UPRO", "SPXL", "SPXU", "SPXS",
+    "SSO", "SDS", "SH", "UDOW", "SDOW", "DOG", "DXD", "TNA", "TZA", "UWM",
+    "TWM", "RWM", "SOXL", "SOXS", "LABU", "LABD", "FAS", "FAZ", "ERX", "ERY",
+    "NUGT", "DUST", "JNUG", "JDST", "UVXY", "SVXY", "VXX", "VIXY", "VIXM",
+    "GLD", "IAU", "SLV", "GDX", "GDXJ", "USO", "UNG", "BOIL", "KOLD", "DBA",
+    "DBC", "PDBC", "UUP", "GBTC", "ETHE",
+})
+
+
+def _is_likely_common_stock(symbol: str, security_name: str = "") -> bool:
+    val = str(symbol).upper().strip().replace(".", "-")
+    if not (TICKER_REGEX.match(val.replace("-", ".")) or TICKER_REGEX.match(val)):
+        return False
+    if val.endswith(("-W", "-WT", "-WS", "-U", "-R", "-P")) or "$" in val:
+        return False
+    if security_name and _NON_COMMON_NAME_PATTERN.search(str(security_name)):
+        return False
+    return True
+
+
+
+def _normalize_us_symbol(raw_symbol: Any) -> str:
+    return str(raw_symbol or "").upper().strip().replace("/", "-").replace(".", "-")
+
+
+def _parse_nasdaq_trader_df(raw_text: str) -> pd.DataFrame:
+    df = pd.read_csv(io.StringIO(raw_text), sep="|")
+    df = df[~df.iloc[:, 0].astype(str).str.contains("File Creation", na=False)]
+    if "Test Issue" in df.columns:
+        df = df[df["Test Issue"].astype(str).str.upper().str.strip() != "Y"]
+    if "ETF" in df.columns:
+        df = df[df["ETF"].astype(str).str.upper().str.strip() != "Y"]
+    return df
+
+
+def _extract_common_stocks_from_df(df: pd.DataFrame) -> list[str]:
+    col = "Symbol" if "Symbol" in df.columns else "ACT Symbol"
+    name_col = "Security Name" if "Security Name" in df.columns else None
+    out: set[str] = set()
+    for _, row in df.iterrows():
+        raw_sym = row.get(col)
+        if pd.isna(raw_sym):
+            continue
+        sym = _normalize_us_symbol(raw_sym)
+        sec_name = str(row.get(name_col, "")) if name_col else ""
+        if _is_likely_common_stock(sym, sec_name):
+            out.add(sym)
+    return sorted(out)
+
+
+def _read_nasdaq_trader_table(url: str) -> pd.DataFrame:
+    last_exc: Exception | None = None
+    for attempt in range(1, 4):
+        try:
+            resp = requests.get(url, timeout=20)
+            status = int(getattr(resp, "status_code", 200))
+            if status in {429, 500, 502, 503, 504} and attempt < 3:
+                time.sleep(1.0 * attempt)
+                continue
+            resp.raise_for_status()
+            return _parse_nasdaq_trader_df(resp.text)
+        except requests.RequestException as exc:
+            last_exc = exc
+            if attempt >= 3:
+                raise
+            time.sleep(1.0 * attempt)
+    assert last_exc is not None
+    raise last_exc
+
+
+def get_official_symbol_set() -> set[str]:
+    symbols: set[str] = set()
+    for idx, url in enumerate(NASDAQ_TRADER_URLS, start=1):
+        _log("universe", f"Fetching official NASDAQ/NYSE symbol directory ({idx}/{len(NASDAQ_TRADER_URLS)})...")
+        df = _read_nasdaq_trader_table(url)
+        col = "Symbol" if "Symbol" in df.columns else "ACT Symbol"
+        for raw_sym in df[col].dropna().tolist():
+            norm = _normalize_us_symbol(raw_sym)
+            if norm:
+                symbols.add(norm)
+    if not symbols:
+        raise RuntimeError("Official NASDAQ/NYSE symbol directory returned 0 symbols.")
+    return symbols
+
+
+def _fix_duplicated_first_letter(t: str, official: set[str]) -> str | None:
+    if len(t) >= 2 and t[0] == t[1]:
+        candidate = t[1:]
+        if candidate in official:
+            return candidate
+    return None
+
+
+def sanitize_and_validate(tickers: list[str], official: set[str]) -> list[str]:
+    official_norm = {_normalize_us_symbol(s) for s in official if str(s).strip()}
+    seen: set[str] = set()
+    regex_ok: list[str] = []
+    for raw_t in tickers:
+        t = _normalize_us_symbol(raw_t)
+        if not t or t in seen:
+            continue
+        seen.add(t)
+        if TICKER_REGEX.match(t.replace("-", ".")) or TICKER_REGEX.match(t):
+            regex_ok.append(t)
+
+    final: list[str] = []
+    for t in regex_ok:
+        base = t.split("-")[0]
+        if t in official_norm or base in official_norm:
+            final.append(t)
+            continue
+        fixed = _fix_duplicated_first_letter(t, official_norm)
+        if fixed:
+            final.append(fixed)
+    return final
+
+
+def load_historical_sp500_table() -> pd.DataFrame:
+    _log("universe", "Loading historical S&P 500 constituent timeline...")
+    resp = requests.get(HISTORICAL_SP500_URL, timeout=30)
+    resp.raise_for_status()
+    df = pd.read_csv(io.StringIO(resp.text))
+    df["date"] = to_naive_market_series(df["date"])
+    return df.dropna(subset=["date"]).sort_values("date").reset_index(drop=True)
+
+
+def sp500_members_on_date(table: pd.DataFrame, as_of_day: pd.Timestamp) -> tuple[pd.Timestamp, list[str]]:
+    target = to_naive_market_ts(as_of_day)
+    available = table[table["date"] <= target]
+    if available.empty:
+        return target, []
+    row = available.iloc[-1]
+    tickers = sorted({
+        _normalize_us_symbol(t)
+        for t in str(row["tickers"]).split(",")
+        if t.strip()
+    })
+    return to_naive_market_ts(row["date"]), tickers
+
+
+def _load_reference_sector_map(ref_date: pd.Timestamp) -> dict[str, str]:
+    """Best-effort sector lookup from cached US-Stock-Symbols snapshots for index/ETF exclusion filters."""
+    try:
+        eff_date = max(to_naive_market_ts(ref_date), US_STOCK_SYMBOLS_START_DATE)
+        sha, _ = _find_github_commit_for_date(eff_date)
+        _, sec_map = _fetch_github_exchange_snapshot(sha, eff_date)
+        return dict(sec_map)
+    except Exception:
+        return {}
+
+
+def get_historical_sp500_universe(as_of_day: pd.Timestamp) -> tuple[list[str], dict[str, str]]:
+    """Return survivorship-free point-in-time S&P 500 constituents on/before `as_of_day`."""
+    target = to_naive_market_ts(as_of_day)
+    table = load_historical_sp500_table()
+    snap_dt, members = sp500_members_on_date(table, target)
+    clean = [tk for tk in members if _is_likely_common_stock(tk)]
+    if not clean:
+        raise RuntimeError(f"STRICT HISTORICAL S&P 500 FAILURE: 0 constituents on/before {target.date()}.")
+    sector_map = _load_reference_sector_map(target)
+    _log(
+        "universe",
+        f"Point-in-time S&P 500 universe ({snap_dt.date()} <= {target.date()}): "
+        f"{len(clean)} stocks ({sum(1 for t in clean if t in sector_map)} with sector metadata)",
+    )
+    return clean, sector_map
+
+
+def get_historical_sp500_window_snapshots(
+    start_ts: pd.Timestamp,
+    end_ts: pd.Timestamp,
+) -> tuple[list[str], list[tuple[pd.Timestamp, set[str]]], dict[str, str]]:
+    """
+    Build exact point-in-time S&P 500 constituent snapshots across `[start_ts, end_ts]`
+    with zero survivorship bias and zero Finviz dependency.
+    """
+    start_ts = to_naive_market_ts(start_ts)
+    end_ts = to_naive_market_ts(end_ts)
+    table = load_historical_sp500_table()
+    init_dt, init_members = sp500_members_on_date(table, start_ts)
+    init_set = {tk for tk in init_members if _is_likely_common_stock(tk)}
+    snapshots: list[tuple[pd.Timestamp, set[str]]] = [(start_ts, init_set)]
+    union_stocks: set[str] = set(init_set)
+
+    in_win = table[(table["date"] > start_ts) & (table["date"] <= end_ts)]
+    for _, row in in_win.iterrows():
+        snap_dt = to_naive_market_ts(row["date"])
+        members = {
+            _normalize_us_symbol(t)
+            for t in str(row["tickers"]).split(",")
+            if t.strip()
+        }
+        members = {tk for tk in members if _is_likely_common_stock(tk)}
+        if members:
+            union_stocks.update(members)
+            snapshots.append((snap_dt, members))
+
+    snapshots.sort(key=lambda item: item[0])
+    if not union_stocks:
+        raise RuntimeError(
+            f"STRICT HISTORICAL S&P 500 FAILURE: 0 constituents across {start_ts.date()} .. {end_ts.date()}."
+        )
+    sector_map = _load_reference_sector_map(end_ts)
+    _log(
+        "universe",
+        f"Loaded {len(snapshots)} point-in-time S&P 500 snapshot(s) ({init_dt.date()} -> {end_ts.date()}, "
+        f"{len(union_stocks)} unique constituents, {sum(1 for t in union_stocks if t in sector_map)} with sector metadata).",
+    )
+    return sorted(union_stocks), snapshots, sector_map
+
+
+def _fetch_alphavantage_listing_csv(api_key: str, state: str = "active", date_str: str | None = None) -> pd.DataFrame:
+    params: dict[str, str] = {
+        "function": "LISTING_STATUS",
+        "state": state,
+        "apikey": api_key,
+    }
+    if date_str:
+        params["date"] = date_str
+    resp = requests.get("https://www.alphavantage.co/query", params=params, timeout=30)
+    resp.raise_for_status()
+    text = resp.text.strip()
+    if text.startswith("{"):
+        raise RuntimeError(f"AlphaVantage LISTING_STATUS returned JSON error: {text[:250]}")
+    df = pd.read_csv(io.StringIO(text))
+    if "symbol" not in df.columns:
+        raise RuntimeError("AlphaVantage LISTING_STATUS CSV missing 'symbol' column.")
+    if "assetType" in df.columns:
+        df = df[df["assetType"].astype(str).str.strip().str.lower() == "stock"]
+    return df
+
+
+def _fetch_alphavantage_historical_stocks(as_of_day: pd.Timestamp, api_key: str) -> list[str]:
+    target = to_naive_market_ts(as_of_day)
+    df = _fetch_alphavantage_listing_csv(api_key, state="active", date_str=target.strftime("%Y-%m-%d"))
+    if "ipoDate" in df.columns:
+        ipo = to_naive_market_series(df["ipoDate"])
+        df = df[ipo.isna() | (ipo <= target)]
+    name_col = "name" if "name" in df.columns else None
+    out: set[str] = set()
+    for _, row in df.iterrows():
+        sym = _normalize_us_symbol(row["symbol"])
+        sec_name = str(row.get(name_col, "")) if name_col else ""
+        if _is_likely_common_stock(sym, sec_name):
+            out.add(sym)
+    return sorted(out)
+
+
+def _fetch_alphavantage_lifecycle(api_key: str) -> list[tuple[str, pd.Timestamp | None, pd.Timestamp | None]]:
+    """
+    Fetch active + delisted US common stock lifecycle intervals `[ipoDate, delistingDate]`
+    using 2 API calls total (works across arbitrarily long date ranges back to 2010).
+    """
+    frames = [
+        _fetch_alphavantage_listing_csv(api_key, state="active"),
+        _fetch_alphavantage_listing_csv(api_key, state="delisted"),
+    ]
+    combined = pd.concat(frames, ignore_index=True)
+    ipo_ser = to_naive_market_series(combined["ipoDate"]) if "ipoDate" in combined.columns else pd.Series(pd.NaT, index=combined.index)
+    delist_ser = to_naive_market_series(combined["delistingDate"]) if "delistingDate" in combined.columns else pd.Series(pd.NaT, index=combined.index)
+    name_col = "name" if "name" in combined.columns else None
+
+    rows: list[tuple[str, pd.Timestamp | None, pd.Timestamp | None]] = []
+    for idx, row in combined.iterrows():
+        sym = _normalize_us_symbol(row["symbol"])
+        sec_name = str(row.get(name_col, "")) if name_col else ""
+        if not _is_likely_common_stock(sym, sec_name):
+            continue
+        ipo_dt = None if pd.isna(ipo_ser.iloc[idx]) else to_naive_market_ts(ipo_ser.iloc[idx])
+        delist_dt = None if pd.isna(delist_ser.iloc[idx]) else to_naive_market_ts(delist_ser.iloc[idx])
+        rows.append((sym, ipo_dt, delist_dt))
+    return rows
+
+
+_GH_GIT_LOCK = threading.Lock()
+
+
+def _github_cache_dir() -> str:
+    d = os.path.join(tempfile.gettempdir(), "breakout_ledger_cache", "github_symbols_v1")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _is_github_rate_limit_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return ("403" in msg and "rate limit" in msg) or ("429" in msg) or ("secondary rate limit" in msg)
+
+
+def _github_headers(url: str = "") -> dict[str, str]:
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "BreakoutLedgerBot/1.0",
+    }
+    if not url or "api.github.com" in url:
+        gh_token = (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or "").strip()
+        if gh_token:
+            headers["Authorization"] = f"Bearer {gh_token}"
+    return headers
+
+
+def _github_get_json(url: str, params: dict[str, Any] | None = None, timeout: int = 30) -> Any:
+    last_exc: Exception | None = None
+    for attempt in range(1, 4):
+        try:
+            try:
+                resp = requests.get(url, params=params, headers=_github_headers(url), timeout=timeout)
+            except TypeError:
+                resp = requests.get(url, params=params, timeout=timeout)
+            status = int(getattr(resp, "status_code", 200))
+            if status == 403:
+                hdrs = getattr(resp, "headers", {}) or {}
+                rem = str(hdrs.get("X-RateLimit-Remaining", "")).strip()
+                txt = str(getattr(resp, "text", "") or "").lower()
+                if rem == "0" or "rate limit" in txt:
+                    resp.raise_for_status()
+            if status in {429, 500, 502, 503, 504} and attempt < 3:
+                time.sleep(1.0 * attempt)
+                continue
+            resp.raise_for_status()
+            return resp.json()
+        except requests.RequestException as exc:
+            last_exc = exc
+            if _is_github_rate_limit_error(exc) or attempt >= 3:
+                raise
+            time.sleep(1.0 * attempt)
+    assert last_exc is not None
+    raise last_exc
+
+
+def _fetch_github_commits_via_git(
+    start_ts: pd.Timestamp | None,
+    end_ts: pd.Timestamp,
+) -> list[tuple[pd.Timestamp, str]]:
+    """
+    Zero-API-quota fallback: fetches commit metadata only (`--bare --filter=blob:none`)
+    from GitHub Git Smart HTTP (`https://github.com/rreichel3/US-Stock-Symbols.git`),
+    which is completely independent of `api.github.com` REST rate limits and yields
+    the exact same commit SHAs and committer dates.
+    """
+    repo_url = f"https://github.com/{US_STOCK_SYMBOLS_REPO}.git"
+    repo_dir = os.path.join(_github_cache_dir(), "us_stock_symbols_meta.git")
+    git_env = dict(os.environ)
+    git_env["GIT_TERMINAL_PROMPT"] = "0"
+    end_naive = to_naive_market_ts(end_ts)
+    start_naive = to_naive_market_ts(start_ts) if start_ts is not None else None
+
+    with _GH_GIT_LOCK:
+        if not os.path.isdir(os.path.join(repo_dir, "objects")):
+            os.makedirs(os.path.dirname(repo_dir), exist_ok=True)
+            subprocess.run(
+                [
+                    "git",
+                    "clone",
+                    "--bare",
+                    "--quiet",
+                    "--filter=blob:none",
+                    "--no-tags",
+                    repo_url,
+                    repo_dir,
+                ],
+                check=True,
+                env=git_env,
+                timeout=90,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+        else:
+            stamp_path = os.path.join(repo_dir, "FETCH_HEAD")
+            ref_path = stamp_path if os.path.exists(stamp_path) else os.path.join(repo_dir, "HEAD")
+            age_s = time.time() - os.path.getmtime(ref_path) if os.path.exists(ref_path) else 999999.0
+            if age_s > 6.0 * 3600.0:
+                try:
+                    subprocess.run(
+                        [
+                            "git",
+                            "-C",
+                            repo_dir,
+                            "fetch",
+                            "--quiet",
+                            "--filter=blob:none",
+                            "--no-tags",
+                            "origin",
+                            "+refs/heads/*:refs/heads/*",
+                        ],
+                        check=True,
+                        env=git_env,
+                        timeout=90,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.PIPE,
+                    )
+                except Exception:
+                    pass
+
+        proc = subprocess.run(
+            ["git", "-C", repo_dir, "log", "HEAD", "--format=%H %cI"],
+            check=True,
+            capture_output=True,
+            text=True,
+            env=git_env,
+            timeout=60,
+        )
+
+    out: list[tuple[pd.Timestamp, str]] = []
+    for line in proc.stdout.splitlines():
+        parts = line.strip().split(" ", 1)
+        if len(parts) != 2:
+            continue
+        sha, iso_dt = parts[0].strip(), parts[1].strip()
+        if not sha or not iso_dt:
+            continue
+        try:
+            cdt = to_naive_market_ts(iso_dt)
+        except Exception:
+            continue
+        if cdt > end_naive:
+            continue
+        if start_naive is not None and cdt <= start_naive:
+            continue
+        out.append((cdt, sha))
+    return out
+
+
+def _fetch_github_exchange_snapshot(commit_sha: str, as_of_day: pd.Timestamp) -> tuple[list[str], dict[str, str]]:
+    target_year = int(to_naive_market_ts(as_of_day).year)
+    use_disk_cache = "PYTEST_CURRENT_TEST" not in os.environ
+    cache_path = os.path.join(_github_cache_dir(), f"snap_{commit_sha[:12]}_{target_year}.pkl") if use_disk_cache else ""
+    if use_disk_cache and cache_path and os.path.exists(cache_path):
+        try:
+            with open(cache_path, "rb") as fh:
+                cached = pickle.load(fh)
+            if isinstance(cached, tuple) and len(cached) == 2 and isinstance(cached[0], list) and isinstance(cached[1], dict):
+                return cached
+        except Exception:
+            pass
+
+    stocks: set[str] = set()
+    sector_map: dict[str, str] = {}
+    for rel_path in US_STOCK_SYMBOLS_EXCHANGE_PATHS:
+        raw_url = f"https://raw.githubusercontent.com/{US_STOCK_SYMBOLS_REPO}/{commit_sha}/{rel_path}"
+        entries = _github_get_json(raw_url, timeout=30)
+        if not isinstance(entries, list):
+            raise RuntimeError(f"Unexpected payload from {raw_url}")
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            raw_sym = str(entry.get("symbol", "")).strip()
+            if not raw_sym or "^" in raw_sym:
+                continue
+            sym = _normalize_us_symbol(raw_sym)
+            name = str(entry.get("name", ""))
+            ipo_raw = str(entry.get("ipoyear", "")).strip()
+            if ipo_raw.isdigit() and int(ipo_raw) > target_year:
+                continue
+            if not _is_likely_common_stock(sym, name):
+                continue
+            stocks.add(sym)
+            sec = str(entry.get("sector", "")).strip()
+            if sec and sec.lower() not in {"", "miscellaneous", "n/a", "none"}:
+                sector_map.setdefault(sym, sec)
+    result = (sorted(stocks), sector_map)
+    if use_disk_cache and cache_path:
+        try:
+            tmp = f"{cache_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+            with open(tmp, "wb") as fh:
+                pickle.dump(result, fh, protocol=pickle.HIGHEST_PROTOCOL)
+            os.replace(tmp, cache_path)
+        except Exception:
+            pass
+    return result
+
+
+def _parse_finra_regsho_text(raw_text: str) -> list[str]:
+    out: set[str] = set()
+    lines = raw_text.splitlines()
+    for line in lines[1:]:
+        parts = line.split("|")
+        if len(parts) < 5:
+            continue
+        raw_sym = parts[1].strip()
+        if not raw_sym:
+            continue
+        # FINRA encodes preferreds with lowercase 'p', rights 'r', when-issued 'w', warrants '+/WS/WT/W', units '=/U'
+        if any(ch.islower() or ch in "^+=" for ch in raw_sym):
+            continue
+        if raw_sym.endswith(("/WS", "/WT", "/W", "/R", "/U")):
+            continue
+        sym = _normalize_us_symbol(raw_sym)
+        if not sym or not sym.replace("-", "").isalnum():
+            continue
+        if len(sym) == 5 and sym.isalpha() and sym[-1] in {"W", "R", "U"}:
+            continue
+        if sym in _FINRA_NON_EQUITY_EXCLUSIONS:
+            continue
+        if not _is_likely_common_stock(sym):
+            continue
+        out.add(sym)
+    return sorted(out)
+
+
+def _fetch_finra_regsho_stocks(as_of_day: pd.Timestamp) -> tuple[list[str], pd.Timestamp]:
+    """
+    Fetch point-in-time US equities traded on or immediately before `as_of_day`
+    directly from FINRA's official daily Reg SHO CDN (no API key, no Wayback):
+      - >= 2018-08-01: Consolidated NMS (`CNMSshvolYYYYMMDD.txt`)
+      - 2009-08-03 .. 2018-07-31: FINRA/Nasdaq + FINRA/NYSE TRFs (`FNSQshvol` + `FNYXshvol`)
+    Steps backward up to 10 calendar days to resolve weekends and market holidays.
+    """
+    target = to_naive_market_ts(as_of_day)
+    if target < FINRA_MIN_DATE:
+        raise RuntimeError(
+            f"STRICT HISTORICAL UNIVERSE FAILURE: FINRA point-in-time archive starts on "
+            f"{FINRA_MIN_DATE.date()} (requested {target.date()})."
+        )
+
+    headers = {"User-Agent": "BreakoutLedgerBot/1.0"}
+    for offset in range(10):
+        probe = (target - pd.Timedelta(days=offset)).normalize()
+        if probe.weekday() >= 5:
+            continue
+        ymd = probe.strftime("%Y%m%d")
+        prefixes = ["CNMSshvol"] if probe >= FINRA_CNMS_START_DATE else ["FNSQshvol", "FNYXshvol"]
+        combined: set[str] = set()
+        got_file = False
+        for pref in prefixes:
+            url = f"{FINRA_REGSHO_BASE}/{pref}{ymd}.txt"
+            for attempt in range(1, 3):
+                try:
+                    try:
+                        resp = requests.get(url, headers=headers, timeout=25)
+                    except TypeError:
+                        resp = requests.get(url, timeout=25)
+                    status = int(getattr(resp, "status_code", 200))
+                    if status in {429, 500, 502, 503, 504} and attempt < 2:
+                        time.sleep(0.8)
+                        continue
+                    if status == 200 and getattr(resp, "text", "").startswith("Date|Symbol"):
+                        combined.update(_parse_finra_regsho_text(resp.text))
+                        got_file = True
+                    break
+                except requests.RequestException:
+                    if attempt < 2:
+                        time.sleep(0.8)
+                    continue
+        if got_file and combined:
+            if offset > 0:
+                _log("universe", f"FINRA Reg SHO resolved holiday/weekend {target.date()} -> {probe.date()} ({len(combined)} equities).")
+            return sorted(combined), probe
+
+    raise RuntimeError(
+        f"STRICT HISTORICAL UNIVERSE FAILURE: Could not locate FINRA Reg SHO daily file "
+        f"within 10 days on/before {target.date()}."
+    )
+
+
+def _find_github_commit_for_date(as_of_day: pd.Timestamp) -> tuple[str, pd.Timestamp]:
+    target = to_naive_market_ts(as_of_day)
+    api_url = f"https://api.github.com/repos/{US_STOCK_SYMBOLS_REPO}/commits"
+    try:
+        commits = _github_get_json(
+            api_url,
+            params={"until": target.strftime("%Y-%m-%d") + "T23:59:59Z", "per_page": "1"},
+            timeout=25,
+        )
+        if not isinstance(commits, list) or not commits:
+            raise RuntimeError(
+                f"STRICT HISTORICAL UNIVERSE FAILURE: No {US_STOCK_SYMBOLS_REPO} commit found on or before {target.date()}."
+            )
+        sha = str(commits[0]["sha"])
+        commit_dt = to_naive_market_ts(commits[0]["commit"]["committer"]["date"])
+        return sha, commit_dt
+    except Exception as exc:
+        if not _is_github_rate_limit_error(exc):
+            raise
+        _log("universe", f"GitHub REST API rate-limited on single-date lookup ({target.date()}); switching to zero-quota git metadata...")
+        git_commits = _fetch_github_commits_via_git(None, target)
+        if not git_commits:
+            raise
+        commit_dt, sha = max(git_commits, key=lambda x: x[0])
+        return sha, commit_dt
+
+
+def _fetch_github_window_commits(start_ts: pd.Timestamp, end_ts: pd.Timestamp) -> list[tuple[pd.Timestamp, str]]:
+    """
+    Collect up to 1 commit per month across `(start_ts, end_ts]` from GitHub API,
+    automatically falling back to zero-quota treeless `git` metadata if `api.github.com`
+    hits a 403/429 rate limit.
+    """
+    api_url = f"https://api.github.com/repos/{US_STOCK_SYMBOLS_REPO}/commits"
+    monthly_commits: dict[str, tuple[pd.Timestamp, str]] = {}
+    since_iso = (to_naive_market_ts(start_ts) + pd.Timedelta(days=1)).strftime("%Y-%m-%d") + "T00:00:00Z"
+    until_iso = to_naive_market_ts(end_ts).strftime("%Y-%m-%d") + "T23:59:59Z"
+
+    page = 1
+    while page <= 40:
+        try:
+            commits = _github_get_json(
+                api_url,
+                params={"since": since_iso, "until": until_iso, "per_page": "100", "page": str(page)},
+                timeout=25,
+            )
+        except Exception as exc:
+            if _is_github_rate_limit_error(exc):
+                _log(
+                    "universe",
+                    f"GitHub REST API rate-limited on page {page}; fetching full commit history via zero-quota treeless git...",
+                )
+                try:
+                    git_commits = _fetch_github_commits_via_git(start_ts, end_ts)
+                    for cdt, sha in git_commits:
+                        ym = cdt.strftime("%Y-%m")
+                        if ym not in monthly_commits or cdt < monthly_commits[ym][0]:
+                            monthly_commits[ym] = (cdt, sha)
+                    if monthly_commits:
+                        break
+                except Exception as git_exc:
+                    _log("universe", f"Zero-quota git metadata fallback failed: {type(git_exc).__name__}: {git_exc}")
+                if monthly_commits:
+                    _log("universe", f"Keeping {len(monthly_commits)} partial monthly GitHub commits collected before rate limit.")
+                    break
+            raise
+        if not isinstance(commits, list) or not commits:
+            break
+        earliest_on_page: pd.Timestamp | None = None
+        for c in commits:
+            cdt = to_naive_market_ts(c["commit"]["committer"]["date"])
+            if earliest_on_page is None or cdt < earliest_on_page:
+                earliest_on_page = cdt
+            ym = cdt.strftime("%Y-%m")
+            sha = str(c["sha"])
+            if ym not in monthly_commits or cdt < monthly_commits[ym][0]:
+                monthly_commits[ym] = (cdt, sha)
+        if len(commits) < 100 or (earliest_on_page is not None and earliest_on_page <= to_naive_market_ts(start_ts)):
+            break
+        if page == 1 or page % 5 == 0:
+            _log("universe", f"GitHub commits pagination page {page}: collected {len(monthly_commits)} monthly checkpoint(s)...")
+        page += 1
+
+    return sorted(monthly_commits.values(), key=lambda x: x[0])
+
+
+def get_historical_us_universe(as_of_day: pd.Timestamp) -> tuple[list[str], dict[str, str]]:
+    """
+    Build a true point-in-time ALL-US-Stocks historical universe for `as_of_day`
+    with ZERO current-day data, ZERO Finviz, ZERO Wayback Machine, and ZERO
+    required API keys:
+      - If ALPHAVANTAGE_API_KEY is optionally configured: uses AlphaVantage LISTING_STATUS.
+      - Else if as_of_day >= 2021-01-30: uses rreichel3/US-Stock-Symbols point-in-time
+        GitHub commits (NASDAQ + NYSE + AMEX common stocks + sectors), falling back to
+        official FINRA Reg SHO point-in-time files only if GitHub is unreachable.
+      - Else (2009-08-03 .. 2021-01-29): uses official FINRA Reg SHO daily consolidated
+        US equity files (`CNMSshvol` / `FNSQshvol` + `FNYXshvol`).
+      - Supplements with point-in-time historical S&P 500 constituents (<= as_of_day).
+    """
+    target = to_naive_market_ts(as_of_day)
+    _log("universe", f"Building point-in-time ALL-US-Stocks universe for {target.date()} (zero current data / zero Finviz)...")
+
+    all_us: set[str] = set()
+    sector_map: dict[str, str] = {}
+    av_key = os.environ.get("ALPHAVANTAGE_API_KEY", "").strip()
+    if av_key:
+        av_stocks = _fetch_alphavantage_historical_stocks(target, av_key)
+        all_us.update(av_stocks)
+        _log("universe", f"AlphaVantage historical LISTING_STATUS ({target.date()}) -> {len(av_stocks)} US stocks")
+    elif target >= US_STOCK_SYMBOLS_START_DATE:
+        try:
+            sha, commit_dt = _find_github_commit_for_date(target)
+            gh_stocks, gh_sectors = _fetch_github_exchange_snapshot(sha, target)
+            all_us.update(gh_stocks)
+            sector_map.update(gh_sectors)
+            _log(
+                "universe",
+                f"GitHub {US_STOCK_SYMBOLS_REPO} snapshot ({commit_dt.date()} <= {target.date()}, sha={sha[:8]}) -> "
+                f"{len(gh_stocks)} US stocks",
+            )
+        except Exception as exc:
+            if not _is_github_rate_limit_error(exc):
+                raise
+            _log(
+                "universe",
+                f"GitHub {US_STOCK_SYMBOLS_REPO} unavailable due to rate limit ({exc}); "
+                f"using official FINRA Reg SHO point-in-time archive for {target.date()}...",
+            )
+            finra_stocks, finra_dt = _fetch_finra_regsho_stocks(target)
+            all_us.update(finra_stocks)
+            _log(
+                "universe",
+                f"FINRA Reg SHO daily archive ({finra_dt.date()} <= {target.date()}) -> "
+                f"{len(finra_stocks)} US equities",
+            )
+    else:
+        finra_stocks, finra_dt = _fetch_finra_regsho_stocks(target)
+        all_us.update(finra_stocks)
+        _log(
+            "universe",
+            f"FINRA Reg SHO daily archive ({finra_dt.date()} <= {target.date()}) -> "
+            f"{len(finra_stocks)} US equities",
+        )
+
+    try:
+        table = load_historical_sp500_table()
+        snap_dt, sp500_tickers = sp500_members_on_date(table, target)
+        if sp500_tickers:
+            all_us.update(sp500_tickers)
+            _log("universe", f"Historical S&P 500 union ({snap_dt.date()}) -> {len(sp500_tickers)} tickers")
+    except Exception as exc:
+        _log("universe", f"Historical S&P 500 supplement warning (non-fatal): {type(exc).__name__}: {exc}")
+
+    if not all_us:
+        raise RuntimeError(
+            f"STRICT HISTORICAL UNIVERSE FAILURE: Could not load any point-in-time US stock "
+            f"universe for {target.date()} without using current listings."
+        )
+
+    tickers = sorted(all_us)
+    _log("universe", f"Total point-in-time ALL-US historical universe ({target.date()}): {len(tickers)} symbols")
+    return tickers, sector_map
+
+
+def get_historical_window_snapshots_with_sectors(
+    start_ts: pd.Timestamp,
+    end_ts: pd.Timestamp,
+) -> tuple[list[str], list[tuple[pd.Timestamp, set[str]]], dict[str, str]]:
+    """
+    Build monthly point-in-time US equity membership snapshots across `[start_ts, end_ts]`
+    and retain point-in-time sector metadata returned by GitHub exchange snapshots.
+    """
+    start_ts = to_naive_market_ts(start_ts)
+    end_ts = to_naive_market_ts(end_ts)
+
+    av_key = os.environ.get("ALPHAVANTAGE_API_KEY", "").strip()
+    if av_key:
+        lifecycle = _fetch_alphavantage_lifecycle(av_key)
+        checkpoints = [start_ts]
+        probe = (start_ts + pd.offsets.MonthBegin(1)).normalize()
+        while probe <= end_ts:
+            checkpoints.append(probe)
+            probe = (probe + pd.offsets.MonthBegin(1)).normalize()
+
+        sp500_table = None
+        try:
+            sp500_table = load_historical_sp500_table()
+        except Exception as exc:
+            _log("universe", f"Historical S&P 500 supplement warning (non-fatal): {type(exc).__name__}: {exc}")
+
+        snapshots: list[tuple[pd.Timestamp, set[str]]] = []
+        union_stocks: set[str] = set()
+        for cp in checkpoints:
+            active_cp = {
+                sym
+                for sym, ipo_dt, delist_dt in lifecycle
+                if (ipo_dt is None or ipo_dt <= cp) and (delist_dt is None or delist_dt > cp)
+            }
+            if sp500_table is not None:
+                _, sp_members = sp500_members_on_date(sp500_table, cp)
+                active_cp.update(sp_members)
+            union_stocks.update(active_cp)
+            snapshots.append((cp, active_cp))
+
+        _log("universe", f"AlphaVantage lifecycle built {len(snapshots)} point-in-time monthly snapshots ({len(union_stocks)} total US stocks).")
+        return sorted(union_stocks), snapshots, {}
+
+    # Keyless mode: FINRA Reg SHO (< 2021-01-30) + rreichel3/US-Stock-Symbols (>= 2021-01-30)
+    _log("universe", f"Building monthly point-in-time snapshots for window {start_ts.date()} .. {end_ts.date()}...")
+    base_stocks, base_sectors = get_historical_us_universe(start_ts)
+    snapshots = [(start_ts, set(base_stocks))]
+    union_stocks = set(base_stocks)
+    sector_map: dict[str, str] = dict(base_sectors)
+
+    sp500_table = None
+    try:
+        sp500_table = load_historical_sp500_table()
+    except Exception as exc:
+        _log("universe", f"Historical S&P 500 supplement warning (non-fatal): {type(exc).__name__}: {exc}")
+
+    # Pre-2021-01-30 monthly checkpoints via FINRA Reg SHO
+    probe = (start_ts + pd.offsets.MonthBegin(1)).normalize()
+    finra_end = min(end_ts, US_STOCK_SYMBOLS_START_DATE - pd.Timedelta(days=1))
+    while probe <= finra_end:
+        f_stocks, f_dt = _fetch_finra_regsho_stocks(probe)
+        snap_set = set(f_stocks)
+        if sp500_table is not None:
+            _, sp_members = sp500_members_on_date(sp500_table, f_dt)
+            snap_set.update(sp_members)
+        if snap_set:
+            union_stocks.update(snap_set)
+            snapshots.append((probe, snap_set))
+            _log("universe", f"FINRA monthly snapshot {probe.date()} (archive {f_dt.date()}): {len(snap_set)} equities")
+        probe = (probe + pd.offsets.MonthBegin(1)).normalize()
+
+    # >= 2021-01-30 monthly checkpoints via GitHub commit snapshots (with FINRA Reg SHO point-in-time fallback)
+    if end_ts >= US_STOCK_SYMBOLS_START_DATE:
+        if start_ts >= US_STOCK_SYMBOLS_START_DATE:
+            gh_start = (start_ts + pd.offsets.MonthBegin(1)).normalize() - pd.Timedelta(days=1)
+        else:
+            gh_start = US_STOCK_SYMBOLS_START_DATE - pd.Timedelta(days=1)
+        monthly_commits: list[tuple[pd.Timestamp, str]] | None = None
+        try:
+            monthly_commits = _fetch_github_window_commits(gh_start, end_ts)
+        except Exception as exc:
+            if not _is_github_rate_limit_error(exc):
+                raise
+            _log(
+                "universe",
+                f"GitHub {US_STOCK_SYMBOLS_REPO} window commits rate-limited ({exc}); "
+                f"falling back to official FINRA Reg SHO point-in-time monthly archives...",
+            )
+
+        if monthly_commits is not None:
+            _log("universe", f"Fetching {len(monthly_commits)} monthly GitHub US-Stock-Symbols snapshots...")
+            fetched_snaps: list[tuple[pd.Timestamp, str, list[str], dict[str, str]]] = []
+            if len(monthly_commits) > 4:
+                def _load_one(item: tuple[pd.Timestamp, str]) -> tuple[pd.Timestamp, str, list[str], dict[str, str]]:
+                    cdt_i, sha_i = item
+                    s_i, sec_i = _fetch_github_exchange_snapshot(sha_i, cdt_i)
+                    return cdt_i, sha_i, s_i, sec_i
+
+                with ThreadPoolExecutor(max_workers=8) as pool:
+                    fetched_snaps = list(pool.map(_load_one, monthly_commits))
+            else:
+                for cdt, sha in monthly_commits:
+                    gh_stocks, gh_sectors = _fetch_github_exchange_snapshot(sha, cdt)
+                    fetched_snaps.append((cdt, sha, gh_stocks, gh_sectors))
+
+            for idx, (cdt, sha, gh_stocks, gh_sectors) in enumerate(fetched_snaps, start=1):
+                for sym, sec in gh_sectors.items():
+                    sector_map.setdefault(sym, sec)
+                snap_set = set(gh_stocks)
+                if sp500_table is not None:
+                    _, sp_members = sp500_members_on_date(sp500_table, cdt)
+                    snap_set.update(sp_members)
+                if snap_set:
+                    union_stocks.update(snap_set)
+                    snapshots.append((cdt, snap_set))
+                    if idx == 1 or idx == len(fetched_snaps) or idx % 10 == 0:
+                        _log("universe", f"GitHub snapshot {idx}/{len(fetched_snaps)} ({cdt.date()}, sha={sha[:8]}): {len(snap_set)} stocks")
+        else:
+            finra_probe = (gh_start + pd.Timedelta(days=1)).normalize()
+            if finra_probe.day != 1:
+                finra_probe = (finra_probe + pd.offsets.MonthBegin(1)).normalize()
+            while finra_probe <= end_ts:
+                f_stocks, f_dt = _fetch_finra_regsho_stocks(finra_probe)
+                snap_set = set(f_stocks)
+                if sp500_table is not None:
+                    _, sp_members = sp500_members_on_date(sp500_table, f_dt)
+                    snap_set.update(sp_members)
+                if snap_set:
+                    union_stocks.update(snap_set)
+                    snapshots.append((finra_probe, snap_set))
+                    _log("universe", f"FINRA monthly snapshot {finra_probe.date()} (archive {f_dt.date()}): {len(snap_set)} equities")
+                finra_probe = (finra_probe + pd.offsets.MonthBegin(1)).normalize()
+
+    if len(sector_map) < len(union_stocks) // 2:
+        for sym, sec in _load_reference_sector_map(end_ts).items():
+            sector_map.setdefault(sym, sec)
+
+    snapshots.sort(key=lambda x: x[0])
+    _log(
+        "universe",
+        f"Completed {len(snapshots)} point-in-time snapshots ({len(union_stocks)} unique US symbols, "
+        f"{len(sector_map)} with sector metadata).",
+    )
+    return sorted(union_stocks), snapshots, sector_map
+
+
+def get_historical_window_snapshots(
+    start_ts: pd.Timestamp,
+    end_ts: pd.Timestamp,
+) -> tuple[list[str], list[tuple[pd.Timestamp, set[str]]]]:
+    """
+    Build monthly point-in-time US equity membership snapshots across `[start_ts, end_ts]`
+    so multi-month simulations never evaluate future IPOs before their actual listing date.
+    """
+    tickers, snapshots, _ = get_historical_window_snapshots_with_sectors(start_ts, end_ts)
+    return tickers, snapshots
+
+
+def get_universe(cfg: ScannerConfig, as_of_day: pd.Timestamp | None = None) -> tuple[list[str], dict[str, str]]:
+    """
+    - Historical/test mode (as_of_day provided): Point-in-time archived ALL US
+      stocks on/before `as_of_day` (NEVER uses current listings or Finviz).
+    - Live mode (as_of_day is None): STRICT Finviz + official NASDAQ/NYSE
+      validation. ZERO fallback. Any failure raises immediately.
+    """
+    if as_of_day is not None:
+        tickers, sector_map = get_historical_us_universe(as_of_day)
+        if cfg.max_tickers:
+            tickers = tickers[: cfg.max_tickers]
+        return tickers, sector_map
+
+    filters = {
+        "Average Volume": cfg.finviz_min_avg_vol,
+        "Price": cfg.finviz_min_price,
+        "Country": "USA",
+    }
+    if cfg.finviz_min_market_cap:
+        filters["Market Cap."] = cfg.finviz_min_market_cap
+    if cfg.finviz_trend_filter != "off":
+        filters["200-Day Simple Moving Average"] = "Price above SMA200"
+
+    _log("universe", f"Querying Finviz (strict mode, no fallback): {filters}")
+    try:
+        from finvizfinance.screener.overview import Overview
+
+        overview = Overview()
+        overview.set_filter(filters_dict=filters)
+        df = overview.screener_view()
+    except Exception as exc:
+        raise RuntimeError(f"STRICT UNIVERSE FAILURE: Finviz query failed ({type(exc).__name__}: {exc})") from exc
+
+    if df is None or df.empty or "Ticker" not in df.columns:
+        raise RuntimeError("STRICT UNIVERSE FAILURE: Finviz screener returned no valid rows.")
+
+    _log("universe", f"Finviz returned {len(df)} raw rows; fetching official NASDAQ/NYSE symbol directory for validation...")
+    sector_map: dict[str, str] = {}
+    if "Sector" in df.columns:
+        for _, row in df[["Ticker", "Sector"]].dropna().iterrows():
+            tk = _normalize_us_symbol(row["Ticker"])
+            sector_map[tk] = str(row["Sector"]).strip()
+
+    raw_tickers = [_normalize_us_symbol(tk) for tk in df["Ticker"].dropna().tolist()]
+    official = get_official_symbol_set()
+    _log("universe", f"Official NASDAQ/NYSE directory loaded ({len(official)} symbols); validating tickers...")
+    clean = sanitize_and_validate(raw_tickers, official)
+    if not clean:
+        raise RuntimeError("STRICT UNIVERSE FAILURE: 0 tickers survived official NASDAQ/NYSE validation.")
+
+    if cfg.max_tickers:
+        clean = clean[: cfg.max_tickers]
+    _log("universe", f"Validated {len(clean)} Finviz tickers.")
+    return clean, sector_map
+
+
+# ============================================================================
+# Market Data Fetching & Bar Resampling
+# ============================================================================
+_OHLCV_FIELDS = {"Open", "High", "Low", "Close", "Adj Close", "Volume"}
+
+
+def _flatten_single_ticker_columns(data: pd.DataFrame) -> pd.DataFrame:
+    if isinstance(data.columns, pd.MultiIndex):
+        data = data.copy()
+        level0 = set(data.columns.get_level_values(0))
+        level_last = set(data.columns.get_level_values(-1))
+        if level0 & _OHLCV_FIELDS:
+            data.columns = data.columns.get_level_values(0)
+        elif level_last & _OHLCV_FIELDS:
+            data.columns = data.columns.get_level_values(-1)
+        else:
+            data.columns = [c[-1] if isinstance(c, tuple) else c for c in data.columns]
+    return data
+
+
+
+
+
+def drop_unfinished_bar(sub: pd.DataFrame, is_backtest: bool) -> pd.DataFrame:
+    if is_backtest or sub.empty:
+        return sub
+    now = pd.Timestamp.now(tz="America/New_York")
+    today = now.normalize().tz_localize(None)
+    if now.weekday() < 5 and now.time() < dtime(16, 5) and sub["Date"].iloc[-1] == today:
+        return sub.iloc[:-1]
+    return sub
+
+
+def to_weekly_bars(sub: pd.DataFrame) -> pd.DataFrame:
+    work = sub.copy()
+    work["Date"] = to_naive_market_series(work["Date"])
+    work = work.dropna(subset=["Date"]).sort_values("Date").drop_duplicates("Date", keep="last").set_index("Date")
+    agg = {"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"}
+    wk = work.resample("W-FRI", label="right", closed="right").agg(agg)
+    wk = wk.dropna(subset=["Open", "High", "Low", "Close"])
+    return wk.reset_index()
+
+
+def drop_unfinished_weekly(wk: pd.DataFrame, is_backtest: bool) -> pd.DataFrame:
+    if is_backtest or wk.empty:
+        return wk
+    now = pd.Timestamp.now(tz="America/New_York").tz_localize(None)
+    friday_close = to_naive_market_ts(wk["Date"].iloc[-1]) + pd.Timedelta(hours=16, minutes=5)
+    if now < friday_close:
+        return wk.iloc[:-1]
+    return wk
+
+
+def finalize_bars(sub: pd.DataFrame, cfg: ScannerConfig, is_backtest: bool) -> pd.DataFrame:
+    if cfg.is_weekly:
+        return drop_unfinished_weekly(to_weekly_bars(sub), is_backtest=is_backtest)
+    return drop_unfinished_bar(sub, is_backtest=is_backtest)
+
+
+def _history_daily(symbol: str, start: str, end: str, auto_adjust: bool) -> pd.DataFrame:
+    """Thread-safe daily OHLCV fetch using per-Ticker session state."""
+    try:
+        return yf.Ticker(symbol).history(
+            interval="1d",
+            start=start,
+            end=end,
+            auto_adjust=auto_adjust,
+            actions=True,
+        )
+    except Exception:
+        return yf.download(
+            symbol,
+            interval="1d",
+            start=start,
+            end=end,
+            progress=False,
+            auto_adjust=auto_adjust,
+            threads=False,
+        )
+
+
+def fetch_single_symbol_daily(
+    symbol: str,
+    as_of_day: pd.Timestamp,
+    lookback_days: int = 3000,
+    auto_adjust: bool = True,
+) -> pd.DataFrame:
+    target_day = to_naive_market_ts(as_of_day)
+    start = (target_day - timedelta(days=lookback_days * 2)).strftime("%Y-%m-%d")
+    end = (target_day + timedelta(days=1)).strftime("%Y-%m-%d")
+    data = _history_daily(symbol, start=start, end=end, auto_adjust=auto_adjust)
+    if data is None or data.empty:
+        raise RuntimeError(f"yfinance returned no data for '{symbol}'.")
+    data = _flatten_single_ticker_columns(data).dropna(how="all").reset_index()
+    data = data.rename(columns={data.columns[0]: "Date"})
+    data["Date"] = to_naive_market_series(data["Date"])
+    req_cols = [c for c in ("Date", "Open", "High", "Low", "Close") if c in data.columns]
+    data = data.dropna(subset=req_cols)
+    data = data[data["Date"] <= target_day].sort_values("Date").drop_duplicates("Date", keep="last").reset_index(drop=True)
+    if data.empty:
+        raise RuntimeError(f"No rows for '{symbol}' on or before {target_day.date()}.")
+    return data
+
+
+def _download_one_daily_raw(
+    ticker: str,
+    start: str,
+    end: str,
+    cfg: ScannerConfig,
+) -> tuple[str, pd.DataFrame | None, str | None]:
+    last_error = None
+    for attempt in range(1, cfg.yf_retries + 1):
+        try:
+            data = _history_daily(
+                ticker,
+                start=start,
+                end=end,
+                auto_adjust=cfg.use_adjusted_data,
+            )
+            if data is None or data.empty:
+                return ticker, None, None
+            sub = _flatten_single_ticker_columns(data).dropna(how="all").reset_index()
+            sub = sub.rename(columns={sub.columns[0]: "Date"})
+            sub["Date"] = to_naive_market_series(sub["Date"])
+            req_cols = [c for c in ("Date", "Open", "High", "Low", "Close") if c in sub.columns]
+            sub = sub.dropna(subset=req_cols)
+            end_inclusive = to_naive_market_ts(end) - pd.Timedelta(days=1)
+            sub = sub[sub["Date"] <= end_inclusive].sort_values("Date").drop_duplicates("Date", keep="last").reset_index(drop=True)
+            if sub.empty:
+                return ticker, None, None
+            return ticker, sub, None
+        except Exception as exc:
+            last_error = exc
+            msg = str(exc).lower()
+            if "possibly delisted" in msg or "no price data" in msg or "no timezone found" in msg:
+                return ticker, None, None
+            rate_limited = "rate limit" in msg or "too many requests" in msg or "429" in msg
+            transient = rate_limited or "timed out" in msg or "timeout" in msg or "connection" in msg
+            if not transient or attempt >= cfg.yf_retries:
+                break
+            sleep_s = cfg.yf_backoff_seconds * (2 ** (attempt - 1)) if rate_limited else max(1.0, cfg.yf_backoff_seconds / 2) * attempt
+            time.sleep(sleep_s)
+    return ticker, None, f"{type(last_error).__name__}: {last_error}"
+
+
+_YF_LOG_LOCK = threading.Lock()
+_YF_LOG_ACTIVE = 0
+_YF_LOG_PREV_LEVEL: int | None = None
+
+_BATCH_INFLIGHT_LOCK = threading.Lock()
+_BATCH_INFLIGHT: dict[str, dict[str, Any]] = {}
+
+
+def _enter_yf_quiet() -> None:
+    global _YF_LOG_ACTIVE, _YF_LOG_PREV_LEVEL
+    with _YF_LOG_LOCK:
+        yf_logger = logging.getLogger("yfinance")
+        if _YF_LOG_ACTIVE == 0:
+            _YF_LOG_PREV_LEVEL = yf_logger.level
+            yf_logger.setLevel(logging.CRITICAL)
+        _YF_LOG_ACTIVE += 1
+
+
+def _exit_yf_quiet() -> None:
+    global _YF_LOG_ACTIVE, _YF_LOG_PREV_LEVEL
+    with _YF_LOG_LOCK:
+        _YF_LOG_ACTIVE = max(0, _YF_LOG_ACTIVE - 1)
+        if _YF_LOG_ACTIVE == 0 and _YF_LOG_PREV_LEVEL is not None:
+            logging.getLogger("yfinance").setLevel(_YF_LOG_PREV_LEVEL)
+            _YF_LOG_PREV_LEVEL = None
+
+
+def _backtest_cache_path(cache_key: str) -> str:
+    cache_dir = os.path.join(tempfile.gettempdir(), "breakout_ledger_cache")
+    os.makedirs(cache_dir, exist_ok=True)
+    return os.path.join(cache_dir, f"{cache_key}.pkl")
+
+
+def fetch_daily_raw_batch(
+    tickers: list[str],
+    as_of_day: pd.Timestamp,
+    cfg: BaseStrategyConfig,
+    extra_calendar_days: int = 0,
+    label: str = "symbols",
+    use_cache: bool = False,
+) -> dict[str, pd.DataFrame]:
+    out: dict[str, pd.DataFrame] = {}
+    target_day = to_naive_market_ts(as_of_day)
+    total_days_needed = (
+        max(
+            getattr(cfg, "history_calendar_days", 3000),
+            getattr(cfg, "atr_length", 0)
+            + getattr(cfg, "base_length", 0) * 3
+            + getattr(cfg, "calibration_len", 0)
+            + 50,
+        )
+        + extra_calendar_days
+    )
+    start = (target_day - timedelta(days=total_days_needed * 2)).strftime("%Y-%m-%d")
+    end = (target_day + timedelta(days=1)).strftime("%Y-%m-%d")
+
+    key_payload = f"v2|{start}|{end}|{bool(cfg.use_adjusted_data)}|{','.join(sorted(tickers))}"
+    cache_key = hashlib.sha256(key_payload.encode("utf-8")).hexdigest()[:24]
+    cache_enabled = use_cache and os.environ.get("BOT_DISABLE_CACHE", "").strip() != "1"
+    cache_path = _backtest_cache_path(f"ohlcv_{cache_key}") if cache_enabled else ""
+
+    if cache_enabled and os.path.exists(cache_path):
+        try:
+            with open(cache_path, "rb") as fh:
+                cached = pickle.load(fh)
+            if isinstance(cached, dict) and cached:
+                _log("data", f"Loaded cached historical OHLCV for {len(cached)}/{len(tickers)} {label} ({cache_path}).")
+                return {k: v.copy() for k, v in cached.items()}
+        except Exception:
+            pass
+
+    inflight_entry: dict[str, Any] | None = None
+    is_leader = True
+    with _BATCH_INFLIGHT_LOCK:
+        existing = _BATCH_INFLIGHT.get(cache_key)
+        if existing is not None:
+            inflight_entry = existing
+            is_leader = False
+        else:
+            inflight_entry = {"event": threading.Event(), "data": None, "error": None}
+            _BATCH_INFLIGHT[cache_key] = inflight_entry
+
+    if not is_leader:
+        _log("data", f"Waiting for in-flight {label} download ({len(tickers)} symbols) already running in parallel...")
+        inflight_entry["event"].wait()
+        if inflight_entry["error"] is not None:
+            raise inflight_entry["error"]
+        shared = inflight_entry["data"] or {}
+        _log("data", f"Reused {len(shared)}/{len(tickers)} {label} from parallel download.")
+        return {k: v.copy() for k, v in shared.items()}
+
+    try:
+        total = len(tickers)
+        _log(
+            "data",
+            f"Starting OHLCV download for {total} {label} ({start} -> {end}, "
+            f"batch={cfg.yf_batch_size}, workers={cfg.yf_max_workers})...",
+        )
+        t0 = time.monotonic()
+        progress_step = max(25, min(200, total // 10)) if total > 25 else max(1, total)
+
+        failed: dict[str, str] = {}
+        completed = 0
+        _enter_yf_quiet()
+        try:
+            with ThreadPoolExecutor(max_workers=cfg.yf_max_workers) as pool:
+                for i in range(0, total, cfg.yf_batch_size):
+                    chunk = tickers[i:i + cfg.yf_batch_size]
+                    futures = {pool.submit(_download_one_daily_raw, t, start, end, cfg): t for t in chunk}
+                    for future in as_completed(futures):
+                        tk, sub, err = future.result()
+                        completed += 1
+                        if sub is not None and not sub.empty:
+                            out[tk] = sub
+                        elif err:
+                            failed[tk] = err
+                        if total > 15 and (completed % progress_step == 0 or completed == total):
+                            pct = (completed / total) * 100.0
+                            elapsed = max(0.01, time.monotonic() - t0)
+                            rate = completed / elapsed
+                            eta = (total - completed) / rate if rate > 0 else 0.0
+                            unavail = completed - len(out) - len(failed)
+                            _log(
+                                "data",
+                                f"{label}: {completed}/{total} ({pct:.0f}%) | ok={len(out)} "
+                                f"unavail={unavail} err={len(failed)} | {rate:.1f} sym/s | "
+                                f"{elapsed:.1f}s elapsed (~{eta:.0f}s left)",
+                            )
+                    if cfg.request_sleep > 0:
+                        time.sleep(cfg.request_sleep)
+        finally:
+            _exit_yf_quiet()
+
+        elapsed_total = time.monotonic() - t0
+        _log(
+            "data",
+            f"Downloaded historical OHLCV for {len(out)}/{total} {label} "
+            f"({total - len(out) - len(failed)} delisted/unavailable on Yahoo, {len(failed)} errors) in {elapsed_total:.1f}s.",
+        )
+        if not out:
+            raise RuntimeError(f"DATA FETCH FAILURE: 0 of {total} {label} returned usable market data.")
+        if len(failed) > total * 0.5:
+            raise RuntimeError(
+                f"DATA FETCH FAILURE: {len(failed)}/{total} {label} failed download "
+                f"(sample: {list(failed.items())[:5]})."
+            )
+        if cache_enabled and cache_path:
+            try:
+                tmp_path = f"{cache_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+                with open(tmp_path, "wb") as fh:
+                    pickle.dump(out, fh, protocol=pickle.HIGHEST_PROTOCOL)
+                os.replace(tmp_path, cache_path)
+                _log("data", f"Cached historical OHLCV snapshot -> {cache_path}")
+            except Exception as cache_exc:
+                _log("data", f"Cache write warning (non-fatal): {cache_exc}")
+
+        inflight_entry["data"] = out
+        return {k: v.copy() for k, v in out.items()}
+    except Exception as exc:
+        inflight_entry["error"] = exc
+        raise
+    finally:
+        with _BATCH_INFLIGHT_LOCK:
+            if _BATCH_INFLIGHT.get(cache_key) is inflight_entry:
+                _BATCH_INFLIGHT.pop(cache_key, None)
+        inflight_entry["event"].set()
+

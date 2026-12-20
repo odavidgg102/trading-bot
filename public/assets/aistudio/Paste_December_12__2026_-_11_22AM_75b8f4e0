@@ -1,0 +1,2256 @@
+"""
+Daily Consolidation Breakout Strategy Scanner (upside breakouts only) — optimized
+========================================================================
+Updated version:
+- When AS_OF_DATE is set, the universe is the historical S&P 500
+  constituents as they existed on that date.
+- Live mode prefers the original Finviz universe, but automatically falls
+  back to the official NASDAQ/NYSE symbol directories when Finviz is blocked
+  or unavailable (for example, Cloudflare/403 in GitHub Actions).
+"""
+
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import io
+import json
+import os
+import re
+import sys
+import time
+from datetime import datetime, timezone, timedelta, date, time as dtime
+
+import numpy as np
+import pandas as pd
+import requests
+import yfinance as yf
+# Finviz is optional. GitHub Actions/cloud CI IPs can be Cloudflare-blocked.
+# The live-universe code imports finvizfinance lazily and falls back to the
+# official NASDAQ/NYSE symbol directories when Finviz is unavailable.
+
+# ==========================================================================
+# CONFIG
+# ==========================================================================
+# --------------------------------------------------------------------------
+# TIMEFRAME: "daily" (default) or "weekly". Weekly bars are built from the
+# daily download (weeks end Friday, like TradingView) and run through the SAME
+# range engine. Choose with env TIMEFRAME=weekly or the --timeframe flag.
+# --------------------------------------------------------------------------
+TIMEFRAME = os.environ.get("TIMEFRAME", "daily").strip().lower()
+for _i, _a in enumerate(sys.argv):
+    if _a == "--timeframe" and _i + 1 < len(sys.argv):
+        TIMEFRAME = sys.argv[_i + 1].strip().lower()
+if TIMEFRAME not in {"daily", "weekly"}:
+    raise ValueError(f"Unsupported TIMEFRAME: {TIMEFRAME}")
+IS_WEEKLY = TIMEFRAME == "weekly"
+TF_NAME = "Weekly" if IS_WEEKLY else "Daily"
+TF_CODE = "1W" if IS_WEEKLY else "1D"
+STATE_NAME = "signals_weekly" if IS_WEEKLY else "signals"
+LIQUIDITY_BAR_SCALE = 5.0 if IS_WEEKLY else 1.0  # weekly bars carry ~5 days of volume
+
+LOOKBACK_WEEKS = int(os.environ.get("LOOKBACK_WEEKS", 104))
+CHUNK_SIZE = int(os.environ.get("CHUNK_SIZE", 80))
+MAX_TICKERS = os.environ.get("MAX_TICKERS")
+MAX_TICKERS = int(MAX_TICKERS) if MAX_TICKERS else None
+REQUEST_SLEEP = float(os.environ.get("REQUEST_SLEEP", 0.25))
+# TradingView screenshots supplied for parity show ADJ enabled. TradingView
+# documents this as dividend-adjusted price data; yfinance auto_adjust=True
+# is the closest equivalent for the OHLC series used by the range engine.
+USE_ADJUSTED_DATA = os.environ.get("USE_ADJUSTED_DATA", "false").strip().lower() == "true"
+# The Pine engine's persistent state can be influenced by an older range.
+# Give the Python replay substantially more history than the minimum 200/500/300
+# indicator lookbacks so recent results are not dependent on a short download.
+HISTORY_CALENDAR_DAYS = int(os.environ.get("HISTORY_CALENDAR_DAYS", 3000))
+YF_MAX_WORKERS = int(os.environ.get("YF_MAX_WORKERS", 6))
+YF_RETRIES = int(os.environ.get("YF_RETRIES", 3))
+YF_BACKOFF_SECONDS = float(os.environ.get("YF_BACKOFF_SECONDS", 8.0))
+YF_BATCH_SIZE = int(os.environ.get("YF_BATCH_SIZE", 500))
+EVAL_MAX_WORKERS = int(os.environ.get("EVAL_MAX_WORKERS", max(2, min(8, (os.cpu_count() or 2) + 2))))
+
+STATE_DIR = os.environ.get("STATE_DIR", "state")
+
+AS_OF_DATE = os.environ.get("AS_OF_DATE", "").strip() or None
+if AS_OF_DATE:
+    AS_OF_DATE = pd.Timestamp(AS_OF_DATE).normalize()
+    print(f"[backtest] AS_OF_DATE set to {AS_OF_DATE.date()} -- scanning as if this were today.")
+
+FINVIZ_MIN_AVG_VOL = os.environ.get("FINVIZ_MIN_AVG_VOL", "Over 500K")
+FINVIZ_MIN_PRICE = os.environ.get("FINVIZ_MIN_PRICE", "Over $5")
+FINVIZ_MIN_MARKET_CAP = os.environ.get("FINVIZ_MIN_MARKET_CAP", "")
+FINVIZ_TREND_FILTER = os.environ.get("FINVIZ_TREND_FILTER", "off").strip().lower()
+FINVIZ_SCREENER_BASE = "https://finviz.com/screener.ashx?v=111"
+
+TICKER_REGEX = re.compile(r"^[A-Z]{1,5}([.\-][A-Z]{1,2})?$")
+
+NASDAQ_TRADER_URLS = [
+    "https://www.nasdaqtrader.com/dynamic/SymDir/nasdaqlisted.txt",
+    "https://www.nasdaqtrader.com/dynamic/SymDir/otherlisted.txt",
+]
+
+# Historical S&P 500 constituents (point-in-time)
+HISTORICAL_SP500_URL = (
+    "https://raw.githubusercontent.com/hanshof/sp500_constituents/main/sp_500_historical_components.csv"
+)
+
+TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+TELEGRAM_MAX_LEN = int(os.environ.get("TELEGRAM_MAX_LEN", 3800))
+
+# ==========================================================================
+# Official symbol validation
+# ==========================================================================
+def get_official_symbol_set() -> set[str]:
+    symbols = set()
+    for url in NASDAQ_TRADER_URLS:
+        resp = requests.get(url, timeout=15)
+        resp.raise_for_status()
+        df = pd.read_csv(io.StringIO(resp.text), sep="|")
+        df = df[~df.iloc[:, 0].astype(str).str.contains("File Creation", na=False)]
+        col = "Symbol" if "Symbol" in df.columns else "ACT Symbol"
+        if "Test Issue" in df.columns:
+            df = df[df["Test Issue"].astype(str).str.upper().str.strip() != "Y"]
+        if "ETF" in df.columns:
+            df = df[df["ETF"].astype(str).str.upper().str.strip() != "Y"]
+        symbols.update(df[col].dropna().astype(str).str.upper().str.strip().tolist())
+    return symbols
+
+
+def _fix_duplicated_first_letter(t, official):
+    if len(t) >= 2 and t[0] == t[1]:
+        candidate = t[1:]
+        if candidate in official:
+            return candidate
+    return None
+
+
+def sanitize_and_validate(tickers: list[str], official: set[str]) -> tuple[list[str], dict]:
+    seen = set()
+    regex_ok, regex_dropped = [], []
+    for t in tickers:
+        t = t.upper().strip().replace(".", "-")
+        if t in seen:
+            continue
+        seen.add(t)
+        if TICKER_REGEX.match(t.replace("-", ".")) or TICKER_REGEX.match(t):
+            regex_ok.append(t)
+        else:
+            regex_dropped.append(t)
+
+    final, official_dropped, corrected = [], [], 0
+    for t in regex_ok:
+        base = t.split("-")[0]
+        if t in official or base in official:
+            final.append(t)
+            continue
+        fixed = _fix_duplicated_first_letter(t, official)
+        if fixed:
+            final.append(fixed)
+            corrected += 1
+        else:
+            official_dropped.append(t)
+
+    stats = {
+        "input": len(tickers),
+        "after_dedup_regex": len(regex_ok),
+        "regex_dropped": len(regex_dropped),
+        "regex_dropped_sample": regex_dropped[:10],
+        "corrected_duplicated_letter_bug": corrected,
+        "official_dropped": len(official_dropped),
+        "official_dropped_sample": official_dropped[:10],
+        "final": len(final),
+    }
+    return final, stats
+
+
+# ==========================================================================
+# Historical S&P 500 constituents
+# ==========================================================================
+def get_historical_sp500_constituents(as_of_day: pd.Timestamp) -> list[str]:
+    """
+    Returns the list of S&P 500 tickers as they existed on (or just before) as_of_day.
+    """
+    print(f"[universe] Fetching historical S&P 500 constituents for {as_of_day.date()}...")
+    resp = requests.get(HISTORICAL_SP500_URL, timeout=30)
+    resp.raise_for_status()
+
+    df = pd.read_csv(io.StringIO(resp.text))
+    df["date"] = pd.to_datetime(df["date"]).dt.normalize()
+
+    as_of_day = pd.Timestamp(as_of_day).normalize()
+    available = df[df["date"] <= as_of_day]
+
+    if available.empty:
+        row = df.iloc[0]
+        print(f"[universe] Warning: no snapshot on/before {as_of_day.date()}, "
+              f"using earliest available ({row['date'].date()})")
+    else:
+        row = available.iloc[-1]
+
+    tickers_str = str(row["tickers"])
+    tickers = [
+        t.strip().upper().replace(".", "-")
+        for t in tickers_str.split(",")
+        if t.strip()
+    ]
+    tickers = sorted(set(tickers))
+
+    print(f"[universe] Using S&P 500 as of {row['date'].date()} → {len(tickers)} tickers")
+    return tickers
+
+
+# ==========================================================================
+# Universe
+# ==========================================================================
+def build_finviz_filters() -> dict:
+    filters = {
+        "Average Volume": FINVIZ_MIN_AVG_VOL,
+        "Price": FINVIZ_MIN_PRICE,
+        "Country": "USA",
+    }
+    if FINVIZ_MIN_MARKET_CAP:
+        filters["Market Cap."] = FINVIZ_MIN_MARKET_CAP
+    if FINVIZ_TREND_FILTER != "off":
+        filters["200-Day Simple Moving Average"] = "Price above SMA200"
+    return filters
+
+
+
+def _is_likely_common_stock_symbol(symbol: str) -> bool:
+    """Cheap directory-level filter used only when Finviz is unavailable.
+
+    Yahoo's rate limit makes scanning every warrant/unit/right impractical.
+    Keep ordinary common-stock symbols and share classes, while dropping the
+    obvious derivative/security suffixes that appear in the exchange files.
+    """
+    value = str(symbol).strip().upper().replace(".", "-")
+    if not (TICKER_REGEX.match(value.replace("-", ".")) or TICKER_REGEX.match(value)):
+        return False
+    if value.endswith(("-W", "-U", "-R")):
+        return False
+    return True
+
+
+def _filter_fallback_symbols(symbols: list[str]) -> list[str]:
+    return sorted({s for s in symbols if _is_likely_common_stock_symbol(s)})
+
+
+def get_universe(as_of_day: pd.Timestamp | None = None) -> list[str]:
+    """
+    - If AS_OF_DATE is set → return historical S&P 500 constituents as of that date.
+    - Otherwise → try the original Finviz universe first. If Finviz is blocked or
+      unavailable, fall back automatically to the official NASDAQ/NYSE symbol
+      directories. The consolidation strategy itself then applies the price and
+      liquidity filters during daily-data evaluation.
+    """
+    if as_of_day is not None:
+        return get_historical_sp500_constituents(as_of_day)
+
+    # ----- Live / Finviz path (preferred when available) -----
+    filters = build_finviz_filters()
+    print(f"[universe] Querying Finviz with filters: {filters}")
+    try:
+        from finvizfinance.screener.overview import Overview
+
+        overview = Overview()
+        overview.set_filter(filters_dict=filters)
+        df = overview.screener_view()
+        if df is None or df.empty:
+            raise RuntimeError("Finviz screener returned no rows.")
+
+        raw_tickers = (
+            df["Ticker"]
+            .dropna()
+            .astype(str)
+            .str.upper()
+            .str.replace(".", "-", regex=False)
+            .tolist()
+        )
+        print(f"[universe] Raw scrape returned {len(raw_tickers)} rows (pre-validation).")
+
+        print("[universe] Fetching official NASDAQ/NYSE symbol directory for validation...")
+        official = get_official_symbol_set()
+        print(f"[universe] Official symbol list size: {len(official)}")
+
+        clean, stats = sanitize_and_validate(raw_tickers, official)
+        print(f"[universe] Validation stats: {stats}")
+
+        if MAX_TICKERS:
+            clean = clean[:MAX_TICKERS]
+        print(f"[universe] {len(clean)} clean tickers to scan.")
+        return clean
+
+    except Exception as exc:
+        # Finviz commonly returns a Cloudflare challenge/403 from shared CI IPs.
+        # Do not let that prevent the daily strategy from running.
+        print(f"[universe] Finviz unavailable ({type(exc).__name__}: {exc})")
+        print("[universe] Falling back to official NASDAQ/NYSE symbols.")
+
+        official = get_official_symbol_set()
+        fallback = _filter_fallback_symbols(sorted(official))
+        if MAX_TICKERS:
+            fallback = fallback[:MAX_TICKERS]
+
+        print(f"[universe] Fallback universe after security-type filter: {len(fallback)} symbols.")
+        print("[universe] Daily strategy will apply its own exact liquidity/price filters while scanning.")
+        return fallback
+
+
+# ==========================================================================
+# Data fetching
+# ==========================================================================
+def chunked(seq: list[str], size: int):
+    for i in range(0, len(seq), size):
+        yield seq[i:i + size]
+
+
+_OHLCV_FIELDS = {"Open", "High", "Low", "Close", "Adj Close", "Volume"}
+
+
+def _flatten_single_ticker_columns(data: pd.DataFrame) -> pd.DataFrame:
+    if isinstance(data.columns, pd.MultiIndex):
+        data = data.copy()
+        level0 = set(data.columns.get_level_values(0))
+        level_last = set(data.columns.get_level_values(-1))
+        if level0 & _OHLCV_FIELDS:
+            data.columns = data.columns.get_level_values(0)
+        elif level_last & _OHLCV_FIELDS:
+            data.columns = data.columns.get_level_values(-1)
+        else:
+            data.columns = [c[-1] if isinstance(c, tuple) else c for c in data.columns]
+    return data
+
+
+def _drop_unfinished_bar(sub: pd.DataFrame) -> pd.DataFrame:
+    """Pine runs on 'Bar close': never evaluate a still-forming daily candle."""
+    if AS_OF_DATE is not None or sub.empty:
+        return sub
+    now = pd.Timestamp.now(tz="America/New_York")
+    today = now.normalize().tz_localize(None)
+    if now.weekday() < 5 and now.time() < dtime(16, 5) and sub["Date"].iloc[-1] == today:
+        return sub.iloc[:-1]
+    return sub
+
+def _to_weekly(sub: pd.DataFrame) -> pd.DataFrame:
+    """Daily -> weekly OHLCV. Each bar is labelled with its week-ending Friday."""
+    work = sub.copy()
+    work["Date"] = pd.to_datetime(work["Date"]).dt.normalize()
+    work = work.sort_values("Date").drop_duplicates("Date", keep="last").set_index("Date")
+    agg = {"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"}
+    wk = work.resample("W-FRI", label="right", closed="right").agg(agg)
+    wk = wk.dropna(subset=["Open", "High", "Low", "Close"])
+    return wk.reset_index()
+
+def _drop_unfinished_weekly(wk: pd.DataFrame) -> pd.DataFrame:
+    """A weekly bar is final only after its Friday 16:05 New York time."""
+    if AS_OF_DATE is not None or wk.empty:
+        return wk
+    now = pd.Timestamp.now(tz="America/New_York").tz_localize(None)
+    friday_close = pd.Timestamp(wk["Date"].iloc[-1]).normalize() + pd.Timedelta(hours=16, minutes=5)
+    if now < friday_close:
+        return wk.iloc[:-1]
+    return wk
+
+def _finalize_bars(sub: pd.DataFrame) -> pd.DataFrame:
+    if IS_WEEKLY:
+        return _drop_unfinished_weekly(_to_weekly(sub))
+    return _drop_unfinished_bar(sub)
+
+def _download_one_ticker_daily(
+    ticker: str,
+    start: str,
+    end: str,
+) -> tuple[str, pd.DataFrame | None, str | None]:
+    """Download one symbol with bounded retries.
+
+    Using a small, explicit worker pool is intentionally less aggressive than
+    yfinance's threads=True fan-out across dozens of requests, which is what
+    was triggering YFRateLimitError in GitHub Actions.
+    """
+    last_error = None
+    for attempt in range(1, YF_RETRIES + 1):
+        try:
+            data = yf.download(
+                ticker,
+                interval="1d",
+                start=start,
+                end=end,
+                progress=False,
+                auto_adjust=USE_ADJUSTED_DATA,
+                threads=False,
+            )
+            if data is None or data.empty:
+                raise RuntimeError("empty response")
+
+            sub = _flatten_single_ticker_columns(data)
+            sub = sub.dropna(how="all").reset_index()
+            sub = sub.rename(columns={sub.columns[0]: "Date"})
+            _dt = pd.to_datetime(sub["Date"])
+            if _dt.dt.tz is not None:
+                _dt = _dt.dt.tz_convert("America/New_York").dt.tz_localize(None)
+            sub["Date"] = _dt.dt.normalize()
+            sub = sub[sub["Date"] <= pd.Timestamp(end) - pd.Timedelta(days=1)]
+            sub = _finalize_bars(sub)
+            if len(sub) < MIN_STRATEGY_BARS:
+                return ticker, None, f"only {len(sub)} usable rows"
+            return ticker, sub, None
+        except Exception as exc:
+            last_error = exc
+            msg = str(exc).lower()
+            rate_limited = "rate limit" in msg or "too many requests" in msg or "429" in msg
+            transient = rate_limited or "timed out" in msg or "timeout" in msg or "connection" in msg or "temporarily unavailable" in msg
+            # Do not spend 24+ seconds retrying permanent symbol/data errors.
+            if not transient or attempt >= YF_RETRIES:
+                break
+            if rate_limited:
+                sleep_s = YF_BACKOFF_SECONDS * (2 ** (attempt - 1))
+            else:
+                sleep_s = max(1.0, YF_BACKOFF_SECONDS / 2) * attempt
+            time.sleep(sleep_s)
+
+    return ticker, None, f"{type(last_error).__name__}: {last_error}"
+
+
+def fetch_daily_batch(tickers: list[str]) -> dict[str, pd.DataFrame]:
+    """Fetch daily history with bounded concurrency and retry/backoff.
+
+    This replaces yfinance's highly parallel `threads=True` multi-ticker
+    download. The old approach was fast until Yahoo began rate-limiting the CI
+    source IP; after that it produced large numbers of missing symbols. A
+    small worker pool is slightly more conservative but materially more
+    reliable and avoids losing candidates mid-scan.
+    """
+    out: dict[str, pd.DataFrame] = {}
+    total_days_needed = max(
+        LOOKBACK_WEEKS * 5,
+        HISTORY_CALENDAR_DAYS,
+        ATR_LENGTH + BASE_LENGTH * 3 + CALIBRATION_LEN + 50,
+    )
+
+    as_of_day = AS_OF_DATE if AS_OF_DATE is not None else current_market_day()
+    start = (as_of_day - timedelta(days=total_days_needed * 2)).strftime("%Y-%m-%d")
+    end = (as_of_day + timedelta(days=1)).strftime("%Y-%m-%d")
+
+    failed: dict[str, str] = {}
+    # Reuse one bounded pool for the whole download phase instead of creating
+    # and destroying a ThreadPoolExecutor for every batch.
+    with ThreadPoolExecutor(max_workers=YF_MAX_WORKERS) as pool:
+        for batch_no, chunk in enumerate(chunked(tickers, YF_BATCH_SIZE), start=1):
+            print(
+                f"[data] Batch {batch_no}: {len(chunk)} tickers "
+                f"({YF_MAX_WORKERS} workers)"
+            )
+            futures = {
+                pool.submit(_download_one_ticker_daily, t, start, end): t
+                for t in chunk
+            }
+            batch_ok = 0
+            batch_failed = 0
+            for future in as_completed(futures):
+                ticker = futures[future]
+                try:
+                    t, sub, err = future.result()
+                    if sub is not None:
+                        out[t] = sub
+                        batch_ok += 1
+                    elif err:
+                        failed[t] = err
+                        batch_failed += 1
+                except Exception as exc:
+                    failed[ticker] = f"{type(exc).__name__}: {exc}"
+                    batch_failed += 1
+
+            print(
+                f"[data] Batch {batch_no} complete: "
+                f"{batch_ok} usable, {batch_failed} failed"
+            )
+            time.sleep(REQUEST_SLEEP)
+
+    if failed:
+        print(f"[data] {len(failed)} symbols failed after retries; they will be skipped.")
+        # Keep this diagnostic concise; huge raw Yahoo error dumps obscure the
+        # strategy output. Show a small sample while retaining the count.
+        for t, err in list(sorted(failed.items()))[:20]:
+            print(f"[data] failed {t}: {err}")
+
+    print(
+        f"[data] Retrieved usable data for {len(out)}/{len(tickers)} tickers; "
+        f"failed/skipped={len(failed)}."
+    )
+    return out
+
+
+def fetch_single_symbol_daily(symbol: str, as_of_day: pd.Timestamp, lookback_days: int) -> pd.DataFrame:
+    start = (as_of_day - timedelta(days=lookback_days * 2)).strftime("%Y-%m-%d")
+    end = (as_of_day + timedelta(days=1)).strftime("%Y-%m-%d")
+    data = yf.download(symbol, interval="1d", start=start, end=end,
+                        progress=False, auto_adjust=USE_ADJUSTED_DATA, threads=False)
+    if data is None or data.empty:
+        raise RuntimeError(f"yfinance returned no data for symbol '{symbol}'.")
+    data = _flatten_single_ticker_columns(data)
+    data = data.dropna(how="all").reset_index()
+    data = data.rename(columns={data.columns[0]: "Date"})
+    _dt = pd.to_datetime(data["Date"])
+    if _dt.dt.tz is not None:
+        _dt = _dt.dt.tz_convert("America/New_York").dt.tz_localize(None)
+    data["Date"] = _dt.dt.normalize()
+    data = data[data["Date"] <= as_of_day]
+    if data.empty:
+        raise RuntimeError(f"No usable rows for symbol '{symbol}' on or before {as_of_day.date()}.")
+    return data
+
+
+
+# ============================================================================
+# STRATEGY CONFIG — AUTO RANGE / CONSOLIDATION BREAKOUT ENGINE
+# ============================================================================
+# The RANGE DETECTION criteria below translate the supplied QuantAlgo
+# "Auto Range Detector" scanWindow logic. The scanner is intentionally
+# stateless for signal generation: only the range on the immediately preceding
+# daily bar is tested, and only the latest daily bar may trigger an alert.
+#
+# Range detector defaults mirror the supplied Pine script:
+#   Base + 2x + 3x scan, base length 20
+#   90th-percentile boundaries
+#   ATR(200) / compression percentile
+#   rotation, touches, drift and containment filters
+#   extend-to-containment anchoring
+#   min 10 range bars
+#   close-beyond confirmation + 0.15 ATR breakout buffer
+#   overshoot absorption + deviation merge + 3-bar cooldown
+#
+# The scanner only alerts on an UPSIDE break of a confirmed range.
+# The existing Score formula is retained ONLY for ranking the resulting
+# breakout alerts; it is not used to decide whether a range exists.
+
+# ----- Range detector settings (match supplied Pine defaults) -----
+SCAN_SCALING = os.environ.get("SCAN_SCALING", "Base + 2x + 3x").strip()
+BASE_LENGTH = int(os.environ.get("BASE_LENGTH", 20))
+BOUNDARY_BASIS = os.environ.get("BOUNDARY_BASIS", "Percentile band").strip()
+BAND_PERCENTILE = float(os.environ.get("BAND_PERCENTILE", 90.0))
+SIGNAL_TIMING = os.environ.get("SIGNAL_TIMING", "Bar close").strip()
+ATR_LENGTH = int(os.environ.get("ATR_LENGTH", 200))
+COMPRESSION_PCT = float(os.environ.get("COMPRESSION_PCT", 40.0))
+CALIBRATION_LEN = int(os.environ.get("CALIBRATION_LEN", 500))
+MIN_ROTATION = float(os.environ.get("MIN_ROTATION", 0.18))
+TOUCH_BASIS = os.environ.get("TOUCH_BASIS", "Wick reaches").strip()
+MIN_TOUCHES = int(os.environ.get("MIN_TOUCHES", 2))
+TOUCH_TOLERANCE = float(os.environ.get("TOUCH_TOLERANCE", 0.10))
+MAX_DRIFT = float(os.environ.get("MAX_DRIFT", 0.45))
+MIN_CONTAINMENT = float(os.environ.get("MIN_CONTAINMENT", 0.70))
+RANGE_ANCHORING = os.environ.get("RANGE_ANCHORING", "Extend to containment").strip()
+ANCHOR_LOOKBACK = int(os.environ.get("ANCHOR_LOOKBACK", 300))
+MIN_RANGE_BARS = int(os.environ.get("MIN_RANGE_BARS", 10))
+ABSORB_OVERSHOOT = os.environ.get("ABSORB_OVERSHOOT", "true").strip().lower() != "false"
+OVERSHOOT_TOL = float(os.environ.get("OVERSHOOT_TOL", 0.25))
+BREAK_CONFIRM = os.environ.get("BREAK_CONFIRM", "Close beyond").strip()
+BREAKOUT_BUFFER = float(os.environ.get("BREAKOUT_BUFFER", 0.15))
+UPSIDE_BREAKOUTS_ONLY = True  # Telegram/Pine/watchlist output is strictly upside breakouts.
+MERGE_DEVIATIONS = os.environ.get("MERGE_DEVIATIONS", "true").strip().lower() != "false"
+DEVIATION_WINDOW = int(os.environ.get("DEVIATION_WINDOW", 10))
+COOLDOWN_BARS = int(os.environ.get("COOLDOWN_BARS", 3))
+MAX_RANGE_AGE = int(os.environ.get("MAX_RANGE_AGE", 0))
+
+# ----- Existing ranking / liquidity settings -----
+MIN_DOLLAR_VOL = float(os.environ.get("MIN_DOLLAR_VOL", 3_000_000))
+MIN_PRICE = float(os.environ.get("MIN_PRICE", 5.0))
+TOP_N = int(os.environ.get("TOP_N", 0))  # 0 = no limit
+
+# ATR(200) is required to establish the range detector context. A range
+# cannot qualify until enough history exists for that plus the scan window.
+MIN_STRATEGY_BARS = max(ATR_LENGTH + BASE_LENGTH * 3 + 10, 250)
+MIN_STRATEGY_BARS = max(MIN_STRATEGY_BARS, int(os.environ.get("MIN_HISTORY_BARS", 0)))  # e.g. 700 skips recent IPOs
+
+if SCAN_SCALING not in {"Base only", "Base + 2x", "Base + 2x + 3x"}:
+    raise ValueError(f"Unsupported SCAN_SCALING: {SCAN_SCALING}")
+if BOUNDARY_BASIS not in {"Percentile band", "Absolute extremes", "Body extremes"}:
+    raise ValueError(f"Unsupported BOUNDARY_BASIS: {BOUNDARY_BASIS}")
+if TOUCH_BASIS not in {"Wick reaches", "Close reaches"}:
+    raise ValueError(f"Unsupported TOUCH_BASIS: {TOUCH_BASIS}")
+if BREAK_CONFIRM not in {"Close beyond", "Wick beyond"}:
+    raise ValueError(f"Unsupported BREAK_CONFIRM: {BREAK_CONFIRM}")
+if RANGE_ANCHORING not in {"Scan window only", "Extend to containment"}:
+    raise ValueError(f"Unsupported RANGE_ANCHORING: {RANGE_ANCHORING}")
+
+
+# ============================================================================
+# Range-engine helpers — translated from the supplied QuantAlgo Pine logic
+# ============================================================================
+# ============================================================================
+# Strategy dataframe normalization
+# ============================================================================
+def _prepare_strategy_df(df: pd.DataFrame, as_of_day: pd.Timestamp) -> pd.DataFrame:
+    work = df.copy()
+    if "Date" in work.columns:
+        work["Date"] = pd.to_datetime(work["Date"], errors="coerce").dt.normalize()
+        work = work.dropna(subset=["Date"])
+        work = work[work["Date"] <= pd.Timestamp(as_of_day).normalize()].copy()
+        work = work.sort_values("Date").drop_duplicates("Date", keep="last")
+    else:
+        idx = pd.to_datetime(work.index, errors="coerce").normalize()
+        work.index = idx
+        work = work[~work.index.isna()]
+        work = work[work.index <= pd.Timestamp(as_of_day).normalize()].sort_index()
+        work = work.reset_index().rename(columns={work.index.name or "index": "Date"})
+
+    needed = ["Date", "Open", "High", "Low", "Close", "Volume"]
+    if any(col not in work.columns for col in needed):
+        return pd.DataFrame(columns=needed)
+
+    work = work.dropna(subset=["Open", "High", "Low", "Close", "Volume"]).reset_index(drop=True)
+    work.attrs["_ohlc_arrays"] = {
+        "open": work["Open"].to_numpy(dtype=float),
+        "high": work["High"].to_numpy(dtype=float),
+        "low": work["Low"].to_numpy(dtype=float),
+        "close": work["Close"].to_numpy(dtype=float),
+        "volume": work["Volume"].to_numpy(dtype=float),
+    }
+    return work
+
+
+def _true_range_numpy(h: pd.Series, l: pd.Series, c: pd.Series) -> np.ndarray:
+    """Compute True Range from plain NumPy arrays.
+
+    This deliberately avoids pd.concat(). yfinance can attach NumPy-valued
+    metadata to Series.attrs; pandas 2.x may compare those attrs during concat
+    and raise:
+        ValueError: The truth value of an array with more than one element is ambiguous
+    The TA calculation itself does not need DataFrame alignment here because
+    all three inputs are the same normalized daily series.
+    """
+    hv = np.asarray(h.to_numpy(dtype=float))
+    lv = np.asarray(l.to_numpy(dtype=float))
+    cv = np.asarray(c.to_numpy(dtype=float))
+    prev_close = np.empty_like(cv)
+    prev_close[0] = np.nan
+    if len(cv) > 1:
+        prev_close[1:] = cv[:-1]
+    tr = np.maximum.reduce([
+        hv - lv,
+        np.abs(hv - prev_close),
+        np.abs(lv - prev_close),
+    ])
+    if len(tr) > 0:
+        tr[0] = hv[0] - lv[0]  # Pine ta.tr: bar 0 = high - low
+    return tr
+
+
+def calc_atr(h: pd.Series, l: pd.Series, c: pd.Series, period: int) -> pd.Series:
+    """Simple rolling-mean ATR retained for the existing breakout ranking score."""
+    tr = _true_range_numpy(h, l, c)
+    return pd.Series(tr, index=h.index, dtype=float).rolling(period).mean()
+
+
+def calc_wilder_atr(h: pd.Series, l: pd.Series, c: pd.Series, period: int) -> pd.Series:
+    """TradingView ta.atr() equivalent: TR smoothed with Wilder/RMA."""
+    tr = _true_range_numpy(h, l, c)
+
+    values = tr
+    out = np.full(len(values), np.nan, dtype=float)
+    if len(values) < period:
+        return pd.Series(out, index=h.index)
+
+    seed = float(np.nanmean(values[:period]))
+    out[period - 1] = seed
+    prev = seed
+    alpha = 1.0 / period
+    for i in range(period, len(values)):
+        x = values[i]
+        if np.isfinite(x):
+            prev = prev + alpha * (x - prev)
+        out[i] = prev
+    return pd.Series(out, index=h.index)
+
+
+def pine_round(x: float) -> int:
+    return int(np.floor(float(x) + 0.5))
+
+
+def percentile_linear(values: np.ndarray, percentile: float) -> float:
+    values = np.asarray(values, dtype=float)
+    values = values[np.isfinite(values)]
+    if values.size == 0:
+        return float("nan")
+    try:
+        return float(np.percentile(values, percentile, method="linear"))
+    except TypeError:  # NumPy < 1.22 compatibility
+        return float(np.percentile(values, percentile, interpolation="linear"))
+
+
+def percent_rank(values_history: np.ndarray, current: float, length: int) -> float | None:
+    """Match Pine ta.percentrank(source, length).
+
+    TradingView ranks the current value against the *previous* `length`
+    values; the current bar itself is not part of the comparison set.
+    """
+    if not np.isfinite(current) or length <= 0:
+        return None
+
+    vals = np.asarray(values_history, dtype=float)
+    if vals.size <= 1:
+        return None
+
+    # `values_history` includes the current observation as its final element.
+    # Use exactly the preceding `length` observations, matching ta.percentrank.
+    end = len(vals) - 1
+    start = max(0, end - length)
+    vals = vals[start:end]
+    if vals.size < length:
+        return None
+    vals = vals[np.isfinite(vals)]
+    if vals.size != length:
+        # Pine returns na when required source history contains na.
+        return None
+    return float(np.mean(vals <= current) * 100.0)
+
+
+def regression_slope(values: np.ndarray) -> float:
+    n = len(values)
+    if n < 2 or not np.all(np.isfinite(values)):
+        return float("nan")
+    x = np.arange(n, dtype=float)
+    x_mean = (n - 1) / 2.0
+    y_mean = float(np.mean(values))
+    denom = float(np.sum((x - x_mean) ** 2))
+    if denom == 0:
+        return 0.0
+    return float(np.sum((x - x_mean) * (values - y_mean)) / denom)
+
+
+def scan_window(
+    work: pd.DataFrame,
+    idx: int,
+    atr_values: np.ndarray,
+    compression_history: np.ndarray,
+    length: int,
+) -> dict:
+    """Python translation of scanWindow(len) from the supplied Pine script."""
+    if idx < length - 1 or idx <= length + 5:
+        return {"qualified": False}
+
+    atr_value = float(atr_values[idx])
+    if not np.isfinite(atr_value) or atr_value <= 0:
+        return {"qualified": False}
+
+    arrays = work.attrs.get("_ohlc_arrays")
+    if arrays is None:
+        arrays = {
+            "open": work["Open"].to_numpy(dtype=float),
+            "high": work["High"].to_numpy(dtype=float),
+            "low": work["Low"].to_numpy(dtype=float),
+            "close": work["Close"].to_numpy(dtype=float),
+            "volume": work["Volume"].to_numpy(dtype=float),
+        }
+        work.attrs["_ohlc_arrays"] = arrays
+    hi = arrays["high"]
+    lo = arrays["low"]
+    op = arrays["open"]
+    cl = arrays["close"]
+
+    left = idx - length + 1
+    highs = hi[left:idx + 1]
+    lows = lo[left:idx + 1]
+    opens = op[left:idx + 1]
+    closes = cl[left:idx + 1]
+
+    if BOUNDARY_BASIS == "Absolute extremes":
+        top = float(np.max(highs))
+        bottom = float(np.min(lows))
+    elif BOUNDARY_BASIS == "Body extremes":
+        top = float(np.max(np.maximum(opens, closes)))
+        bottom = float(np.min(np.minimum(opens, closes)))
+    else:
+        top = percentile_linear(highs, BAND_PERCENTILE)
+        bottom = percentile_linear(lows, 100.0 - BAND_PERCENTILE)
+
+    band_height = top - bottom
+    if band_height <= 0:
+        return {"qualified": False}
+
+    compression = band_height / (atr_value * np.sqrt(length))
+
+    span_cap = max(1, min(CALIBRATION_LEN, idx - ATR_LENGTH))
+    rank = percent_rank(compression_history[:idx + 1], compression, span_cap)
+    if rank is None:
+        return {"qualified": False}
+
+    slope = regression_slope(closes)
+    drift = abs(slope) * length / band_height if np.isfinite(slope) else 99.0
+
+    midpoint = (top + bottom) / 2.0
+    tolerance = TOUCH_TOLERANCE * atr_value
+    crossings = 0
+    hits_top = 0
+    hits_bottom = 0
+    contained = 0
+
+    for j in range(length):
+        k = idx - j
+        if ((cl[k] > midpoint) != (cl[k - 1] > midpoint)):
+            crossings += 1
+
+        if TOUCH_BASIS == "Wick reaches":
+            touched_top = hi[k] >= top - tolerance
+            touched_bottom = lo[k] <= bottom + tolerance
+        else:
+            touched_top = cl[k] >= top - tolerance
+            touched_bottom = cl[k] <= bottom + tolerance
+
+        hits_top += int(touched_top)
+        hits_bottom += int(touched_bottom)
+        contained += int(cl[k] <= top and cl[k] >= bottom)
+
+    containment = contained / float(length)
+    min_crossings = max(3, pine_round(MIN_ROTATION * length))
+
+    qualified = (
+        rank <= COMPRESSION_PCT
+        and crossings >= min_crossings
+        and hits_top >= MIN_TOUCHES
+        and hits_bottom >= MIN_TOUCHES
+        and drift <= MAX_DRIFT
+        and containment >= MIN_CONTAINMENT
+    )
+
+    return {
+        "qualified": bool(qualified),
+        "top": top,
+        "bottom": bottom,
+        "band_height": band_height,
+        "compression": compression,
+        "compression_rank": rank,
+        "range_drift": drift,
+        "containment": containment,
+        "top_touches": hits_top,
+        "bottom_touches": hits_bottom,
+        "crossings": crossings,
+        "scan_length": length,
+    }
+
+
+
+def _rolling_linreg_slope(values: np.ndarray, length: int) -> np.ndarray:
+    """Exact per-bar slope used by ta.linreg(close, length, 0)-ta.linreg(...,1)."""
+    n = len(values)
+    out = np.full(n, np.nan, dtype=float)
+    if n < length:
+        return out
+    y = np.asarray(values, dtype=float)
+    idx = np.arange(n, dtype=float)
+    cy = np.concatenate(([0.0], np.cumsum(y)))
+    ciy = np.concatenate(([0.0], np.cumsum(idx * y)))
+    sum_x = length * (length - 1) / 2.0
+    sum_x2 = length * (length - 1) * (2 * length - 1) / 6.0
+    denom = length * sum_x2 - sum_x * sum_x
+    ends = np.arange(length - 1, n)
+    a = ends - length + 1
+    sum_y = cy[ends + 1] - cy[a]
+    sum_iy = ciy[ends + 1] - ciy[a]
+    # Convert global-index weighted sum into 0..length-1 window weights.
+    sum_xy = sum_iy - a * sum_y
+    out[ends] = (length * sum_xy - sum_x * sum_y) / denom
+    return out
+
+
+def _pine_rank_series(comp: np.ndarray, atr_length: int, calibration_len: int) -> np.ndarray:
+    """Vectorized exact Pine ta.percentrank(current, previous-length).
+
+    For the mature portion (span=calibration_len), rolling.max-rank over
+    current + previous values gives count(<= current); subtracting the current
+    element itself yields the previous-window count, exactly matching Pine.
+    The short startup portion is tiny and handled directly to preserve Pine's
+    variable span_cap behavior.
+    """
+    n = len(comp)
+    out = np.full(n, np.nan, dtype=float)
+    mature_start = atr_length + calibration_len
+
+    if mature_start < n:
+        ser = pd.Series(comp)
+        ranks = ser.rolling(calibration_len + 1, min_periods=calibration_len + 1).rank(method="max")
+        vals = ranks.to_numpy(dtype=float)
+        out[mature_start:] = (vals[mature_start:] - 1.0) * 100.0 / calibration_len
+
+    # Exact variable span_cap startup section.
+    for idx in range(max(1, atr_length + 1), min(n, mature_start)):
+        span = max(1, min(calibration_len, idx - atr_length))
+        if idx < span or not np.isfinite(comp[idx]):
+            continue
+        prev = comp[idx - span:idx]
+        if len(prev) != span or not np.all(np.isfinite(prev)):
+            continue
+        out[idx] = float(np.count_nonzero(prev <= comp[idx])) * 100.0 / span
+    return out
+
+
+def precompute_scan_series(
+    work: pd.DataFrame,
+    atr_values: np.ndarray,
+    length: int,
+) -> dict[str, np.ndarray]:
+    """Vectorized equivalent of scanWindow(len) for every historical bar.
+
+    This removes the old O(N * windows * window_length) Python loops. The
+    calculations remain the same; only their implementation is vectorized.
+    """
+    o = work["Open"].to_numpy(dtype=float)
+    h = work["High"].to_numpy(dtype=float)
+    l = work["Low"].to_numpy(dtype=float)
+    c = work["Close"].to_numpy(dtype=float)
+    n = len(c)
+
+    H = pd.Series(h)
+    L = pd.Series(l)
+    O = pd.Series(o)
+    C = pd.Series(c)
+
+    if BOUNDARY_BASIS == "Absolute extremes":
+        top = H.rolling(length, min_periods=length).max().to_numpy(dtype=float)
+        bottom = L.rolling(length, min_periods=length).min().to_numpy(dtype=float)
+    elif BOUNDARY_BASIS == "Body extremes":
+        top = pd.Series(np.maximum(o, c)).rolling(length, min_periods=length).max().to_numpy(dtype=float)
+        bottom = pd.Series(np.minimum(o, c)).rolling(length, min_periods=length).min().to_numpy(dtype=float)
+    else:
+        top = H.rolling(length, min_periods=length).quantile(
+            BAND_PERCENTILE / 100.0, interpolation="linear"
+        ).to_numpy(dtype=float)
+        bottom = L.rolling(length, min_periods=length).quantile(
+            (100.0 - BAND_PERCENTILE) / 100.0, interpolation="linear"
+        ).to_numpy(dtype=float)
+
+    band = top - bottom
+    comp = np.full(n, np.nan, dtype=float)
+    valid = np.isfinite(band) & (band > 0) & np.isfinite(atr_values) & (atr_values > 0)
+    comp[valid] = band[valid] / (atr_values[valid] * np.sqrt(length))
+    rank = _pine_rank_series(comp, ATR_LENGTH, CALIBRATION_LEN)
+
+    # Exact ta.linreg slope difference.
+    slope = _rolling_linreg_slope(c, length)
+    drift = np.full(n, np.nan, dtype=float)
+    drift[valid] = np.abs(slope[valid]) * length / band[valid]
+
+    midpoint = (top + bottom) / 2.0
+    tolerance = TOUCH_TOLERANCE * np.nan_to_num(atr_values, nan=0.0)
+
+    top_touches = np.zeros(n, dtype=float)
+    bottom_touches = np.zeros(n, dtype=float)
+    contained = np.zeros(n, dtype=float)
+    crossings = np.zeros(n, dtype=float)
+
+    # Sliding-window comparisons are C/NumPy operations rather than Python
+    # loops. Each matrix is at most N*60 for the supplied defaults.
+    if n >= length:
+        hw = np.lib.stride_tricks.sliding_window_view(h, length)
+        lw = np.lib.stride_tricks.sliding_window_view(l, length)
+        cw = np.lib.stride_tricks.sliding_window_view(c, length)
+        topv = top[length - 1:]
+        botv = bottom[length - 1:]
+        tolv = tolerance[length - 1:]
+
+        if TOUCH_BASIS == "Wick reaches":
+            top_touches[length - 1:] = np.sum(hw >= (topv - tolv)[:, None], axis=1)
+            bottom_touches[length - 1:] = np.sum(lw <= (botv + tolv)[:, None], axis=1)
+        else:
+            top_touches[length - 1:] = np.sum(cw >= (topv - tolv)[:, None], axis=1)
+            bottom_touches[length - 1:] = np.sum(cw <= (botv + tolv)[:, None], axis=1)
+
+        contained[length - 1:] = np.sum(
+            (cw <= topv[:, None]) & (cw >= botv[:, None]), axis=1
+        )
+
+    if n >= length + 1:
+        cwp = np.lib.stride_tricks.sliding_window_view(c, length + 1)
+        midv = midpoint[length:]
+        crossings[length:] = np.sum(
+            (cwp[:, :-1] > midv[:, None]) != (cwp[:, 1:] > midv[:, None]), axis=1
+        )
+
+    containment = np.zeros(n, dtype=float)
+    containment[length - 1:] = contained[length - 1:] / float(length)
+    min_crossings = max(3, pine_round(MIN_ROTATION * length))
+
+    qualified = (
+        np.isfinite(atr_values)
+        & (atr_values > 0)
+        & np.isfinite(rank)
+        & (np.arange(n) > length + 5)
+        & (rank <= COMPRESSION_PCT)
+        & (crossings >= min_crossings)
+        & (top_touches >= MIN_TOUCHES)
+        & (bottom_touches >= MIN_TOUCHES)
+        & (drift <= MAX_DRIFT)
+        & (containment >= MIN_CONTAINMENT)
+    )
+
+    return {
+        "qualified": qualified,
+        "top": top,
+        "bottom": bottom,
+        "compression": comp,
+        "compression_rank": rank,
+        "range_drift": drift,
+        "containment": containment,
+        "top_touches": top_touches.astype(int),
+        "bottom_touches": bottom_touches.astype(int),
+        "crossings": crossings.astype(int),
+    }
+
+
+def compute_compression_history(
+    work: pd.DataFrame,
+    atr_values: np.ndarray,
+    length: int,
+) -> np.ndarray:
+    """Fast vectorized translation of the compression series.
+
+    The previous implementation called np.percentile() once per historical
+    bar. That was the dominant CPU cost. Pandas rolling quantile/max/min uses
+    optimized native routines and produces the same linear-interpolation
+    percentile boundaries used by Pine for the fixed window lengths.
+    """
+    atr = pd.Series(atr_values, index=work.index, dtype=float)
+    high = pd.to_numeric(work["High"], errors="coerce")
+    low = pd.to_numeric(work["Low"], errors="coerce")
+    op = pd.to_numeric(work["Open"], errors="coerce")
+    cl = pd.to_numeric(work["Close"], errors="coerce")
+
+    if BOUNDARY_BASIS == "Absolute extremes":
+        top = high.rolling(length, min_periods=length).max()
+        bottom = low.rolling(length, min_periods=length).min()
+    elif BOUNDARY_BASIS == "Body extremes":
+        body_top = pd.Series(np.maximum(op.to_numpy(dtype=float), cl.to_numpy(dtype=float)), index=work.index)
+        body_bottom = pd.Series(np.minimum(op.to_numpy(dtype=float), cl.to_numpy(dtype=float)), index=work.index)
+        top = body_top.rolling(length, min_periods=length).max()
+        bottom = body_bottom.rolling(length, min_periods=length).min()
+    else:
+        top = high.rolling(length, min_periods=length).quantile(
+            BAND_PERCENTILE / 100.0, interpolation="linear"
+        )
+        bottom = low.rolling(length, min_periods=length).quantile(
+            (100.0 - BAND_PERCENTILE) / 100.0, interpolation="linear"
+        )
+
+    band = top - bottom
+    comp = np.array((band / (atr * np.sqrt(length))).to_numpy(dtype=float), copy=True)
+    comp[~np.isfinite(comp)] = np.nan
+    return comp
+
+
+def anchor_span(
+    work: pd.DataFrame,
+    idx: int,
+    window: int,
+    top: float,
+    bottom: float,
+    tolerance: float,
+) -> int:
+    """Python translation of anchorSpan()."""
+    span = window
+    if RANGE_ANCHORING != "Extend to containment":
+        return span
+
+    limit = min(ANCHOR_LOOKBACK, idx)
+    allowed = max(2, pine_round((1.0 - MIN_CONTAINMENT) * window))
+    outside = 0
+    offset = 0
+
+    arrays = work.attrs.get("_ohlc_arrays")
+    if arrays is None:
+        arrays = {
+            "open": work["Open"].to_numpy(dtype=float),
+            "high": work["High"].to_numpy(dtype=float),
+            "low": work["Low"].to_numpy(dtype=float),
+            "close": work["Close"].to_numpy(dtype=float),
+            "volume": work["Volume"].to_numpy(dtype=float),
+        }
+        work.attrs["_ohlc_arrays"] = arrays
+    cl = arrays["close"]
+    hi = arrays["high"]
+    lo = arrays["low"]
+
+    while offset < limit and outside <= allowed:
+        k = idx - offset
+        closed_in = cl[k] <= top and cl[k] >= bottom
+        fully_in = closed_in and hi[k] <= top + tolerance and lo[k] >= bottom - tolerance
+
+        if closed_in:
+            outside = max(0, outside - 1)
+            if fully_in and offset + 1 >= window:
+                span = offset + 1
+        else:
+            outside += 1
+        offset += 1
+
+    return span
+
+
+def _select_scan_candidate(
+    scan_cache: dict[int, dict[str, np.ndarray]],
+    idx: int,
+    lengths: list[int],
+) -> dict | None:
+    """Select the same scan window Pine selects on a given bar."""
+    # Pine explicitly prefers the longest qualified scan window.
+    for ln in reversed(lengths):
+        series = scan_cache[ln]
+        if bool(series["qualified"][idx]):
+            return {
+                "qualified": True,
+                "top": float(series["top"][idx]),
+                "bottom": float(series["bottom"][idx]),
+                "compression": float(series["compression"][idx]),
+                "compression_rank": float(series["compression_rank"][idx]),
+                "range_drift": float(series["range_drift"][idx]),
+                "containment": float(series["containment"][idx]),
+                "top_touches": int(series["top_touches"][idx]),
+                "bottom_touches": int(series["bottom_touches"][idx]),
+                "scan_length": ln,
+            }
+    return None
+
+
+def _new_range_state() -> dict:
+    """Create the exact persistent state used by the supplied Pine engine."""
+    return {
+        # In the supplied Pine script, a confirmed break can enter dormant
+        # mode, but range_active is set false on the same bar.
+        "range_active": False,
+        "range_confirmed": False,
+        "range_dormant": False,
+        "dormant_since": None,
+        "dormant_dir": 0,
+        "deviation_price": None,
+        "deviation_bar": None,
+        "cooldown_left": 0,
+        "range_top": None,
+        "range_bottom": None,
+        "range_left": None,
+        "range_opened": None,
+        "scan_length": None,
+        "range_rank": None,
+        "range_drift": None,
+        "containment": None,
+        "top_touches": None,
+        "bottom_touches": None,
+    }
+
+
+def _clear_range_state(state: dict) -> None:
+    """Match the Pine 'else' path that destroys a range completely."""
+    state.update({
+        "range_active": False,
+        "range_confirmed": False,
+        "range_dormant": False,
+        "dormant_since": None,
+        "dormant_dir": 0,
+        "deviation_price": None,
+        "deviation_bar": None,
+        "range_top": None,
+        "range_bottom": None,
+        "range_left": None,
+        "range_opened": None,
+        "scan_length": None,
+        "range_rank": None,
+        "range_drift": None,
+        "containment": None,
+        "top_touches": None,
+        "bottom_touches": None,
+    })
+
+
+def _process_range_engine_bar(
+    work: pd.DataFrame,
+    idx: int,
+    atr_values: np.ndarray,
+    scan_cache: dict[int, dict[str, np.ndarray]],
+    lengths: list[int],
+    state: dict,
+    allow_new_range: bool = True,
+) -> dict:
+    """Execute one bar in the supplied QuantAlgo Pine range engine.
+
+    This is a line-for-line state-machine translation of the relevant Pine
+    execution order. In particular:
+
+      1. cooldown is decremented first;
+      2. a new range may be opened before the active-range block;
+      3. the active-range block can break/age the range;
+      4. on a confirmed break with Merge Deviations enabled, Pine sets
+         range_dormant=true and then unconditionally sets range_active=false;
+      5. dormant/deviation handling then runs after the active block.
+
+    The return value exposes the per-bar signal flags. For our scanner we
+    only consume signal_break_up on the latest bar.
+    """
+    signal_new_range = False
+    signal_break_up = False
+    signal_break_down = False
+    signal_deviation = False
+
+    atr_value = float(atr_values[idx]) if idx < len(atr_values) else np.nan
+    if not np.isfinite(atr_value) or atr_value <= 0:
+        return {
+            "new_range": False,
+            "break_up": False,
+            "break_down": False,
+            "deviation": False,
+        }
+
+    arrays = work.attrs.get("_ohlc_arrays")
+    if arrays is None:
+        arrays = {
+            "open": work["Open"].to_numpy(dtype=float),
+            "high": work["High"].to_numpy(dtype=float),
+            "low": work["Low"].to_numpy(dtype=float),
+            "close": work["Close"].to_numpy(dtype=float),
+            "volume": work["Volume"].to_numpy(dtype=float),
+        }
+        work.attrs["_ohlc_arrays"] = arrays
+    high = float(arrays["high"][idx])
+    low = float(arrays["low"][idx])
+    close = float(arrays["close"][idx])
+
+    # ----------------------------------------------------------------------
+    # Pine:
+    # if bar_ready and cooldown_left > 0
+    #     cooldown_left -= 1
+    # ----------------------------------------------------------------------
+    if state["cooldown_left"] > 0:
+        state["cooldown_left"] -= 1
+
+    # ----------------------------------------------------------------------
+    # Pine:
+    # if bar_ready and not range_active and not range_dormant
+    #       and cooldown_left <= 0 and qualified
+    # ----------------------------------------------------------------------
+    if (
+        allow_new_range
+        and not state["range_active"]
+        and not state["range_dormant"]
+        and state["cooldown_left"] <= 0
+    ):
+        candidate = _select_scan_candidate(
+            scan_cache, idx, lengths
+        )
+        if candidate is not None:
+            scan_length = int(candidate["scan_length"])
+            tolerance = TOUCH_TOLERANCE * atr_value
+            anchor_bars = anchor_span(
+                work,
+                idx,
+                scan_length,
+                float(candidate["top"]),
+                float(candidate["bottom"]),
+                tolerance,
+            )
+
+            state["range_left"] = idx - anchor_bars + 1
+            state["range_opened"] = idx
+            state["range_top"] = float(candidate["top"])
+            state["range_bottom"] = float(candidate["bottom"])
+            state["range_active"] = True
+            state["range_confirmed"] = False
+            state["scan_length"] = scan_length
+            state["range_rank"] = candidate.get("compression_rank")
+            state["range_drift"] = candidate.get("range_drift")
+            state["containment"] = candidate.get("containment")
+            state["top_touches"] = candidate.get("top_touches")
+            state["bottom_touches"] = candidate.get("bottom_touches")
+            signal_new_range = True
+
+    # ----------------------------------------------------------------------
+    # Pine active-range block.
+    # ----------------------------------------------------------------------
+    if state["range_active"]:
+        break_offset = BREAKOUT_BUFFER * atr_value
+        absorb_offset = OVERSHOOT_TOL * atr_value
+
+        # EXACT Pine absorption ordering.
+        if (
+            ABSORB_OVERSHOOT
+            and BREAK_CONFIRM != "Wick beyond"
+            and state["range_top"] is not None
+            and close <= state["range_top"]
+            and close >= state["range_bottom"]
+        ):
+            if high > state["range_top"] and high <= state["range_top"] + absorb_offset:
+                state["range_top"] = high
+            if low < state["range_bottom"] and low >= state["range_bottom"] - absorb_offset:
+                state["range_bottom"] = low
+
+        if BREAK_CONFIRM == "Wick beyond":
+            break_up = high > state["range_top"] + break_offset
+            break_down = low < state["range_bottom"] - break_offset
+        else:
+            break_up = close > state["range_top"] + break_offset
+            break_down = close < state["range_bottom"] - break_offset
+
+        range_aged = (
+            MAX_RANGE_AGE > 0
+            and (idx - state["range_opened"] + 1) >= MAX_RANGE_AGE
+        )
+
+        if break_up or break_down or range_aged:
+            break_direction = 1 if break_up else (-1 if break_down else 0)
+
+            # Exact Pine:
+            # hold_for_merge = merge_deviations and break_direction != 0
+            #                  and range_confirmed
+            hold_for_merge = (
+                MERGE_DEVIATIONS
+                and break_direction != 0
+                and state["range_confirmed"]
+            )
+
+            if state["range_confirmed"]:
+                if break_direction == 1:
+                    signal_break_up = True
+                elif break_direction == -1:
+                    signal_break_down = True
+
+            if not state["range_confirmed"]:
+                # Provisional range broke/aged before min_range_bars:
+                # Pine deletes it and produces NO breakout marker.
+                _clear_range_state(state)
+            else:
+                if hold_for_merge:
+                    # Exact Pine behavior: first mark the range dormant, then
+                    # below Pine unconditionally sets range_active=false and
+                    # range_confirmed=false on the same bar.
+                    state["range_dormant"] = True
+                    state["dormant_since"] = idx
+                    state["dormant_dir"] = break_direction
+                    state["deviation_price"] = high if break_direction == 1 else low
+                    state["deviation_bar"] = idx
+                else:
+                    _clear_range_state(state)
+
+            # Exact Pine behavior after either break/expiry path: the range is
+            # no longer active/confirmed. A merge-capable break is represented
+            # by range_dormant=true while range_active=false.
+            state["range_active"] = False
+            state["range_confirmed"] = False
+            state["cooldown_left"] = COOLDOWN_BARS
+
+        else:
+            # Exact Pine confirmation rule.
+            state["range_confirmed"] = (
+                idx - state["range_left"] + 1 >= MIN_RANGE_BARS
+            )
+
+    # ----------------------------------------------------------------------
+    # Pine dormant/deviation block runs AFTER the active block.
+    # ----------------------------------------------------------------------
+    if state["range_dormant"]:
+        if state["dormant_dir"] == 1 and high > state["deviation_price"]:
+            state["deviation_price"] = high
+            state["deviation_bar"] = idx
+        if state["dormant_dir"] == -1 and low < state["deviation_price"]:
+            state["deviation_price"] = low
+            state["deviation_bar"] = idx
+
+        if state["dormant_dir"] == 1:
+            reentered = close <= state["range_top"]
+        else:
+            reentered = close >= state["range_bottom"]
+
+        expired = idx - state["dormant_since"] >= DEVIATION_WINDOW
+
+        if reentered and idx > state["dormant_since"]:
+            # Exact Pine reactivation: the original range comes back.
+            state["range_active"] = True
+            state["range_confirmed"] = True
+            state["range_dormant"] = False
+            state["dormant_dir"] = 0
+            state["cooldown_left"] = 0
+            signal_deviation = True
+        elif expired:
+            # Pine retires the dormant/deviation range. Note that this is NOT
+            # the same path as a confirmed break with no merge.
+            state["range_dormant"] = False
+            state["dormant_dir"] = 0
+            state["range_top"] = None
+            state["range_bottom"] = None
+            state["range_left"] = None
+            state["range_opened"] = None
+            state["scan_length"] = None
+            state["range_rank"] = None
+            state["range_drift"] = None
+            state["containment"] = None
+            state["top_touches"] = None
+            state["bottom_touches"] = None
+            # range_active is already false because Pine sets it false on the
+            # bar that created dormant state. Keep it false here.
+            state["range_active"] = False
+            state["range_confirmed"] = False
+            # Pine does NOT re-arm the cooldown when the deviation window expires.
+
+    return {
+        "new_range": signal_new_range,
+        "break_up": signal_break_up,
+        "break_down": signal_break_down,
+        "deviation": signal_deviation,
+    }
+
+
+
+# ============================================================================
+# BREAKOUT POTENTIAL RANKING  (sorts breakouts the Pine-style engine confirmed;
+# it never decides whether a breakout exists). Components are saved in the
+# state file so the Pine marker can DISPLAY them without recalculating.
+# Daily windows are converted to the equivalent calendar span on weekly bars.
+# ============================================================================
+POT_WEIGHTS = {
+    "volume":   float(os.environ.get("W_VOLUME", 25)),
+    "trend":    float(os.environ.get("W_TREND", 20)),
+    "ma_base":  float(os.environ.get("W_MA_BASE", 15)),
+    "tight":    float(os.environ.get("W_TIGHT", 15)),
+    "high":     float(os.environ.get("W_HIGH", 10)),
+    "rs":       float(os.environ.get("W_RS", 10)),
+    "candle":   float(os.environ.get("W_CANDLE", 5)),
+}
+if IS_WEEKLY:
+    POT_TF = dict(vol_n=10, spread=(3, 5, 10), mid=10, long=30, vlong=40, shift=4,
+                  hi_n=52, rs_n=26, spread_scale=2.2, pre_n=10)
+else:
+    POT_TF = dict(vol_n=50, spread=(10, 20, 50), mid=50, long=150, vlong=200, shift=20,
+                  hi_n=252, rs_n=126, spread_scale=1.0, pre_n=50)
+RS_BENCHMARK = os.environ.get("RS_BENCHMARK", "SPY").strip()
+RS_LOOKBACK = int(os.environ.get("RS_LOOKBACK", POT_TF["rs_n"]))
+RANK_BY = os.environ.get("RANK_BY", "potential").strip().lower()  # "potential" or "score"
+
+_BENCH_CLOSE: pd.Series | None = None
+
+def _load_benchmark(as_of_day: pd.Timestamp) -> None:
+    global _BENCH_CLOSE
+    if not RS_BENCHMARK or _BENCH_CLOSE is not None:
+        return
+    try:
+        df = fetch_single_symbol_daily(RS_BENCHMARK, as_of_day, 800)
+        s_ = pd.Series(df["Close"].to_numpy(dtype=float), index=pd.to_datetime(df["Date"])).sort_index()
+        _BENCH_CLOSE = s_[~s_.index.duplicated(keep="last")]
+        print(f"[potential] benchmark {RS_BENCHMARK}: {len(_BENCH_CLOSE)} bars")
+    except Exception as exc:
+        print(f"[potential] benchmark {RS_BENCHMARK} unavailable ({type(exc).__name__}: {exc}); RS uses absolute return")
+
+def _interp(x: float, xs: list, ys: list) -> float:
+    return float(np.interp(x, xs, ys))
+
+def compute_potential(work, current_i, previous_i, range_left, range_top, range_bottom, atr_now) -> dict:
+    T = POT_TF
+    a = work.attrs["_ohlc_arrays"]
+    o, h, l, c, v = a["open"], a["high"], a["low"], a["close"], a["volume"]
+    ser = pd.Series(c[:current_i + 1])
+
+    def sma(n):
+        return float(ser.iloc[-n:].mean()) if len(ser) >= n else float("nan")
+
+    close_now = float(c[current_i])
+
+    vol_avg = float(np.mean(v[max(0, current_i - T["vol_n"]):current_i])) if current_i > 5 else 0.0
+    vol_x50 = float(v[current_i]) / vol_avg if vol_avg > 0 else 0.0
+    s_volume = _interp(vol_x50, [1.0, 1.5, 2.5], [0.0, 0.5, 1.0])
+
+    sma_mid, sma_long, sma_vlong = sma(T["mid"]), sma(T["long"]), sma(T["vlong"])
+    need = T["vlong"] + T["shift"]
+    sma_vlong_prev = float(ser.iloc[-need:-T["shift"]].mean()) if len(ser) >= need else float("nan")
+    checks = [close_now > sma_mid, sma_mid > sma_long, sma_long > sma_vlong,
+              sma_vlong > sma_vlong_prev, close_now > sma_vlong]
+    trend_hits = int(sum(bool(x) for x in checks))
+    s_trend = trend_hits / 5.0
+
+    base_slice = slice(range_left, previous_i + 1)
+    mid_series = pd.Series(c).rolling(T["mid"], min_periods=T["mid"]).mean().to_numpy()
+    base_close = c[base_slice]
+    base_mid = mid_series[base_slice]
+    ok = np.isfinite(base_mid)
+    frac_above = float(np.mean(base_close[ok] >= base_mid[ok])) if ok.any() else 0.0
+    mas = np.array([sma(n) for n in T["spread"]], dtype=float)
+    spread_pct = float((np.nanmax(mas) - np.nanmin(mas)) / close_now * 100.0) if np.isfinite(mas).all() else 99.0
+    sc = T["spread_scale"]
+    s_ma_base = 0.6 * frac_above + 0.4 * _interp(spread_pct, [1.0 * sc, 6.0 * sc], [1.0, 0.0])
+
+    range_atr = (range_top - range_bottom) / atr_now if atr_now > 0 else 99.0
+    base_vol = float(np.mean(v[base_slice])) if previous_i >= range_left else 0.0
+    pre_start = max(0, range_left - T["pre_n"])
+    pre_vol = float(np.mean(v[pre_start:range_left])) if range_left > pre_start else vol_avg
+    dry = base_vol / pre_vol if pre_vol > 0 else 1.0
+    s_tight = 0.5 * _interp(range_atr, [1.5, 6.0], [1.0, 0.0]) + 0.5 * _interp(dry, [0.6, 1.2], [1.0, 0.0])
+
+    hi_prior = float(np.max(h[max(0, current_i - T["hi_n"]):current_i])) if current_i > 0 else close_now
+    dist_hi = max(0.0, (hi_prior - close_now) / hi_prior) if hi_prior > 0 else 1.0
+    s_high = _interp(dist_hi, [0.0, 0.25], [1.0, 0.0])
+
+    s_rs, rs_val = 0.5, float("nan")
+    if current_i >= RS_LOOKBACK:
+        r_stock = close_now / float(c[current_i - RS_LOOKBACK]) - 1.0
+        r_bench = 0.0
+        if _BENCH_CLOSE is not None and len(_BENCH_CLOSE):
+            dates = pd.to_datetime(work["Date"])
+            b_now = _BENCH_CLOSE.asof(dates.iloc[current_i])
+            b_then = _BENCH_CLOSE.asof(dates.iloc[current_i - RS_LOOKBACK])
+            if np.isfinite(b_now) and np.isfinite(b_then) and b_then > 0:
+                r_bench = float(b_now / b_then - 1.0)
+        rs_val = r_stock - r_bench
+        s_rs = _interp(rs_val, [-0.10, 0.30], [0.0, 1.0])
+
+    rng = float(h[current_i] - l[current_i])
+    clv = (close_now - float(l[current_i])) / rng if rng > 0 else 0.5
+    ext_atr = (close_now - range_top) / atr_now if atr_now > 0 else 0.0
+    s_candle = 0.6 * _interp(clv, [0.5, 1.0], [0.0, 1.0]) + 0.4 * _interp(ext_atr, [0.0, 0.5, 1.5, 3.0], [0.6, 1.0, 1.0, 0.0])
+
+    parts = {"volume": s_volume, "trend": s_trend, "ma_base": s_ma_base, "tight": s_tight,
+             "high": s_high, "rs": s_rs, "candle": s_candle}
+    wsum = sum(POT_WEIGHTS.values()) or 1.0
+    points = {k: POT_WEIGHTS[k] * parts[k] / wsum * 100.0 for k in parts}
+    return {
+        "potential": float(sum(points.values())),
+        "points": points,
+        "vol_x50": vol_x50,
+        "dist_high_pct": dist_hi * 100.0,
+        "ma_spread_pct": spread_pct,
+        "base_above_sma50_pct": frac_above * 100.0,
+        "trend_checks": trend_hits,
+        "vol_dryup": dry,
+        "rs_excess": rs_val,
+        "ext_atr": ext_atr,
+        "pot_range_atr": range_atr,
+    }
+
+
+def evaluate_series_range_breakout(df: pd.DataFrame, as_of_day: pd.Timestamp) -> dict:
+    """Return a result ONLY when the latest daily candle is an upside break.
+
+    The supplied QuantAlgo Pine code is executed bar-by-bar through the bar
+    immediately preceding today's candle, preserving its persistent range
+    state. Today's candle is then processed separately with *new range
+    creation disabled*. Therefore today's candle can only break an already
+    established range; it can never create the range that it is supposedly
+    breaking.
+
+    The Pine range-selection and range-state rules are translated directly:
+      - Base / 2x / 3x scan windows, longest qualified wins
+      - percentile/absolute/body boundaries
+      - ATR compression percentile
+      - rotation, touches, drift, containment
+      - Extend-to-containment anchoring
+      - minimum range age
+      - overshoot absorption
+      - Close beyond / Wick beyond confirmation
+      - breakout buffer
+      - deviation merge state
+
+    Our scanner then applies one additional intentional restriction: only an
+    UPSIDE breakout on the latest bar is returned. Downside breaks are never
+    emitted as results.
+    """
+    if df is None:
+        return {"date": None}
+
+    work = _prepare_strategy_df(df, as_of_day)
+    if len(work) < MIN_STRATEGY_BARS:
+        return {"date": None}
+
+    arrays = work.attrs.get("_ohlc_arrays")
+    if arrays is None:
+        arrays = {
+            "open": work["Open"].to_numpy(dtype=float),
+            "high": work["High"].to_numpy(dtype=float),
+            "low": work["Low"].to_numpy(dtype=float),
+            "close": work["Close"].to_numpy(dtype=float),
+            "volume": work["Volume"].to_numpy(dtype=float),
+        }
+        work.attrs["_ohlc_arrays"] = arrays
+    latest_close = float(arrays["close"][-1])
+    if latest_close < MIN_PRICE:
+        return {"date": None}
+
+    avg_dol = float(np.mean(arrays["close"][-20:] * arrays["volume"][-20:]))
+    if avg_dol < MIN_DOLLAR_VOL * LIQUIDITY_BAR_SCALE:
+        return {"date": None}
+
+    atr = calc_wilder_atr(
+        work["High"], work["Low"], work["Close"], ATR_LENGTH
+    ).to_numpy(dtype=float)
+    if not np.isfinite(atr[-1]) or atr[-1] <= 0:
+        return {"date": None}
+
+    lengths = [BASE_LENGTH]
+    if SCAN_SCALING != "Base only":
+        lengths.append(BASE_LENGTH * 2)
+    if SCAN_SCALING == "Base + 2x + 3x":
+        lengths.append(BASE_LENGTH * 3)
+
+    current_i = len(work) - 1
+    previous_i = current_i - 1
+    if previous_i < 0:
+        return {"date": None}
+
+    # Precompute every scanWindow(len) series once using vectorized NumPy/Pandas
+    # operations. This is the major CPU optimization; it does not alter the
+    # underlying Pine conditions or state machine.
+    scan_cache = {
+        ln: precompute_scan_series(work, atr, ln)
+        for ln in lengths
+    }
+
+    # Start from the same initial Pine state and replay the full available
+    # history through yesterday. Enough history is fetched by fetch_daily_batch
+    # so that ATR/calibration/anchoring have the context they need.
+    state = _new_range_state()
+    for idx in range(0, previous_i + 1):
+        _process_range_engine_bar(
+            work,
+            idx,
+            atr,
+            scan_cache,
+            lengths,
+            state,
+            allow_new_range=True,
+        )
+
+    # Today's bar is special: it is NEVER allowed to create a new range.
+    # This is the exact user requirement: only today's close breaking an
+    # already-established Pine-style consolidation can produce a result.
+    if not state["range_active"] or not state["range_confirmed"]:
+        return {"date": None}
+
+    pre = dict(state)  # snapshot BEFORE today's bar can clear the range
+
+    current_signal = _process_range_engine_bar(
+        work,
+        current_i,
+        atr,
+        scan_cache,
+        lengths,
+        state,
+        allow_new_range=False,
+    )
+
+    if not current_signal["break_up"]:
+        return {"date": None}
+
+    dates = pd.to_datetime(work["Date"]).to_numpy()
+    range_left = int(pre["range_left"])
+    range_top = float(pre["range_top"])
+    range_bottom = float(pre["range_bottom"])
+    scan_length = int(pre["scan_length"] or BASE_LENGTH)
+
+    consol_start = pd.Timestamp(dates[range_left]).strftime("%Y-%m-%d")
+    consol_end = pd.Timestamp(dates[previous_i]).strftime("%Y-%m-%d")
+    consol_days = previous_i - range_left + 1
+
+    range_height_pct = (
+        (range_top - range_bottom) / range_bottom * 100.0
+        if range_bottom else 0.0
+    )
+
+    # Breakout-volume comparison excludes today's breakout candle from the
+    # consolidation average.
+    range_slice = work.iloc[range_left:previous_i + 1]
+    vol_ma = float(range_slice["Volume"].mean()) if not range_slice.empty else 0.0
+    vol_ratio = (
+        float(work["Volume"].iloc[current_i] / vol_ma)
+        if vol_ma > 0 else 0.0
+    )
+
+    # Existing scanner score retained ONLY as a ranking mechanism. It does not
+    # affect breakout eligibility.
+    atr10_values = calc_atr(
+        pd.Series(arrays["high"], index=work.index),
+        pd.Series(arrays["low"], index=work.index),
+        pd.Series(arrays["close"], index=work.index),
+        10,
+    ).to_numpy(dtype=float)
+    atr40_values = calc_atr(
+        pd.Series(arrays["high"], index=work.index),
+        pd.Series(arrays["low"], index=work.index),
+        pd.Series(arrays["close"], index=work.index),
+        40,
+    ).to_numpy(dtype=float)
+    a10 = float(atr10_values[current_i - 2]) if current_i >= 2 else np.nan
+    a40 = float(atr40_values[current_i - 2]) if current_i >= 2 else np.nan
+
+    compression_old = (
+        a10 / a40
+        if np.isfinite(a10) and np.isfinite(a40) and a40 > 0
+        else 0.0
+    )
+    range_atr_old = (
+        (range_top - range_bottom) / a40
+        if np.isfinite(a40) and a40 > 0
+        else 0.0
+    )
+    break_pct = (
+        (latest_close - range_top) / range_top * 100.0
+        if range_top else 0.0
+    )
+
+    comp_score = max(0.0, 1.2 - compression_old) * 40.0
+    range_score = max(0.0, 4.0 - range_atr_old) * 12.0
+    break_score = 35.0 + min(vol_ratio, 3.0) * 8.0
+    vol_score = min(vol_ratio, 3.0) * 6.0
+    total = comp_score + range_score + break_score + vol_score
+
+    pot = compute_potential(work, current_i, previous_i, range_left, range_top, range_bottom, float(atr[current_i]))
+
+    return {
+        "date": pd.Timestamp(dates[current_i]).normalize(),
+        "close": latest_close,
+        "consol_start": consol_start,
+        "consol_end": consol_end,
+        "consol_days": int(consol_days),
+        "consol_high": range_top,
+        "consol_low": range_bottom,
+        "range_dollar": float(range_top - range_bottom),
+        "range_pct": float(range_height_pct),
+        "range_atr": float(range_atr_old),
+        "compression": float(compression_old),
+        "range_rank": float(pre["range_rank"]) if pre["range_rank"] is not None else None,
+        "range_drift": float(pre["range_drift"]) if pre["range_drift"] is not None else None,
+        "containment": float(pre["containment"]) if pre["containment"] is not None else None,
+        "top_touches": int(pre["top_touches"] or 0),
+        "bottom_touches": int(pre["bottom_touches"] or 0),
+        "scan_length": scan_length,
+        "break_pct": float(break_pct),
+        "vol_ratio": float(vol_ratio),
+        "score": float(total),
+        "potential": pot["potential"],
+        "potential_points": pot["points"],
+        "vol_x50": pot["vol_x50"],
+        "dist_high_pct": pot["dist_high_pct"],
+        "ma_spread_pct": pot["ma_spread_pct"],
+        "base_above_sma50_pct": pot["base_above_sma50_pct"],
+        "trend_checks": pot["trend_checks"],
+        "vol_dryup": pot["vol_dryup"],
+        "rs_excess": pot["rs_excess"],
+        "ext_atr": pot["ext_atr"],
+        "pot_range_atr": pot["pot_range_atr"],
+        "dollar_volume": avg_dol,
+        "is_breakout_day": True,
+    }
+
+
+def print_ticker_diagnostics(ticker: str, df: pd.DataFrame, as_of_day: pd.Timestamp, n: int = 15) -> None:
+    result = evaluate_series_range_breakout(df, as_of_day)
+    if result.get("date") is None:
+        print(f"[diagnostics] {ticker}: no confirmed upside range breakout on {pd.Timestamp(as_of_day).date()}")
+        return
+    print(
+        f"[diagnostics] {ticker} BREAKOUT on {result['date'].date()} | "
+        f"range={result['consol_start']}→{result['consol_end']} | "
+        f"range={result['consol_low']:.2f}-{result['consol_high']:.2f} | "
+        f"break={result['break_pct']:.1f}% | score={result['score']:.1f}"
+    )
+
+
+# ============================================================================
+# Per-ticker evaluation
+# ============================================================================
+def evaluate_ticker(
+    ticker: str,
+    df: pd.DataFrame,
+    as_of_day: pd.Timestamp,
+) -> dict | None:
+    result = evaluate_series_range_breakout(df, as_of_day)
+    if result.get("date") is None or result["date"] > as_of_day.normalize():
+        return None
+    if IS_WEEKLY and (as_of_day.normalize() - result["date"]).days > 9:
+        return None  # stale weekly bar (delisted / halted)
+
+    # ALERT ONLY ON A TRUE FIRST BREAKOUT. Stocks that are merely
+    # consolidating are intentionally ignored and never enter state.
+    if not result["is_breakout_day"]:
+        return None
+
+    print(
+        f"[BREAKOUT-DEBUG] {ticker} | "
+        f"date={result['date'].date()} | "
+        f"breakout=True | "
+        f"score={result['score']:.1f} | "
+        f"compression={result['compression']:.2f} | "
+        f"range/ATR={result['range_atr']:.2f} | "
+        f"break%={result['break_pct']:.1f} | "
+        f"volx={result['vol_ratio']:.1f}"
+    )
+
+    return {
+        "Ticker": ticker,
+        "Status": "ENTRY",
+        "CurrentSignal": "BREAKOUT",
+        "Date": result["date"].date(),
+        "Close": round(result["close"], 2),
+        "ConsolStart": result["consol_start"],
+        "ConsolEnd": result["consol_end"],
+        "ConsolDays": result["consol_days"],
+        "ConsolHigh": round(result["consol_high"], 2),
+        "ConsolLow": round(result["consol_low"], 2),
+        "RangeDollar": round(result["range_dollar"], 2),
+        "RangePct": round(result["range_pct"], 1),
+        "RangeATR": round(result["range_atr"], 2),
+        "Compression": round(result["compression"], 2),
+        "IsBreakoutDay": result["is_breakout_day"],
+        "BreakPct": round(result["break_pct"], 1),
+        "VolX": round(result["vol_ratio"], 1),
+        "Score": round(result["score"], 1),
+        "Timeframe": TF_CODE,
+        "Potential": round(result["potential"], 1),
+        "PotentialParts": {k: round(v_, 2) for k, v_ in result["potential_points"].items()},
+        "PotentialMax": {k: round(w_ / (sum(POT_WEIGHTS.values()) or 1.0) * 100.0, 2) for k, w_ in POT_WEIGHTS.items()},
+        "VolX50": round(result["vol_x50"], 2),
+        "DistHighPct": round(result["dist_high_pct"], 1),
+        "MASpreadPct": round(result["ma_spread_pct"], 2),
+        "BaseAboveSMA50Pct": round(result["base_above_sma50_pct"], 1),
+        "TrendChecks": int(result["trend_checks"]),
+        "VolDryup": round(result["vol_dryup"], 2),
+        "RSExcessPct": round(result["rs_excess"] * 100.0, 1) if np.isfinite(result["rs_excess"]) else None,
+        "ExtATR": round(result["ext_atr"], 2),
+        "PotRangeATR": round(result["pot_range_atr"], 2),
+        "DollarVolume": f"${result['dollar_volume'] / 1e6:.1f}M",
+    }
+
+
+def run_scanner(
+    tickers,
+    as_of_day: pd.Timestamp,
+    single_ticker_mode: bool = False,
+):
+    t0 = time.perf_counter()
+    daily_data = fetch_daily_batch(tickers)
+    _load_benchmark(as_of_day)
+    t1 = time.perf_counter()
+    results = []
+
+    if single_ticker_mode or EVAL_MAX_WORKERS <= 1:
+        for ticker, df in daily_data.items():
+            if single_ticker_mode:
+                print_ticker_diagnostics(ticker, df, as_of_day)
+            res = evaluate_ticker(ticker, df, as_of_day)
+            if res:
+                results.append(res)
+    else:
+        # Strategy evaluation is independent per ticker. The expensive rolling
+        # calculations are NumPy/Pandas native operations, so bounded threads
+        # can overlap them without changing any strategy decisions.
+        with ThreadPoolExecutor(max_workers=EVAL_MAX_WORKERS) as pool:
+            futures = {
+                pool.submit(evaluate_ticker, ticker, df, as_of_day): ticker
+                for ticker, df in daily_data.items()
+            }
+            for future in as_completed(futures):
+                res = future.result()
+                if res:
+                    results.append(res)
+
+    t2 = time.perf_counter()
+
+    _rk = "Potential" if RANK_BY == "potential" else "Score"
+    results.sort(key=lambda r: float(r.get(_rk, -np.inf)), reverse=True)
+    if TOP_N > 0:
+        results = results[:TOP_N]
+
+    for i, r in enumerate(results, start=1):
+        r["Rank"] = i
+
+    print(
+        f"[timing] data_fetch={t1 - t0:.1f}s | "
+        f"strategy_eval={t2 - t1:.1f}s | total_scan={t2 - t0:.1f}s"
+    )
+    return results
+
+
+# ============================================================================
+# Weekly de-duplication state
+# ============================================================================
+def current_market_day() -> pd.Timestamp:
+    return pd.Timestamp.now(tz="America/New_York").normalize().tz_localize(None)
+
+
+def current_week_start() -> pd.Timestamp:
+    day = AS_OF_DATE if AS_OF_DATE is not None else current_market_day()
+    day = pd.Timestamp(day).normalize()
+    return day - pd.Timedelta(days=int(day.weekday()))
+
+
+def current_week_key() -> str:
+    return current_week_start().strftime("%Y-%m-%d")
+
+
+def current_iso_day() -> str:
+    # Kept for compatibility with existing callers/reporting; the state is
+    # now keyed and reset by week, not by day.
+    day = AS_OF_DATE if AS_OF_DATE is not None else current_market_day()
+    return pd.Timestamp(day).strftime("%Y-%m-%d")
+
+
+def _state_path(list_name: str) -> str:
+    os.makedirs(STATE_DIR, exist_ok=True)
+    return os.path.join(STATE_DIR, f"seen_{list_name}.json")
+
+
+def load_state(list_name: str) -> dict:
+    path = _state_path(list_name)
+    if not os.path.exists(path):
+        return {"week": None, "tickers": {}}
+    with open(path, "r", encoding="utf-8") as f:
+        state = json.load(f)
+    # Migrate/clean any state produced by earlier daily/consolidating versions.
+    if not isinstance(state, dict):
+        return {"week": None, "tickers": {}}
+    state["week"] = state.get("week")
+    state["tickers"] = state.get("tickers") if isinstance(state.get("tickers"), dict) else {}
+    return state
+
+
+def save_state(list_name: str, state: dict) -> None:
+    path = _state_path(list_name)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(state, f, indent=2, sort_keys=True, default=str)
+
+
+def _normalize_date(val):
+    if val is None or val == "":
+        return date.min
+    if isinstance(val, date):
+        return val
+    if isinstance(val, datetime):
+        return val.date()
+    if isinstance(val, str):
+        for fmt in ("%Y-%m-%d", "%Y/%m/%d", "%m/%d/%Y", "%d-%m-%Y"):
+            try:
+                return datetime.strptime(val, fmt).date()
+            except ValueError:
+                continue
+        return date.min
+    return date.min
+
+
+def _state_sort_key(record: dict):
+    try:
+        score = float(record.get("Potential" if RANK_BY == "potential" else "Score", float("-inf")))
+    except (TypeError, ValueError):
+        score = float("-inf")
+    return (-score, -_normalize_date(record.get("Date")).toordinal())
+
+
+def _rerank_state_tickers(tickers_state: dict) -> None:
+    items = list(tickers_state.items())
+    items.sort(key=lambda pair: _state_sort_key(pair[1]))
+    for i, (_, record) in enumerate(items, start=1):
+        record["Rank"] = i
+
+
+def apply_weekly_dedup(
+    results: list[dict],
+    list_name: str,
+    week_key: str,
+    reset: bool,
+):
+    state = load_state(list_name)
+
+    # State is intentionally wiped at the start of every new week. This means
+    # the same ticker can alert again next week after a fresh breakout scan.
+    if reset or state.get("week") != week_key:
+        reason = "--reset-state" if reset else f"new week ({state.get('week')} -> {week_key})"
+        print(f"[state] Clearing tracked matches for '{list_name}' ({reason}).")
+        state = {"week": week_key, "tickers": {}}
+
+    tickers_state = state.get("tickers", {})
+
+    # Breakouts are the only possible results now, so the ticker alone is the
+    # deduplication key. Never persist category text such as |BREAKOUT.
+    def ticker_key(r: dict) -> str:
+        return str(r["Ticker"]).split("|", 1)[0].strip().upper()
+
+    existing_keys = set(tickers_state.keys())
+    new_results = [r for r in results if ticker_key(r) not in existing_keys]
+
+    for r in results:
+        key = ticker_key(r)
+        tickers_state[key] = dict(r)
+        tickers_state[key]["Ticker"] = key
+        tickers_state[key]["CurrentSignal"] = "BREAKOUT"
+        tickers_state[key]["Status"] = "ENTRY"
+
+    _rerank_state_tickers(tickers_state)
+
+    state["week"] = week_key
+    state["tickers"] = tickers_state
+    return new_results, state
+
+
+# ============================================================================
+# Output
+# ============================================================================
+def build_finviz_link(tickers: list[str]) -> str:
+    clean = [str(t).strip().upper() for t in tickers if str(t).strip()]
+    if not clean:
+        return ""
+    return f"{FINVIZ_SCREENER_BASE}&t={','.join(clean)}"
+
+
+def _match_line(r: dict, i: int) -> str:
+    parts = r.get("PotentialParts") or {}
+    pbits = " ".join(f"{k}={v:.0f}" for k, v in parts.items())
+    rs = r.get("RSExcessPct")
+    unit = "w" if IS_WEEKLY else "d"
+    return (
+        f"{i}. {r['Ticker']} potential={r.get('Potential', 0):.0f}/100 "
+        f"close={r['Close']:.2f} break={r['BreakPct']:.1f}% "
+        f"vol={r.get('VolX50', 0):.1f}x({POT_TF['vol_n']}{unit}) "
+        f"base={r['ConsolDays']}{unit}/{r['RangePct']:.1f}% "
+        f"toHigh={r.get('DistHighPct', 0):.1f}% "
+        f"RS={'n/a' if rs is None else f'{rs:+.0f}%'} "
+        f"[{pbits}]"
+    )
+
+
+def _section_blocks(
+    results: list[dict],
+    title: str,
+    total_today: int,
+    dedup_active: bool,
+) -> list[str]:
+    blocks = [f"— {title} —"]
+    if dedup_active:
+        blocks.append(
+            f"{len(results)} new since last report | "
+            f"{total_today} current match(es) this run"
+        )
+    else:
+        blocks.append(f"{len(results)} match(es) (--no-dedup: showing all)")
+    if not results:
+        blocks.append("(none)")
+        return blocks
+    blocks.extend(
+        _match_line(r, i)
+        for i, r in enumerate(results, start=1)
+    )
+    return blocks
+
+
+
+def build_report_blocks(
+    results,
+    day_key,
+    total_today,
+    dedup_active,
+):
+    # Telegram is breakout-only by design. Keep this defensive filter so an
+    # old/stale state record can never cause a consolidation-only alert.
+    results = [r for r in results if bool(r.get("IsBreakoutDay"))]
+    total_today = sum(bool(r.get("IsBreakoutDay")) for r in results)
+    if len(results) == 0:
+        return None
+
+    blocks = [
+        f"📊 Consolidation Breakout Scan — {TF_NAME} (breakouts only)",
+        (
+            f"Date {day_key} | TF={TF_CODE} | "
+            f"Range engine={SCAN_SCALING} | base={BASE_LENGTH} | "
+            f"Boundary={BOUNDARY_BASIS} {BAND_PERCENTILE:g}% | ATR={ATR_LENGTH}"
+        ),
+        (
+            f"Filters: Close >= ${MIN_PRICE:g} | "
+            f"20d avg dollar volume >= ${MIN_DOLLAR_VOL/1e6:.1f}M"
+        ),
+        f"Ranking: {'Breakout Potential (0-100)' if RANK_BY == 'potential' else 'original Score'}, highest first",
+    ]
+
+    entry_tickers = [r["Ticker"] for r in results]
+    entry_link = build_finviz_link(entry_tickers)
+    if entry_link:
+        blocks.append(f"Finviz: {entry_link}")
+    blocks.append("")
+
+    blocks += _section_blocks(
+        results,
+        "Breakouts",
+        total_today,
+        dedup_active,
+    )
+    return blocks
+
+def pack_blocks_into_messages(blocks: list[str], max_len: int) -> list[str]:
+    messages: list[str] = []
+    current: list[str] = []
+    current_len = 0
+
+    for block in blocks:
+        block_len = len(block) + 1
+
+        if current and current_len + block_len > max_len:
+            messages.append("\n".join(current))
+            current, current_len = [], 0
+
+        if block_len > max_len:
+            if current:
+                messages.append("\n".join(current))
+                current, current_len = [], 0
+
+            for i in range(0, len(block), max_len):
+                messages.append(block[i:i + max_len])
+            continue
+
+        current.append(block)
+        current_len += block_len
+
+    if current:
+        messages.append("\n".join(current))
+    return messages
+
+
+def add_part_labels(messages: list[str]) -> list[str]:
+    if len(messages) <= 1:
+        return messages
+    total = len(messages)
+    return [
+        f"[Part {i}/{total}]\n{msg}"
+        for i, msg in enumerate(messages, start=1)
+    ]
+
+
+def send_telegram(text: str) -> None:
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    resp = requests.post(
+        url,
+        data={
+            "chat_id": TELEGRAM_CHAT_ID,
+            "text": text,
+            "disable_web_page_preview": False,
+        },
+        timeout=20,
+    )
+    resp.raise_for_status()
+
+
+def send_telegram_messages(messages: list[str]) -> None:
+    for msg in messages:
+        send_telegram(msg)
+        time.sleep(0.4)
+
+
+# ==========================================================================
+# Main
+# ==========================================================================
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description=f"{TF_NAME} Auto-Range Consolidation Breakout scanner (breakouts only)"
+    )
+    parser.add_argument("--print", dest="force_print", action="store_true")
+    parser.add_argument("--timeframe", choices=["daily", "weekly"], default=TIMEFRAME,
+                        help="daily (default) or weekly bars")
+    parser.add_argument(
+        "--ticker",
+        dest="ticker",
+        default=os.environ.get("TICKER", "").strip() or None,
+    )
+    parser.add_argument(
+        "--no-dedup",
+        dest="no_dedup",
+        action="store_true",
+        default=os.environ.get("NO_DEDUP", "false").strip().lower() == "true",
+    )
+    parser.add_argument(
+        "--reset-state",
+        dest="reset_state",
+        action="store_true",
+        default=os.environ.get("RESET_STATE", "false").strip().lower() == "true",
+    )
+    args = parser.parse_args()
+
+    day_key = current_iso_day()
+    week_key = current_week_key()
+    as_of_day = (
+        AS_OF_DATE
+        if AS_OF_DATE is not None
+        else current_market_day()
+    )
+
+    if AS_OF_DATE is not None:
+        print(
+            f"[backtest] Running in HISTORICAL mode -- treating "
+            f"{AS_OF_DATE.date()} as today."
+        )
+        print(
+            "[backtest] Universe = historical S&P 500 constituents as of that date."
+        )
+    else:
+        print(
+            "[live] Running in LIVE mode (no AS_OF_DATE) -- Finviz preferred; automatic official-symbol fallback enabled."
+        )
+
+    if args.ticker:
+        universe = [args.ticker.strip().upper()]
+        print(
+            f"[universe] Single-ticker mode: scanning {universe[0]} only."
+        )
+    else:
+        universe = get_universe(
+            as_of_day if AS_OF_DATE is not None else None
+        )
+        if not universe:
+            print("No tickers to scan, exiting.")
+            return 0
+
+    print("Running daily Consolidation Breakout scan...")
+    results_today = run_scanner(
+        universe,
+        as_of_day,
+        single_ticker_mode=bool(args.ticker),
+    )
+    print(
+        f"[result] {len(results_today)} actionable signal(s)."
+    )
+
+    if args.no_dedup:
+        report_results = results_today
+    else:
+        report_results, state_s = apply_weekly_dedup(
+            results_today,
+            STATE_NAME,
+            week_key,
+            args.reset_state,
+        )
+        save_state(STATE_NAME, state_s)
+        print(
+            f"[state] week={week_key} "
+            f"new_breakouts={len(report_results)} "
+            f"(tracked={len(state_s['tickers'])})"
+        )
+
+    blocks = build_report_blocks(
+        report_results,
+        day_key=day_key,
+        total_today=len(results_today),
+        dedup_active=not args.no_dedup,
+    )
+    if blocks is None:
+        return 0
+
+    messages = add_part_labels(
+        pack_blocks_into_messages(blocks, TELEGRAM_MAX_LEN)
+    )
+    print(
+        f"[output] Report packed into {len(messages)} message(s)."
+    )
+
+    have_telegram = bool(
+        TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID
+    )
+
+    if have_telegram and not args.force_print:
+        send_telegram_messages(messages)
+    else:
+        for i, msg in enumerate(messages, start=1):
+            if len(messages) > 1:
+                print(
+                    f"----- (Telegram message {i}/{len(messages)}) -----"
+                )
+            print(msg)
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

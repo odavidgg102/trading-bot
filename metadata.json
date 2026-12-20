@@ -1,0 +1,6 @@
+{
+  "name": "Breakout Ledger",
+  "description": "Audited consolidation breakout scanner, Daily & Weekly GitHub Actions paper-trading bots with Israeli tax accounting, and local JSON-import analytics dashboard.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

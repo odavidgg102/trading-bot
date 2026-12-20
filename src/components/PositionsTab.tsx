@@ -1,0 +1,386 @@
+import { Fragment, useMemo, useState } from 'react';
+import { ChevronDown, ChevronRight, Search } from 'lucide-react';
+import type { ClosedTrade, OpenPosition, PortfolioState } from '../types/portfolio';
+
+interface PositionsTabProps {
+  state: PortfolioState;
+}
+
+type TradeFilter = 'all' | 'winners' | 'losses' | 'gap_stops';
+
+function fmtUsd(val: number, signed = false): string {
+  const abs = Math.abs(val).toLocaleString('en-US', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+  if (!signed) return `$${abs}`;
+  return val >= 0 ? `+$${abs}` : `-$${abs}`;
+}
+
+export function PositionsTab({ state }: PositionsTabProps) {
+  const [expandedOpen, setExpandedOpen] = useState<string | null>(null);
+  const [expandedClosed, setExpandedClosed] = useState<string | null>(null);
+  const [search, setSearch] = useState('');
+  const [filter, setFilter] = useState<TradeFilter>('all');
+  const [sortBy, setSortBy] = useState<'exit_date' | 'net_usd_gain' | 'r_multiple'>('exit_date');
+
+  const filteredClosed = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    const list = state.closed_trades.filter((t) => {
+      if (q && !t.ticker.toLowerCase().includes(q) && !t.sector.toLowerCase().includes(q)) {
+        return false;
+      }
+      if (filter === 'winners' && t.net_usd_gain <= 0) return false;
+      if (filter === 'losses' && t.net_usd_gain > 0) return false;
+      if (filter === 'gap_stops' && !t.exit_reason.includes('GAP')) return false;
+      return true;
+    });
+    return [...list].sort((a, b) => {
+      if (sortBy === 'net_usd_gain') return b.net_usd_gain - a.net_usd_gain;
+      if (sortBy === 'r_multiple') return b.r_multiple - a.r_multiple;
+      return b.exit_date.localeCompare(a.exit_date);
+    });
+  }, [state.closed_trades, search, filter, sortBy]);
+
+  return (
+    <div className="space-y-8">
+      {/* Open Positions */}
+      <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+        <div className="px-5 py-4 border-b border-slate-100 flex flex-wrap items-center justify-between gap-4">
+          <div>
+            <h2 className="font-display text-base font-semibold text-slate-900">
+              Current Open Positions ({state.open_positions.length}/{state.metadata.max_positions})
+            </h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Click any holding to inspect entry FX, reference level, and stop history
+            </p>
+          </div>
+          <p className="text-xs font-mono tabular-nums text-slate-600">
+            Invested {fmtUsd(state.summary.invested_value)} · Free Cash {fmtUsd(state.summary.cash)}
+          </p>
+        </div>
+
+        {state.open_positions.length === 0 ? (
+          <div className="p-8 text-center">
+            <p className="text-sm font-medium text-slate-900">No open positions</p>
+            <p className="mt-1 text-xs text-slate-500">
+              100% in cash ({fmtUsd(state.summary.cash)}). New positions open when strategy entry criteria trigger at market close.
+            </p>
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="bg-slate-50/70 border-b border-slate-200 text-xs text-slate-500">
+                  <th className="text-left font-medium py-3 px-4">Ticker</th>
+                  <th className="text-left font-medium py-3 px-4">Entry</th>
+                  <th className="text-right font-medium py-3 px-4">Shares</th>
+                  <th className="text-right font-medium py-3 px-4">Entry Price</th>
+                  <th className="text-right font-medium py-3 px-4">Current</th>
+                  <th className="text-right font-medium py-3 px-4">Initial Stop</th>
+                  <th className="text-right font-medium py-3 px-4">Current Stop</th>
+                  <th className="text-right font-medium py-3 px-4">Unrealized P&amp;L</th>
+                  <th className="text-right font-medium py-3 px-4">Hold</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {state.open_positions.map((pos: OpenPosition) => {
+                  const isExpanded = expandedOpen === pos.ticker;
+                  const trailed = pos.current_stop > pos.initial_stop;
+                  const gainPos = pos.unrealized_pnl_usd >= 0;
+                  return (
+                    <Fragment key={pos.ticker}>
+                      <tr
+                        onClick={() => setExpandedOpen(isExpanded ? null : pos.ticker)}
+                        className="hover:bg-slate-50/80 cursor-pointer transition-colors"
+                      >
+                        <td className="py-3 px-4">
+                          <div className="flex items-center gap-2">
+                            {isExpanded ? (
+                              <ChevronDown className="w-4 h-4 text-slate-400 shrink-0" />
+                            ) : (
+                              <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
+                            )}
+                            <div>
+                              <span className="font-mono font-semibold text-slate-900">{pos.ticker}</span>
+                              <p className="text-xs text-slate-500">
+                                {pos.sector} · Conv {pos.conviction.toFixed(0)}
+                                {pos.is_recovery_base ? ' · Recovery Base' : ''}
+                              </p>
+                            </div>
+                          </div>
+                        </td>
+                        <td className="py-3 px-4 font-mono tabular-nums text-xs text-slate-600">{pos.entry_date}</td>
+                        <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-900">{pos.shares}</td>
+                        <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-900">${pos.entry_price.toFixed(2)}</td>
+                        <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-900">${pos.current_price.toFixed(2)}</td>
+                        <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-500">
+                          {pos.initial_stop > 0 ? `$${pos.initial_stop.toFixed(2)}` : 'Pending'}
+                        </td>
+                        <td className="py-3 px-4 text-right font-mono tabular-nums">
+                          <span className={trailed ? 'text-amber-700 font-semibold' : pos.current_stop > 0 ? 'text-slate-900' : 'text-slate-500'}>
+                            {pos.current_stop > 0 ? `$${pos.current_stop.toFixed(2)}` : 'Pending'}
+                          </span>
+                          {trailed && (
+                            <span className="block text-[11px] text-slate-500">
+                              +{(pos.stop_history ?? []).length} trail{(pos.stop_history ?? []).length > 1 ? 's' : ''}
+                            </span>
+                          )}
+                        </td>
+                        <td className={`py-3 px-4 text-right font-mono tabular-nums font-medium ${gainPos ? 'text-emerald-600' : 'text-red-600'}`}>
+                          {fmtUsd(pos.unrealized_pnl_usd, true)}
+                          <span className="block text-[11px]">
+                            ({pos.unrealized_pnl_pct >= 0 ? '+' : ''}{pos.unrealized_pnl_pct.toFixed(2)}%)
+                          </span>
+                        </td>
+                        <td className="py-3 px-4 text-right font-mono tabular-nums text-xs text-slate-600">
+                          {pos.bars_held} bars
+                        </td>
+                      </tr>
+
+                      {isExpanded && (
+                        <tr className="bg-slate-50/60">
+                          <td colSpan={9} className="px-6 py-4 border-t border-slate-100">
+                            <div className="flex flex-wrap items-center gap-6 text-xs text-slate-600 mb-3">
+                              <span>Entry FX: <strong className="font-mono text-slate-900">{pos.entry_fx.toFixed(4)} ILS/USD</strong></span>
+                              <span>Entry Comm: <strong className="font-mono text-slate-900">${pos.entry_commission.toFixed(2)}</strong></span>
+                              <span>Trend / Ref Level: <strong className="font-mono text-slate-900">${pos.consol_high.toFixed(2)}</strong></span>
+                              <span>Potential / Headroom: <strong className="font-mono text-slate-900">{pos.potential.toFixed(1)} · {pos.headroom_r.toFixed(1)}R</strong></span>
+                            </div>
+                            <p className="text-xs font-semibold text-slate-800 mb-2">
+                              Trailing Stop History
+                            </p>
+                            {(pos.stop_history ?? []).length === 0 ? (
+                              <p className="text-xs text-slate-500">
+                                {pos.initial_stop > 0
+                                  ? `Protected by initial protective stop ($${pos.initial_stop.toFixed(2)}). No trailing adjustment logged since ${pos.last_range_end_date}.`
+                                  : 'No trailing stop armed yet (strategy exit rules active).'}
+                              </p>
+                            ) : (
+                              <div className="space-y-2">
+                                {(pos.stop_history ?? []).map((s, idx) => (
+                                  <div
+                                    key={idx}
+                                    className="bg-white border border-slate-200 rounded-lg px-4 py-2.5 flex flex-wrap items-center justify-between gap-4 text-xs"
+                                  >
+                                    <span className="font-mono text-slate-900">
+                                      {s.date} · Stop moved <span className="text-slate-500">${s.old_stop.toFixed(2)}</span> →{' '}
+                                      <strong className="text-amber-700">${s.new_stop.toFixed(2)}</strong>
+                                    </span>
+                                    <span className="font-mono text-slate-500">
+                                      {s.range_start && s.range_end && s.range_bottom !== undefined && s.range_top !== undefined
+                                        ? `Base ${s.range_start}..${s.range_end} · Box $${s.range_bottom.toFixed(2)}–$${s.range_top.toFixed(2)} · Drift ${s.drift?.toFixed(2) ?? '—'} · Contain ${s.containment !== null && s.containment !== undefined ? `${(s.containment * 100).toFixed(0)}%` : '—'}`
+                                        : (s.reason ?? 'Trailing stop updated')}
+                                    </span>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </td>
+                        </tr>
+                      )}
+                    </Fragment>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
+      {/* Closed Trades */}
+      <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+        <div className="px-5 py-4 border-b border-slate-100 flex flex-wrap items-center justify-between gap-4">
+          <div>
+            <h2 className="font-display text-base font-semibold text-slate-900">
+              Closed Trades Ledger ({filteredClosed.length} of {state.closed_trades.length})
+            </h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Includes commissions, slippage, gap-down stop fills, and Israeli tax impact
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3">
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Filter ticker or sector"
+                aria-label="Filter closed trades"
+                className="pl-8 pr-3 py-1.5 text-xs border border-slate-200 rounded-lg bg-white text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-slate-400"
+              />
+            </div>
+
+            <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
+              {(
+                [
+                  ['all', 'All'],
+                  ['winners', 'Winners'],
+                  ['losses', 'Losses'],
+                  ['gap_stops', 'Gap Stops'],
+                ] as const
+              ).map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setFilter(id)}
+                  className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                    filter === id ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+
+            <select
+              value={sortBy}
+              onChange={(e) => setSortBy(e.target.value as 'exit_date' | 'net_usd_gain' | 'r_multiple')}
+              aria-label="Sort closed trades"
+              className="px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg bg-white text-slate-700"
+            >
+              <option value="exit_date">Sort: Exit Date</option>
+              <option value="net_usd_gain">Sort: Net Profit $</option>
+              <option value="r_multiple">Sort: R-Multiple</option>
+            </select>
+          </div>
+        </div>
+
+        {filteredClosed.length === 0 ? (
+          <div className="p-8 text-center">
+            <p className="text-sm font-medium text-slate-900">No closed trades match this filter</p>
+            <p className="mt-1 text-xs text-slate-500">Adjust the search query or outcome filter above.</p>
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="bg-slate-50/70 border-b border-slate-200 text-xs text-slate-500">
+                  <th className="text-left font-medium py-3 px-4">Ticker</th>
+                  <th className="text-left font-medium py-3 px-4">Entry → Exit</th>
+                  <th className="text-right font-medium py-3 px-4">Shares</th>
+                  <th className="text-right font-medium py-3 px-4">Entry / Exit</th>
+                  <th className="text-left font-medium py-3 px-4">Exit Trigger</th>
+                  <th className="text-right font-medium py-3 px-4">Net P&amp;L</th>
+                  <th className="text-right font-medium py-3 px-4">R-Mult</th>
+                  <th className="text-right font-medium py-3 px-4">Tax ($ / ₪)</th>
+                  <th className="text-right font-medium py-3 px-4">Hold</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {filteredClosed.map((t: ClosedTrade, idx: number) => {
+                  const rowKey = `${t.ticker}-${t.entry_date}-${t.exit_date}-${idx}`;
+                  const isExp = expandedClosed === rowKey;
+                  const win = t.net_usd_gain > 0;
+                  const isGap = t.exit_reason.includes('GAP');
+                  const isPeriodClose = t.exit_reason === 'TEST_PERIOD_CLOSE';
+                  return (
+                    <Fragment key={rowKey}>
+                      <tr
+                        onClick={() => setExpandedClosed(isExp ? null : rowKey)}
+                        className="hover:bg-slate-50/80 cursor-pointer transition-colors"
+                      >
+                        <td className="py-3 px-4">
+                          <div className="flex items-center gap-2">
+                            {isExp ? (
+                              <ChevronDown className="w-4 h-4 text-slate-400 shrink-0" />
+                            ) : (
+                              <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
+                            )}
+                            <div>
+                              <span className="font-mono font-semibold text-slate-900">{t.ticker}</span>
+                              <span className="block text-xs text-slate-500">{t.sector}</span>
+                            </div>
+                          </div>
+                        </td>
+                        <td className="py-3 px-4 font-mono tabular-nums text-xs text-slate-600">
+                          {t.entry_date} → {t.exit_date}
+                        </td>
+                        <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-900">{t.shares}</td>
+                        <td className="py-3 px-4 text-right font-mono tabular-nums text-xs text-slate-900">
+                          ${t.entry_price.toFixed(2)} → ${t.exit_price.toFixed(2)}
+                        </td>
+                        <td className="py-3 px-4 text-xs font-mono">
+                          <span
+                            className={
+                              isGap
+                                ? 'text-red-600 font-medium'
+                                : isPeriodClose
+                                  ? 'text-indigo-600 font-medium'
+                                  : 'text-slate-700'
+                            }
+                          >
+                            {t.exit_reason}
+                          </span>
+                        </td>
+                        <td className={`py-3 px-4 text-right font-mono tabular-nums font-medium ${win ? 'text-emerald-600' : 'text-red-600'}`}>
+                          {fmtUsd(t.net_usd_gain, true)}
+                        </td>
+                        <td className={`py-3 px-4 text-right font-mono tabular-nums ${t.r_multiple >= 0 ? 'text-emerald-600' : 'text-red-600'}`}>
+                          {t.r_multiple >= 0 ? '+' : ''}{t.r_multiple.toFixed(2)}R
+                        </td>
+                        <td className="py-3 px-4 text-right font-mono tabular-nums text-xs text-slate-700">
+                          {t.tax_delta_usd >= 0 ? `$${t.tax_delta_usd.toFixed(2)}` : `-$${Math.abs(t.tax_delta_usd).toFixed(2)}`}
+                          <span className="block text-slate-500">₪{t.tax_delta_ils.toFixed(2)}</span>
+                        </td>
+                        <td className="py-3 px-4 text-right font-mono tabular-nums text-xs text-slate-600">
+                          {t.duration_days}d ({t.duration_bars}b)
+                        </td>
+                      </tr>
+
+                      {isExp && (
+                        <tr className="bg-slate-50/60">
+                          <td colSpan={9} className="px-6 py-4 border-t border-slate-100 text-xs text-slate-600">
+                            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                              <div>
+                                <p className="font-semibold text-slate-800 mb-1">Order &amp; Stop Mechanics</p>
+                                <p className="font-mono">
+                                  Initial Stop: ${t.initial_stop.toFixed(2)} · Final Stop: ${t.final_stop.toFixed(2)}
+                                </p>
+                                <p className="font-mono mt-0.5">
+                                  Commissions: ${t.entry_commission.toFixed(2)} buy + ${t.exit_commission.toFixed(2)} sell
+                                </p>
+                              </div>
+                              <div>
+                                <p className="font-semibold text-slate-800 mb-1">BOI FX &amp; Mozes Tax Breakdown</p>
+                                <p className="font-mono">
+                                  FX: {t.entry_fx.toFixed(4)} → {t.exit_fx.toFixed(4)} ILS/USD
+                                </p>
+                                <p className="font-mono mt-0.5">
+                                  Nominal ILS: ₪{t.nominal_ils_gain.toLocaleString('en-US', { minimumFractionDigits: 2 })} · Real Taxable: ₪{t.real_gain_ils.toLocaleString('en-US', { minimumFractionDigits: 2 })}
+                                </p>
+                              </div>
+                              <div>
+                                <p className="font-semibold text-slate-800 mb-1">Stop Ratchets ({(t.stop_history ?? []).length})</p>
+                                {(t.stop_history ?? []).length === 0 ? (
+                                  <p className="text-slate-500">Exited without any trailing stop ratchets.</p>
+                                ) : (
+                                  (t.stop_history ?? []).map((r, rIdx) => (
+                                    <p key={rIdx} className="font-mono">
+                                      {r.date}: ${r.old_stop.toFixed(2)} → ${r.new_stop.toFixed(2)}{' '}
+                                      {r.range_start && r.range_end
+                                        ? `(${r.range_start}..${r.range_end})`
+                                        : r.reason
+                                          ? `(${r.reason})`
+                                          : ''}
+                                    </p>
+                                  ))
+                                )}
+                              </div>
+                            </div>
+                          </td>
+                        </tr>
+                      )}
+                    </Fragment>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+    </div>
+  );
+}
