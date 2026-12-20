@@ -16,10 +16,16 @@ from __future__ import annotations
 import os
 
 from strategies.base import VALID_TIMEFRAMES, BaseStrategy, BaseStrategyConfig
+from strategies.dual_momentum import DualMomentumStrategy
+from strategies.growth_momentum import GrowthMomentumStrategy
+from strategies.prof_regime import ProfRegimeStrategy
 from strategies.profitability import ProfitabilityStrategy
 
 STRATEGIES: dict[str, type[BaseStrategy]] = {
     ProfitabilityStrategy.name: ProfitabilityStrategy,
+    ProfRegimeStrategy.name: ProfRegimeStrategy,
+    GrowthMomentumStrategy.name: GrowthMomentumStrategy,
+    DualMomentumStrategy.name: DualMomentumStrategy,
 }
 
 DEFAULT_STRATEGY: str | None = ProfitabilityStrategy.name
