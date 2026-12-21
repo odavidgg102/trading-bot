@@ -1957,16 +1957,19 @@ def _build_ohlcv_from_anchors(anchors: list[tuple[int, float]], volume: float = 
 def test_reversal_breakout_double_bottom_and_one_percent_risk():
     from strategies.reversal_breakout import ReversalBreakoutStrategy
 
-    # Clear downtrend (140 -> 90), rally to neckline (108), retest low (90.5),
-    # then break cleanly above neckline on the final bar (110.5 > 108.5).
+    # Clear 250-bar downtrend: L_prev2(125) -> H_prev2(140) -> L_prev1(110) -> H_prev1(126) -> L1(90) -> H(108) -> L2(90.5) -> break 108.5
     df = _build_ohlcv_from_anchors([
-        (0, 140.0),
-        (55, 132.0),
-        (75, 90.0),   # L1 (low = 89.5)
-        (90, 108.0),  # H neckline (high = 108.5)
-        (105, 90.5),  # L2 (low = 90.0, within 1 ATR of L1)
-        (117, 107.0),
-        (118, 110.5), # fresh breakout close above 108.5
+        (0, 175.0),
+        (130, 160.0),
+        (155, 125.0),  # L_prev2
+        (170, 140.0),  # H_prev2
+        (190, 110.0),  # L_prev1 < L_prev2
+        (205, 126.0),  # H_prev1 < H_prev2
+        (225, 90.0),   # L1 < L_prev1 (low = 89.5, below falling SMA50 < SMA200)
+        (240, 108.0),  # H < H_prev1 (neckline = 108.5)
+        (255, 90.5),   # L2 (low = 90.0, within 1 ATR of L1)
+        (267, 107.0),
+        (268, 110.5),  # fresh breakout close above 108.5
     ])
     df.attrs["ticker"] = "DBOT"
     strat = ReversalBreakoutStrategy()
@@ -1979,7 +1982,6 @@ def test_reversal_breakout_double_bottom_and_one_percent_risk():
     assert strat.entry_notional_pct(cand, cfg) is None
     assert strat.entry_risk_pct(cand, cfg) == pytest.approx(0.01)
 
-    # Verify exact 1% account risk sizing via compute_shares_for_entry
     equity = 100_000.0
     shares, fill, _ = compute_shares_for_entry(
         equity=equity,
@@ -2012,19 +2014,22 @@ def test_reversal_breakout_double_bottom_and_one_percent_risk():
     assert strat.evaluate_entry(df_ext, df_ext["Date"].iloc[-1], cfg)["date"] is None
 
 
-def test_reversal_breakout_higher_low_stop_and_downtrend_structure():
+def test_reversal_breakout_higher_low_and_rejects_uptrend_sideways_ll():
     from strategies.reversal_breakout import ReversalBreakoutStrategy
 
-    # Multi-leg Dow-Theory downtrend: L0(110) -> H0(125) -> L1(88) -> H(110) -> L2(97 higher low) -> break 110.5
+    # Clear downtrend -> Higher Low at 97 -> breakout above neckline 108.5
     df = _build_ohlcv_from_anchors([
-        (0, 140.0),
-        (20, 110.0),  # L0
-        (35, 125.0),  # H0
-        (55, 88.0),   # L1 < L0 (lower low)
-        (70, 110.0),  # H  < H0 (lower high, neckline = 110.5)
-        (85, 97.0),   # L2 > L1 + ATR (higher low, low = 96.5)
-        (97, 109.5),
-        (98, 112.0),  # fresh breakout close above 110.5
+        (0, 175.0),
+        (130, 160.0),
+        (155, 125.0),  # L_prev2
+        (170, 140.0),  # H_prev2
+        (190, 110.0),  # L_prev1
+        (205, 126.0),  # H_prev1
+        (225, 88.0),   # L1 (low = 87.5)
+        (240, 108.0),  # H (neckline = 108.5)
+        (255, 97.0),   # L2 > L1 + ATR (higher low, low = 96.5)
+        (267, 107.5),
+        (268, 110.0),  # fresh breakout close above 108.5
     ])
     df.attrs["ticker"] = "HLOW"
     strat = ReversalBreakoutStrategy()
@@ -2033,31 +2038,55 @@ def test_reversal_breakout_higher_low_stop_and_downtrend_structure():
     cand = strat.evaluate_entry(df, df["Date"].iloc[-1], cfg)
     assert cand["date"] is not None
     assert cand["pattern_type"] == "HIGHER_LOW"
-    # Stop MUST sit just below the new higher low (96.5), NOT below L1 (87.5)
     assert 95.5 < cand["initial_stop"] < 96.5
 
-    # Reject same shape when prior trend is NOT a downtrend (no lower high before L1)
-    df_flat = _build_ohlcv_from_anchors([
-        (0, 85.0),
-        (55, 88.0),
-        (75, 88.0),
-        (90, 106.0),
-        (105, 88.5),
-        (117, 105.0),
-        (118, 108.5),
+    # Reject UPTREND with an old peak years earlier (previously passed because of max(prior_highs))
+    df_up = _build_ohlcv_from_anchors([
+        (0, 200.0),
+        (60, 120.0),
+        (155, 130.0),
+        (170, 155.0),
+        (190, 145.0),
+        (205, 170.0),
+        (225, 142.0),
+        (240, 164.0),
+        (255, 146.0),
+        (267, 163.0),
+        (268, 166.0),
     ])
-    df_flat.attrs["ticker"] = "FLAT"
-    assert strat.evaluate_entry(df_flat, df_flat["Date"].iloc[-1], cfg)["date"] is None
+    df_up.attrs["ticker"] = "UPTR"
+    assert strat.evaluate_entry(df_up, df_up["Date"].iloc[-1], cfg)["date"] is None
+
+    # Reject SIDEWAYS range oscillating between 100 and 120
+    df_side = _build_ohlcv_from_anchors([
+        (0, 110.0),
+        (130, 110.0),
+        (155, 101.0),
+        (170, 119.0),
+        (190, 100.0),
+        (205, 121.0),
+        (225, 99.0),
+        (240, 118.0),
+        (255, 100.0),
+        (267, 117.5),
+        (268, 120.0),
+    ])
+    df_side.attrs["ticker"] = "SIDE"
+    assert strat.evaluate_entry(df_side, df_side["Date"].iloc[-1], cfg)["date"] is None
 
     # Reject when L2 makes a LOWER low (> 1 ATR below L1)
     df_ll = _build_ohlcv_from_anchors([
-        (0, 140.0),
-        (55, 130.0),
-        (75, 92.0),
-        (90, 110.0),
-        (105, 84.0),  # lower low
-        (117, 109.5),
-        (118, 112.0),
+        (0, 175.0),
+        (130, 160.0),
+        (155, 125.0),
+        (170, 140.0),
+        (190, 110.0),
+        (205, 126.0),
+        (225, 92.0),
+        (240, 108.0),
+        (255, 84.0),
+        (267, 107.5),
+        (268, 110.0),
     ])
     df_ll.attrs["ticker"] = "LLOW"
     assert strat.evaluate_entry(df_ll, df_ll["Date"].iloc[-1], cfg)["date"] is None
@@ -2067,20 +2096,24 @@ def test_reversal_breakout_causality_and_trailing_stop_ratchet():
     from strategies.reversal_breakout import ReversalBreakoutStrategy
 
     df_base = _build_ohlcv_from_anchors([
-        (0, 140.0),
-        (55, 130.0),
-        (75, 90.0),
-        (90, 108.0),
-        (105, 90.5),
-        (117, 107.0),
-        (118, 110.5),
+        (0, 175.0),
+        (130, 160.0),
+        (155, 125.0),
+        (170, 140.0),
+        (190, 110.0),
+        (205, 126.0),
+        (225, 90.0),
+        (240, 108.0),
+        (255, 90.5),
+        (267, 107.0),
+        (268, 110.5),
     ])
     df_base.attrs["ticker"] = "CAUS"
 
     extra = _build_ohlcv_from_anchors([
         (0, 110.5),
         (10, 126.0),
-        (20, 115.0),  # new higher swing low (low = 114.5), confirmed at bar 118+25=143
+        (20, 115.0),  # new higher swing low (low = 114.5), confirmed at bar 268+25=293
         (30, 132.0),
     ]).iloc[1:].reset_index(drop=True)
     extra["Date"] = pd.bdate_range(df_base["Date"].iloc[-1] + pd.tseries.offsets.BDay(1), periods=len(extra))
@@ -2094,23 +2127,19 @@ def test_reversal_breakout_causality_and_trailing_stop_ratchet():
     pre_full = strat.precompute_history(df_full, df_full["Date"].iloc[-1], cfg)
     assert pre_base is not None and pre_full is not None
 
-    # Signal at bar 118 must be identical regardless of future bars appended later.
-    sig_base = strat.evaluate_precomputed_entry(pre_base, 118, cfg)
-    sig_full = strat.evaluate_precomputed_entry(pre_full, 118, cfg)
+    sig_base = strat.evaluate_precomputed_entry(pre_base, 268, cfg)
+    sig_full = strat.evaluate_precomputed_entry(pre_full, 268, cfg)
     assert sig_base is not None and sig_full is not None
     assert sig_base["pattern_type"] == sig_full["pattern_type"] == "DOUBLE_BOTTOM"
     assert sig_base["initial_stop"] == pytest.approx(sig_full["initial_stop"])
 
-    # Before the new swing low (bar 138) is confirmed (confirm_idx = 143), stop must NOT trail yet.
     pos = {
-        "entry_date": df_full["Date"].iloc[118].strftime("%Y-%m-%d"),
+        "entry_date": df_full["Date"].iloc[268].strftime("%Y-%m-%d"),
         "initial_stop": sig_full["initial_stop"],
         "current_stop": sig_full["initial_stop"],
     }
-    assert strat.update_trailing_stop(pos, df_full, df_full["Date"].iloc[142], cfg, precomputed=pre_full) is None
-
-    # Once confirmed at bar 143, trailing stop ratchets upward strictly below 114.5.
-    upd = strat.update_trailing_stop(pos, df_full, df_full["Date"].iloc[143], cfg, precomputed=pre_full)
+    assert strat.update_trailing_stop(pos, df_full, df_full["Date"].iloc[292], cfg, precomputed=pre_full) is None
+    upd = strat.update_trailing_stop(pos, df_full, df_full["Date"].iloc[293], cfg, precomputed=pre_full)
     assert upd is not None
     assert pos["current_stop"] < upd["new_stop"] < 114.5
 

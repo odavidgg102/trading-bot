@@ -6,12 +6,10 @@ percentage filters or magic scoring weights:
 
 - **Swing Pivots:** Confirmed swing highs/lows using `pivot_bars` (default 5,
   one trading week on each side). A pivot at `i` is only visible at `i + pivot_bars`.
-- **Prior Downtrend into `L1`:**
-  - If an earlier swing low `L0` and swing high `H0` exist before `L1`:
-    lower low (`L1 < L0`) and lower high (`H < H0`, where `H` is the highest
-    confirmed swing high between `L1` and `L2`).
-  - Otherwise (single selloff leg with no prior swing low yet): the highest
-    high before `L1` is strictly above `H` (`H` is a lower high).
+- **Prior Clear Downtrend into `L1`** (strictly consecutive swings + primary trend, no all-history `max()` or fallback):
+  - Consecutive confirmed swing lows immediately preceding `L2`: `L_prev2 > L_prev1 > L1`.
+  - Consecutive confirmed swing highs strictly between them: `H_prev2 > H_prev1 > H` (where `H` is the neckline between `L1` and `L2`).
+  - Primary moving-average downtrend at `L1`: `close[L1] < SMA50[L1] < SMA200[L1]` and `SMA50[L1] < SMA50[L_prev1]`.
 - **Double Bottom vs Higher Low** (classified using 1 volatility unit = `ATR14`):
   - **Double Bottom (`DOUBLE_BOTTOM`):** `|L2 - L1| <= db_tolerance_atr * ATR14`.
     Stop anchor = `min(L1, L2)`.
@@ -72,7 +70,7 @@ class ReversalBreakoutConfig(BaseStrategyConfig):
 
     @property
     def min_strategy_bars(self) -> int:
-        return max(30, 4 * self.pivot_bars + 2)
+        return max(200, 8 * self.pivot_bars + 2)
 
     @classmethod
     def from_env(cls, timeframe: str | None = None) -> "ReversalBreakoutConfig":
@@ -187,6 +185,46 @@ def compute_atr14(
     return out
 
 
+def compute_sma(values: Sequence[float], window: int) -> list[float]:
+    """Causal simple moving average."""
+    n = len(values)
+    out = [float("nan")] * n
+    if n == 0 or window <= 0:
+        return out
+    win_sum = 0.0
+    valid_cnt = 0
+    for i in range(n):
+        v = float(values[i])
+        if math.isfinite(v):
+            win_sum += v
+            valid_cnt += 1
+        if i >= window:
+            old = float(values[i - window])
+            if math.isfinite(old):
+                win_sum -= old
+                valid_cnt -= 1
+        if i + 1 >= window and valid_cnt == window:
+            out[i] = win_sum / float(window)
+    return out
+
+
+def _highest_high_between(
+    pivot_highs: Sequence[PivotPoint],
+    start_idx: int,
+    end_idx: int,
+) -> PivotPoint | None:
+    """Return the highest confirmed swing high strictly inside `(start_idx, end_idx)`."""
+    best: PivotPoint | None = None
+    for h in pivot_highs:
+        if h.idx <= start_idx:
+            continue
+        if h.idx >= end_idx:
+            break
+        if best is None or h.price > best.price:
+            best = h
+    return best
+
+
 def compute_stop_price(
     pattern_low: float,
     atr_value: float,
@@ -211,6 +249,8 @@ def detect_reversal_setup_at_bar(
     pivot_lows: Sequence[PivotPoint],
     pivot_highs: Sequence[PivotPoint],
     atr_vals: Sequence[float],
+    sma50_vals: Sequence[float],
+    sma200_vals: Sequence[float],
     *,
     db_tolerance_atr: float = 1.0,
     stop_buffer_atr: float = 0.1,
@@ -219,7 +259,7 @@ def detect_reversal_setup_at_bar(
 ) -> dict[str, Any] | None:
     """
     Strictly causal check for a fresh Double Bottom or Downtrend Higher Low
-    breakout on `bar_idx` using pure swing structure + ATR14.
+    breakout on `bar_idx` after a clear Dow-Theory + primary SMA downtrend.
     """
     if bar_idx < 2 or bar_idx >= len(closes):
         return None
@@ -239,24 +279,37 @@ def detect_reversal_setup_at_bar(
         if high_end_pos is None
         else pivot_highs[:high_end_pos]
     )
-    if len(confirmed_lows) < 2 or not confirmed_highs:
+    if len(confirmed_lows) < 4 or len(confirmed_highs) < 3:
         return None
 
+    l_prev2 = confirmed_lows[-4]
+    l_prev1 = confirmed_lows[-3]
     l1 = confirmed_lows[-2]
     l2 = confirmed_lows[-1]
     if l2.idx >= bar_idx:
         return None
 
-    # Highest confirmed swing high strictly between L1 and L2 (the previous high to break).
-    neckline: PivotPoint | None = None
-    for h in confirmed_highs:
-        if h.idx <= l1.idx:
-            continue
-        if h.idx >= l2.idx:
-            break
-        if neckline is None or h.price > neckline.price:
-            neckline = h
-    if neckline is None or neckline.price <= 0.0:
+    h_prev2 = _highest_high_between(confirmed_highs, l_prev2.idx, l_prev1.idx)
+    h_prev1 = _highest_high_between(confirmed_highs, l_prev1.idx, l1.idx)
+    neckline = _highest_high_between(confirmed_highs, l1.idx, l2.idx)
+    if h_prev2 is None or h_prev1 is None or neckline is None or neckline.price <= 0.0:
+        return None
+
+    # 1. Clear consecutive Dow-Theory downtrend leading into L1 (strictly adjacent swings).
+    if not (l_prev2.price > l_prev1.price > l1.price):
+        return None
+    if not (h_prev2.price > h_prev1.price > neckline.price):
+        return None
+
+    # 2. Primary moving-average downtrend at L1 (below falling 50-DMA underneath 200-DMA).
+    if l1.idx >= len(sma50_vals) or l1.idx >= len(sma200_vals):
+        return None
+    sma50_l1 = float(sma50_vals[l1.idx])
+    sma200_l1 = float(sma200_vals[l1.idx])
+    sma50_prev = float(sma50_vals[l_prev1.idx])
+    if not (math.isfinite(sma50_l1) and math.isfinite(sma200_l1) and math.isfinite(sma50_prev)):
+        return None
+    if not (float(closes[l1.idx]) < sma50_l1 < sma200_l1 and sma50_l1 < sma50_prev):
         return None
 
     # Fresh breakout: first close strictly above neckline since L2 formed.
@@ -264,18 +317,6 @@ def detect_reversal_setup_at_bar(
         return None
     for k in range(l2.idx, bar_idx):
         if float(closes[k]) > neckline.price:
-            return None
-
-    # Prior downtrend into L1 (pure Dow Theory: lower high and lower low).
-    prior_highs = [h for h in confirmed_highs if h.idx < l1.idx]
-    if len(confirmed_lows) >= 3 and prior_highs:
-        l0 = confirmed_lows[-3]
-        h0 = max(prior_highs, key=lambda h: h.price)
-        if not (l1.price < l0.price and neckline.price < h0.price):
-            return None
-    else:
-        prior_peak = max((float(highs[k]) for k in range(0, l1.idx)), default=0.0)
-        if not (prior_peak > neckline.price):
             return None
 
     atr_now = float(atr_vals[bar_idx]) if bar_idx < len(atr_vals) else float("nan")
@@ -467,6 +508,8 @@ class ReversalBreakoutStrategy(BaseStrategy):
         p_bars = int(getattr(cfg, "pivot_bars", 5))
         pivot_lows, pivot_highs = find_confirmed_pivots(highs, lows, pivot_bars=p_bars)
         atr_vals = compute_atr14(highs, lows, closes, period=14)
+        sma50_vals = compute_sma(closes, window=50)
+        sma200_vals = compute_sma(closes, window=200)
 
         dv = closes * vols
         dv_cs = np.empty(len(dv) + 1, dtype=float)
@@ -484,7 +527,7 @@ class ReversalBreakoutStrategy(BaseStrategy):
                 low_pos += 1
             while high_pos < n_highs and pivot_highs[high_pos].confirm_idx <= bar_idx:
                 high_pos += 1
-            if low_pos < 2 or high_pos < 1:
+            if low_pos < 4 or high_pos < 3:
                 continue
 
             if float(vols[bar_idx]) <= 0.0 or float(closes[bar_idx]) < self.min_price(cfg):
@@ -503,6 +546,8 @@ class ReversalBreakoutStrategy(BaseStrategy):
                 pivot_lows=pivot_lows,
                 pivot_highs=pivot_highs,
                 atr_vals=atr_vals,
+                sma50_vals=sma50_vals,
+                sma200_vals=sma200_vals,
                 db_tolerance_atr=float(getattr(cfg, "db_tolerance_atr", 1.0)),
                 stop_buffer_atr=float(getattr(cfg, "stop_buffer_atr", 0.1)),
                 low_end_pos=low_pos,
@@ -519,6 +564,8 @@ class ReversalBreakoutStrategy(BaseStrategy):
             "pivot_lows": pivot_lows,
             "pivot_highs": pivot_highs,
             "atr_vals": atr_vals,
+            "sma50_vals": sma50_vals,
+            "sma200_vals": sma200_vals,
             "breakouts": breakouts,
         }
         if tk_attr:
@@ -590,6 +637,8 @@ class ReversalBreakoutStrategy(BaseStrategy):
             pivot_bars=int(getattr(cfg, "pivot_bars", 5)),
         )
         atr_vals = compute_atr14(highs, lows, closes, period=14)
+        sma50_vals = compute_sma(closes, window=50)
+        sma200_vals = compute_sma(closes, window=200)
         setup = detect_reversal_setup_at_bar(
             bar_idx=bar_idx,
             highs=highs,
@@ -599,6 +648,8 @@ class ReversalBreakoutStrategy(BaseStrategy):
             pivot_lows=pivot_lows,
             pivot_highs=pivot_highs,
             atr_vals=atr_vals,
+            sma50_vals=sma50_vals,
+            sma200_vals=sma200_vals,
             db_tolerance_atr=float(getattr(cfg, "db_tolerance_atr", 1.0)),
             stop_buffer_atr=float(getattr(cfg, "stop_buffer_atr", 0.1)),
         )

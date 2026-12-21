@@ -4,7 +4,7 @@ This folder (`bot/`), together with `.github/workflows/` and `data/`, is complet
 
 ## Active Strategies
 
-- **`reversal_breakout` (Daily `1D`, default)** — Minimal, strictly causal Dow-Theory market-structure strategy with no arbitrary percentage filters or composite score weights. Enters on the first close breaking above the prior swing high after either a **Double Bottom** (`|L2 - L1| <= 1 ATR14`) or a **Downtrend Higher Low** (`L2 - L1 > 1 ATR14` after lower-high/lower-low structure), places the stop just below `min(L1, L2)` or `L2` (`0.1 ATR14` buffer), risks **1% of account equity per trade**, and trails the stop upward beneath newly confirmed higher swing lows.
+- **`reversal_breakout` (Daily `1D`, default)** — Minimal, strictly causal Dow-Theory market-structure strategy with no arbitrary percentage filters or composite score weights. Requires a clear prior downtrend (`L_prev2 > L_prev1 > L1`, `H_prev2 > H_prev1 > H`, and `close[L1] < SMA50[L1] < SMA200[L1]` with falling `SMA50`), then enters on the first close breaking above `H` after either a **Double Bottom** (`|L2 - L1| <= 1 ATR14`) or a **Higher Low** (`L2 - L1 > 1 ATR14`), places the stop just below `min(L1, L2)` or `L2` (`0.1 ATR14` buffer), risks **1% of account equity per trade**, and trails the stop upward beneath newly confirmed higher swing lows.
 
 ## Directory Layout
 - `strategies/base.py` — `BaseStrategy` & `BaseStrategyConfig` contract.
