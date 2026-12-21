@@ -3,9 +3,7 @@ Unit tests verifying:
 1. Israeli Capital Gains Tax Engine (Mozes FX neutralization + Section 92 carryforward).
 2. Real-market order sizing, commissions, slippage, halt skips, and gap-down stops.
 3. Strict fail-loudly live Finviz handling & keyless point-in-time historical universes.
-4. Quality Dislocation Value Strategy (`dislocation_value`, Daily 1D):
-   Broad US universe, causal Piotroski F-Score, top-30% gross profitability,
-   sector-relative ROIC & valuation, historical EV/EBIT, and dislocation ranking.
+4. SEC EDGAR point-in-time causality, Piotroski F-Score, and reversal breakout strategy.
 """
 
 from __future__ import annotations
@@ -464,17 +462,16 @@ def test_close_all_positions_at_test_period_end():
 
 
 def test_built_in_strategies_registry_and_single_timeframe_enforcement():
-    assert DEFAULT_STRATEGY == "dislocation_value"
-    assert list_strategies() == ["dislocation_value"]
-    assert [s.name for s in get_all_strategies("daily")] == ["dislocation_value"]
+    assert DEFAULT_STRATEGY == "reversal_breakout"
+    assert list_strategies() == ["reversal_breakout"]
+    assert [s.name for s in get_all_strategies("daily")] == ["reversal_breakout"]
     assert get_all_strategies("weekly") == []
 
     strat = get_strategy()
-    assert strat.name == "dislocation_value"
-    assert get_strategy("dislocation_value").name == "dislocation_value"
-
+    assert strat.name == "reversal_breakout"
+    assert strat.timeframe == "daily"
     with pytest.raises(ValueError, match="locked to timeframe 'daily'"):
-        get_strategy("dislocation_value").prepare_config("weekly")
+        strat.prepare_config("weekly")
 
     class _InvalidTfStrategy(BaseStrategy):
         name = "bad_tf"
@@ -1780,160 +1777,20 @@ def test_sec_piotroski_f_score_is_exact_and_causal():
     assert snap_2025["prev_current_ratio"] == pytest.approx(1.5)
 
 
-def test_dislocation_value_five_steps_and_lifecycle():
-    from strategies.dislocation_value import (
-        compute_dislocation_context,
-        compute_historical_ev_ebit_median,
-        evaluate_fundamentals,
-        screen_and_rank_opportunities,
-    )
-    from strategies._sec_fundamentals import FundamentalTimeline
-    from time_utils import to_day_i64
-
-    strat = get_strategy("dislocation_value")
-    cfg = strat.prepare_config()
-    assert strat.universe_scope == "all"
-    assert strat.max_positions(cfg) == 15
-    assert strat.max_position_weight(cfg) == pytest.approx(1.0 / 15.0)
-    assert strat.cash_sweep_ticker(cfg) == "SPY"
-    assert strat.initial_stop_price({"initial_stop": 0.0}) == 0.0
-    assert "SPY" in strat.extra_reference_tickers(cfg)
-    assert "XLK" in strat.extra_reference_tickers(cfg)
-
-    rec = {
-        "filed": "2024-02-15",
-        "ttm_revenue": 10e9,
-        "ttm_gross_profit": 6e9,
-        "ttm_op_income": 3e9,
-        "op_margin": 0.30,
-        "prev_op_margin": 0.29,
-        "op_income_growth": 0.12,
-        "rev_growth": 0.08,
-        "ttm_ocf": 3.2e9,
-        "ttm_fcf": 2.4e9,
-        "has_capex_data": 1.0,
-        "total_assets": 10e9,
-        "total_cash": 2e9,
-        "total_debt": 1e9,
-        "equity": 6e9,
-        "roic": 0.28,
-        "share_dilution_yoy": -0.02,
-        "piotroski_score": 8.0,
-        "piotroski_available": 9.0,
-        "sec_sector_flag": 0.0,
-    }
-    ok = evaluate_fundamentals(rec, sector="Technology", cfg=cfg)
-    assert ok["qualified"] is True
-    assert ok["operating_assets"] == pytest.approx(8e9)
-    assert ok["gross_profitability"] == pytest.approx(6.0 / 8.0)
-
-    # Step 2 & Step 4 gates
-    for bad_sec in ("Financials", "Real Estate", "Utilities"):
-        assert evaluate_fundamentals(rec, bad_sec, cfg=cfg)["exit_reason"] == "DV_EXCLUDED_SECTOR"
-    assert evaluate_fundamentals(dict(rec, piotroski_score=6.0), "Technology", cfg=cfg)["exit_reason"].startswith("DV_LOW_PIOTROSKI")
-    assert evaluate_fundamentals(dict(rec, ttm_fcf=-1e6), "Technology", cfg=cfg)["exit_reason"] == "DV_NON_POSITIVE_FCF"
-    assert evaluate_fundamentals(dict(rec, has_capex_data=0.0), "Technology", cfg=cfg)["exit_reason"] == "DV_MISSING_CAPEX"
-    assert evaluate_fundamentals(dict(rec, rev_growth=-0.12), "Technology", cfg=cfg)["qualified"] is False
-    assert evaluate_fundamentals(dict(rec, prev_op_margin=0.35), "Technology", cfg=cfg)["qualified"] is False
-    assert evaluate_fundamentals(dict(rec, equity=-1e6), "Technology", cfg=cfg)["qualified"] is False
-    assert evaluate_fundamentals(dict(rec, share_dilution_yoy=0.10), "Technology", cfg=cfg)["qualified"] is False
-    assert evaluate_fundamentals(dict(rec, total_debt=25e9), "Technology", cfg=cfg)["qualified"] is False
-
-    # Step 3 causal historical EV/EBIT median with split alignment
-    hist_dates = pd.bdate_range("2020-01-02", "2024-03-01")
-    hist_days = np.array([to_day_i64(d) for d in hist_dates], dtype=np.int64)
-    hist_closes = np.full(len(hist_days), 50.0, dtype=float)  # Post-2:1 split price
-    tl = FundamentalTimeline.from_synthetic_records([
-        {"filed": "2020-05-01", "period_end_d": to_day_i64(pd.Timestamp("2020-03-31")), "ttm_op_income": 1e9, "diluted_shares": 100e6, "total_debt": 0.0, "total_cash": 0.0},
-        {"filed": "2021-05-01", "period_end_d": to_day_i64(pd.Timestamp("2021-03-31")), "ttm_op_income": 1e9, "diluted_shares": 200e6, "total_debt": 0.0, "total_cash": 0.0},
-        {"filed": "2022-05-01", "period_end_d": to_day_i64(pd.Timestamp("2022-03-31")), "ttm_op_income": 1e9, "diluted_shares": 200e6, "total_debt": 0.0, "total_cash": 0.0},
-        {"filed": "2023-05-01", "period_end_d": to_day_i64(pd.Timestamp("2023-03-31")), "ttm_op_income": 1e9, "diluted_shares": 200e6, "total_debt": 0.0, "total_cash": 0.0},
-        # Current filing (must be excluded from its own historical baseline)
-        {"filed": "2024-02-15", "period_end_d": to_day_i64(pd.Timestamp("2023-12-31")), "ttm_op_income": 1e9, "diluted_shares": 200e6, "total_debt": 0.0, "total_cash": 0.0},
-    ])
-    split_day = to_day_i64(pd.Timestamp("2020-08-31"))
-    hist_med, obs_cnt = compute_historical_ev_ebit_median(
-        timeline=tl,
-        dates_d=hist_days,
-        closes=hist_closes,
-        split_events=[(split_day, 2.0)],
-        current_filed_d=to_day_i64(pd.Timestamp("2024-02-15")),
-    )
-    assert obs_cnt == 4
-    assert hist_med == pytest.approx(10.0)  # $50 * 200M / $1B = 10x across all 4 prior filings
-
-    # Step 4 external-drive preference: broad-market/sector selloff beats idiosyncratic drop
-    broad_ctx = compute_dislocation_context(stock_dd_52w=-0.25, spy_dd_52w=-0.20, sector_dd_52w=-0.22)
-    idio_ctx = compute_dislocation_context(stock_dd_52w=-0.25, spy_dd_52w=-0.01, sector_dd_52w=-0.02)
-    assert broad_ctx["dislocation_type"] == "broad_market"
-    assert idio_ctx["dislocation_type"] == "idiosyncratic"
-    assert broad_ctx["external_drive_ratio"] > idio_ctx["external_drive_ratio"]
-
-    # Step 2/3/4/5 cross-sectional screen & composite rank (10 peers -> top 30% GP keeps ranks >= 70%)
-    universe = [
-        {"ticker": f"LOW{i}", "sector": "Technology", "gross_profitability": 0.15 + i * 0.04, "roic": 0.12 + i * 0.01,
-         "ev_to_ebit": 18.0, "hist_ev_ebit_median": 17.0, "fcf_yield": 0.04, "drawdown_52w": -0.20,
-         "piotroski_score": 7, "external_drive_ratio": 0.5, "dollar_volume": 10e6}
-        for i in range(7)
-    ] + [
-        # Top 3 GP, all above sector median ROIC, cheaper than own history & peers, dislocated
-        {"ticker": "IDIO_DIP", "sector": "Technology", "gross_profitability": 0.80, "roic": 0.30,
-         "ev_to_ebit": 10.0, "hist_ev_ebit_median": 16.0, "fcf_yield": 0.08, "drawdown_52w": -0.25,
-         "piotroski_score": 8, "external_drive_ratio": 0.10, "dollar_volume": 20e6},
-        {"ticker": "MKT_DIP", "sector": "Technology", "gross_profitability": 0.80, "roic": 0.30,
-         "ev_to_ebit": 10.0, "hist_ev_ebit_median": 16.0, "fcf_yield": 0.08, "drawdown_52w": -0.25,
-         "piotroski_score": 8, "external_drive_ratio": 0.90, "dollar_volume": 20e6},
-        {"ticker": "NOT_DOWN", "sector": "Technology", "gross_profitability": 0.90, "roic": 0.35,
-         "ev_to_ebit": 10.0, "hist_ev_ebit_median": 16.0, "fcf_yield": 0.08, "drawdown_52w": -0.05,
-         "piotroski_score": 9, "external_drive_ratio": 0.90, "dollar_volume": 20e6},
-    ]
-    ranked = screen_and_rank_opportunities(universe, cfg=cfg)
-    assert [c["ticker"] for c in ranked] == ["MKT_DIP", "IDIO_DIP"]
-    assert all(c["buy_eligible"] is True for c in ranked)
-    assert strat.accept_candidate(ranked[0], cfg) == (True, "")
-    assert strat.accept_candidate({"buy_eligible": False, "reject_reason": "DV_GP_BELOW_TOP_30"}, cfg)[0] is False
-
-    # Lifecycle exits: Piotroski decay (<5), non-positive FCF, and valuation normalization after >=252 bars
-    dates = pd.bdate_range("2024-01-02", periods=20)
-    df = pd.DataFrame({
-        "Date": dates,
-        "Open": 100.0,
-        "High": 101.0,
-        "Low": 99.0,
-        "Close": 100.0,
-        "Volume": 2_000_000.0,
-    })
-    strat.set_fundamental_data({
-        "DECAY": [dict(rec, filed="2024-01-10", piotroski_score=4.0)],
-        "NOFCF": [dict(rec, filed="2024-01-10", ttm_fcf=-1e8)],
-        "NORM": [dict(rec, filed="2024-01-10", ttm_op_income=1e9, diluted_shares=100e6, total_debt=0.0, total_cash=0.0)],
-    })
-    ex_pio = strat.manage_position(
-        {"ticker": "DECAY", "sector": "Technology", "shares": 50, "current_price": 100.0, "bars_held": 10, "last_checked_filed_d": -1},
-        df, dates[-1], cfg, portfolio_equity=100_000.0,
-    )
-    assert ex_pio is not None and ex_pio.get("exit") is True and "DV_PIOTROSKI_DECAY" in ex_pio["exit_reason"]
-
-    ex_fcf = strat.manage_position(
-        {"ticker": "NOFCF", "sector": "Technology", "shares": 50, "current_price": 100.0, "bars_held": 10, "last_checked_filed_d": -1},
-        df, dates[-1], cfg, portfolio_equity=100_000.0,
-    )
-    assert ex_fcf is not None and ex_fcf.get("exit") is True and ex_fcf["exit_reason"] == "DV_NON_POSITIVE_FCF"
-
-    # Valuation normalized: EV = $100 * 100M = $10B, EBIT = $1B => EV/EBIT = 10x >= hist 9x
-    ex_norm = strat.manage_position(
-        {"ticker": "NORM", "sector": "Technology", "shares": 50, "current_price": 100.0, "bars_held": 260,
-         "hist_ev_ebit_median": 9.0, "last_checked_filed_d": to_day_i64(pd.Timestamp("2024-01-10"))},
-        df, dates[-1], cfg, portfolio_equity=100_000.0,
-    )
-    assert ex_norm is not None and ex_norm.get("exit") is True and "DV_VALUATION_NORMALIZED" in ex_norm["exit_reason"]
-
-
-def test_backtest_lookup_and_dislocation_value_are_strictly_causal():
+def test_backtest_lookup_is_strictly_causal():
     """Future prices later in precomputed history must never leak out of _lookup_bar_at_date."""
     from portfolio_bot import _lookup_bar_at_date
-    from strategies.dislocation_value import DislocationValueStrategy
     from time_utils import to_day_i64
+
+    class _CausalDummyStrategy(BaseStrategy):
+        name = "causal_dummy"
+        timeframe = "daily"
+
+        def prepare_config(self, timeframe=None, max_tickers=None):
+            return BaseStrategyConfig(timeframe=self.enforce_timeframe(timeframe), max_tickers=max_tickers)
+
+        def evaluate_entry(self, df, as_of_day, cfg, **kwargs):
+            return {"date": None}
 
     dates = pd.bdate_range("2024-01-02", periods=280)
     closes = [100.0] * 260 + [1000.0] * 20  # 10x future jump after bar 260
@@ -1947,7 +1804,7 @@ def test_backtest_lookup_and_dislocation_value_are_strictly_causal():
     })
     df.attrs["ticker"] = "GWW"
 
-    strat = DislocationValueStrategy()
+    strat = _CausalDummyStrategy()
     cfg = strat.prepare_config()
     precomp = strat.precompute_history(df, dates[-1], cfg)
     assert precomp is not None
@@ -2075,3 +1932,185 @@ def test_sec_stale_gross_profit_falls_back_to_cost_of_revenue():
     assert snap is not None
     assert snap["ttm_gross_profit"] == pytest.approx(700.0)
     assert snap["gross_margin"] == pytest.approx(0.70)
+
+
+def _build_ohlcv_from_anchors(anchors: list[tuple[int, float]], volume: float = 1_500_000.0) -> pd.DataFrame:
+    """Linearly interpolate daily OHLCV bars between `(bar_index, price)` anchors."""
+    total = anchors[-1][0] + 1
+    closes = [0.0] * total
+    for (i0, p0), (i1, p1) in zip(anchors, anchors[1:]):
+        span = i1 - i0
+        for k in range(span + 1):
+            frac = k / float(span) if span > 0 else 0.0
+            closes[i0 + k] = p0 + (p1 - p0) * frac
+    dates = pd.bdate_range("2024-01-02", periods=total)
+    return pd.DataFrame({
+        "Date": dates,
+        "Open": closes,
+        "High": [c + 0.5 for c in closes],
+        "Low": [max(0.5, c - 0.5) for c in closes],
+        "Close": closes,
+        "Volume": [volume] * total,
+    })
+
+
+def test_reversal_breakout_double_bottom_and_one_percent_risk():
+    from strategies.reversal_breakout import ReversalBreakoutStrategy
+
+    # Clear downtrend (140 -> 90), rally to neckline (108), retest low (90.5),
+    # then break cleanly above neckline on the final bar (110.5 > 108.5).
+    df = _build_ohlcv_from_anchors([
+        (0, 140.0),
+        (55, 132.0),
+        (75, 90.0),   # L1 (low = 89.5)
+        (90, 108.0),  # H neckline (high = 108.5)
+        (105, 90.5),  # L2 (low = 90.0, within 1 ATR of L1)
+        (117, 107.0),
+        (118, 110.5), # fresh breakout close above 108.5
+    ])
+    df.attrs["ticker"] = "DBOT"
+    strat = ReversalBreakoutStrategy()
+    cfg = strat.prepare_config()
+
+    cand = strat.evaluate_entry(df, df["Date"].iloc[-1], cfg)
+    assert cand["date"] is not None
+    assert cand["pattern_type"] == "DOUBLE_BOTTOM"
+    assert 88.5 < cand["initial_stop"] < 89.5
+    assert strat.entry_notional_pct(cand, cfg) is None
+    assert strat.entry_risk_pct(cand, cfg) == pytest.approx(0.01)
+
+    # Verify exact 1% account risk sizing via compute_shares_for_entry
+    equity = 100_000.0
+    shares, fill, _ = compute_shares_for_entry(
+        equity=equity,
+        cash=equity,
+        raw_entry_price=cand["close"],
+        initial_stop=cand["initial_stop"],
+        avg_dollar_volume=cand["dollar_volume"],
+        slippage_bps=0.0,
+        risk_pct=strat.entry_risk_pct(cand, cfg),
+        max_position_weight=strat.max_position_weight(cfg),
+    )
+    assert shares > 0
+    dollar_risk = shares * (fill - cand["initial_stop"])
+    assert dollar_risk <= equity * 0.01 + 1e-6
+    assert dollar_risk > equity * 0.009
+
+    # Already broken out one bar earlier -> must NOT re-trigger on continuation bar
+    df_ext = pd.concat([
+        df,
+        pd.DataFrame({
+            "Date": [df["Date"].iloc[-1] + pd.tseries.offsets.BDay(1)],
+            "Open": [110.5],
+            "High": [112.0],
+            "Low": [110.0],
+            "Close": [111.5],
+            "Volume": [1_500_000.0],
+        }),
+    ], ignore_index=True)
+    df_ext.attrs["ticker"] = "DBOT"
+    assert strat.evaluate_entry(df_ext, df_ext["Date"].iloc[-1], cfg)["date"] is None
+
+
+def test_reversal_breakout_higher_low_stop_and_downtrend_structure():
+    from strategies.reversal_breakout import ReversalBreakoutStrategy
+
+    # Multi-leg Dow-Theory downtrend: L0(110) -> H0(125) -> L1(88) -> H(110) -> L2(97 higher low) -> break 110.5
+    df = _build_ohlcv_from_anchors([
+        (0, 140.0),
+        (20, 110.0),  # L0
+        (35, 125.0),  # H0
+        (55, 88.0),   # L1 < L0 (lower low)
+        (70, 110.0),  # H  < H0 (lower high, neckline = 110.5)
+        (85, 97.0),   # L2 > L1 + ATR (higher low, low = 96.5)
+        (97, 109.5),
+        (98, 112.0),  # fresh breakout close above 110.5
+    ])
+    df.attrs["ticker"] = "HLOW"
+    strat = ReversalBreakoutStrategy()
+    cfg = strat.prepare_config()
+
+    cand = strat.evaluate_entry(df, df["Date"].iloc[-1], cfg)
+    assert cand["date"] is not None
+    assert cand["pattern_type"] == "HIGHER_LOW"
+    # Stop MUST sit just below the new higher low (96.5), NOT below L1 (87.5)
+    assert 95.5 < cand["initial_stop"] < 96.5
+
+    # Reject same shape when prior trend is NOT a downtrend (no lower high before L1)
+    df_flat = _build_ohlcv_from_anchors([
+        (0, 85.0),
+        (55, 88.0),
+        (75, 88.0),
+        (90, 106.0),
+        (105, 88.5),
+        (117, 105.0),
+        (118, 108.5),
+    ])
+    df_flat.attrs["ticker"] = "FLAT"
+    assert strat.evaluate_entry(df_flat, df_flat["Date"].iloc[-1], cfg)["date"] is None
+
+    # Reject when L2 makes a LOWER low (> 1 ATR below L1)
+    df_ll = _build_ohlcv_from_anchors([
+        (0, 140.0),
+        (55, 130.0),
+        (75, 92.0),
+        (90, 110.0),
+        (105, 84.0),  # lower low
+        (117, 109.5),
+        (118, 112.0),
+    ])
+    df_ll.attrs["ticker"] = "LLOW"
+    assert strat.evaluate_entry(df_ll, df_ll["Date"].iloc[-1], cfg)["date"] is None
+
+
+def test_reversal_breakout_causality_and_trailing_stop_ratchet():
+    from strategies.reversal_breakout import ReversalBreakoutStrategy
+
+    df_base = _build_ohlcv_from_anchors([
+        (0, 140.0),
+        (55, 130.0),
+        (75, 90.0),
+        (90, 108.0),
+        (105, 90.5),
+        (117, 107.0),
+        (118, 110.5),
+    ])
+    df_base.attrs["ticker"] = "CAUS"
+
+    extra = _build_ohlcv_from_anchors([
+        (0, 110.5),
+        (10, 126.0),
+        (20, 115.0),  # new higher swing low (low = 114.5), confirmed at bar 118+25=143
+        (30, 132.0),
+    ]).iloc[1:].reset_index(drop=True)
+    extra["Date"] = pd.bdate_range(df_base["Date"].iloc[-1] + pd.tseries.offsets.BDay(1), periods=len(extra))
+    df_full = pd.concat([df_base, extra], ignore_index=True)
+    df_full.attrs["ticker"] = "CAUS"
+
+    strat = ReversalBreakoutStrategy()
+    cfg = strat.prepare_config()
+
+    pre_base = strat.precompute_history(df_base, df_base["Date"].iloc[-1], cfg)
+    pre_full = strat.precompute_history(df_full, df_full["Date"].iloc[-1], cfg)
+    assert pre_base is not None and pre_full is not None
+
+    # Signal at bar 118 must be identical regardless of future bars appended later.
+    sig_base = strat.evaluate_precomputed_entry(pre_base, 118, cfg)
+    sig_full = strat.evaluate_precomputed_entry(pre_full, 118, cfg)
+    assert sig_base is not None and sig_full is not None
+    assert sig_base["pattern_type"] == sig_full["pattern_type"] == "DOUBLE_BOTTOM"
+    assert sig_base["initial_stop"] == pytest.approx(sig_full["initial_stop"])
+
+    # Before the new swing low (bar 138) is confirmed (confirm_idx = 143), stop must NOT trail yet.
+    pos = {
+        "entry_date": df_full["Date"].iloc[118].strftime("%Y-%m-%d"),
+        "initial_stop": sig_full["initial_stop"],
+        "current_stop": sig_full["initial_stop"],
+    }
+    assert strat.update_trailing_stop(pos, df_full, df_full["Date"].iloc[142], cfg, precomputed=pre_full) is None
+
+    # Once confirmed at bar 143, trailing stop ratchets upward strictly below 114.5.
+    upd = strat.update_trailing_stop(pos, df_full, df_full["Date"].iloc[143], cfg, precomputed=pre_full)
+    assert upd is not None
+    assert pos["current_stop"] < upd["new_stop"] < 114.5
+

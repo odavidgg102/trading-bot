@@ -25,8 +25,7 @@ This project contains **two completely decoupled components** that communicate *
 └────────────────────────────────────────────────────────────────┘
 ```
 
-- Currently registered strategy (isolated `$100,000` account):
-  - **`dislocation_value`** (`Daily 1D`): **Quality Dislocation Value Strategy** (`data/accounts/dislocation_value/portfolio_state.json`) — broad point-in-time US universe, Piotroski F-Score `>= 7`, top-30% gross profitability (`GP/OA`), positive FCF, ROIC above sector median, `EV/EBIT` below own 5Y historical median and peers, bought during temporary price dislocations (`>= 15%` off 52-week high) with preference for broad-market/sector-wide selloffs, 15 equal-weight positions, and residual cash swept into `SPY` (or `CASH_SWEEP_TICKER`).
+- Currently registered strategies: **`reversal_breakout` (Daily `1D`, default)** — pure Dow-Theory Double Bottom & Downtrend Higher Low breakouts above prior swing high (`pivot_bars=5`, `1.0× ATR14` classification, `0.1× ATR14` stop buffer, 1% account risk per trade, higher-low trail).
 - The local React dashboard persists imported account snapshots in browser `localStorage` (`breakout_ledger_accounts_v2`) and starts empty until JSON account files are imported.
 
 ---
@@ -37,16 +36,16 @@ This project contains **two completely decoupled components** that communicate *
 | File | Role |
 |---|---|
 | `bot/portfolio_bot.py` | Main CLI entrypoint & $100,000 account engine (`run_all_strategies`, `run_single_strategy_session`, `step_portfolio_session`): enforces timeframe locks, handles notional/risk sizing, RTH execution, Israeli tax accounting, and non-liquidation historical replay (`--sim-start`/`--sim-end`, `close_positions_at_end=False`). |
-| `bot/strategies/__init__.py` | Strategy plugin registry (`STRATEGIES`, `get_strategy`, `get_all_strategies`, `list_strategies`), registering `dislocation_value` (`Daily 1D`). |
+| `bot/strategies/__init__.py` | Strategy plugin registry (`reversal_breakout` registered as default). |
 | `bot/strategies/base.py` | `BaseStrategy` abstract contract (including `rank_candidates`) & `BaseStrategyConfig`. |
+| `bot/strategies/reversal_breakout.py` | Daily `1D` causal Double Bottom & Downtrend Higher Low breakout strategy (1% risk/trade, stop below pattern low, higher-low trail). |
 | `bot/strategies/_common.py` | Shared causal vectorized technical helpers (`rolling_mean`, `rolling_median`, `shifted_ret`, `true_range`, `wilder_rsi`, `spy_sma_regime_ok`, `spy_return_at`, `relative_return_vs_qqq`, `is_above_sma`, `compute_conviction_allocation_pct`, `SINGLE_STOCK_LEVERAGED_ETFS`) and `NON_EQUITY_EXCLUSIONS`. |
 | `bot/strategies/_sec_fundamentals.py` | Keyless, polite rate-limited SEC EDGAR `companyfacts` XBRL engine building causal point-in-time TTM Income/FCF, Gross Profitability, Asset Growth, Operating Cash Accruals, Piotroski F-Score (9 signals), and 5Y FCF snapshots strictly indexed by SEC `filed` date (`filed <= session_date`). |
-| `bot/strategies/dislocation_value.py` | Daily (`1D`) five-step quality, valuation, and temporary price dislocation strategy (`dislocation_value`) across the broad point-in-time US universe. |
 | `bot/time_utils.py` | Shared timestamp normalization, Good Friday / holiday schedule checks, and OHLCV cleaning (`prepare_ohlcv_df`). |
 | `bot/scanner.py` | Market data & universe layer: live Finviz + official NASDAQ/NYSE validation, keyless point-in-time historical US & S&P 500 universes, and batch `yfinance` downloading/caching. |
 | `bot/israeli_tax.py` | Israeli capital gains tax engine (`IsraeliTaxLedger`, `compute_mozes_real_ils_gain_loss`, `FxRateProvider`): 25% statutory rate, Bank of Israel USD/ILS FX rates, *Mozes* FX neutralization, Section 92 netting, and carryforward. |
 | `bot/telegram_report.py` | Telegram message formatter (`format_report_text`), `matplotlib` equity/drawdown PNG generator (`SPY` & `QQQ` benchmarks), and alert senders. |
-| `bot/tests/test_trading_system.py` | Core `pytest` suite covering Israeli tax, real-market execution, historical universes, SEC EDGAR point-in-time causality & Piotroski F-Score, and `dislocation_value` tests. |
+| `bot/tests/test_trading_system.py` | Core `pytest` suite covering Israeli tax, real-market execution, historical universes, SEC EDGAR point-in-time causality & Piotroski F-Score, and strategy registry checks. |
 | `.github/workflows/run_strategies.yml` | Scheduled daily CI workflow (`30 23 * * *` `Asia/Jerusalem`). |
 
 ### Local Analytics Dashboard (React + TypeScript + Vite)

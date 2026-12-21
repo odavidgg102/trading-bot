@@ -1,9 +1,9 @@
 """
 Strategy Registry (Per-Timeframe, Separate Account)
 ===================================================
-Registers the active `BaseStrategy` implementation:
-  - `dislocation_value` (Daily 1D): Five-step quality, valuation, and temporary
-    price dislocation strategy across the broad point-in-time US stock universe.
+Registers active `BaseStrategy` implementations. Currently includes:
+- `reversal_breakout` (Daily 1D) — Double Bottom & Downtrend Higher Low breakouts
+  above prior swing high with stop below the low and 1% account risk per trade.
 
 Each strategy runs on its fixed native timeframe inside its isolated $100,000
 account (`data/accounts/<account_id>/portfolio_state.json`).
@@ -14,13 +14,13 @@ from __future__ import annotations
 import os
 
 from strategies.base import VALID_TIMEFRAMES, BaseStrategy, BaseStrategyConfig
-from strategies.dislocation_value import DislocationValueStrategy
+from strategies.reversal_breakout import ReversalBreakoutStrategy
 
 STRATEGIES: dict[str, type[BaseStrategy]] = {
-    DislocationValueStrategy.name: DislocationValueStrategy,
+    ReversalBreakoutStrategy.name: ReversalBreakoutStrategy,
 }
 
-DEFAULT_STRATEGY: str | None = DislocationValueStrategy.name
+DEFAULT_STRATEGY: str | None = ReversalBreakoutStrategy.name
 
 
 def register_strategy(strategy_cls: type[BaseStrategy], name: str | None = None) -> None:
