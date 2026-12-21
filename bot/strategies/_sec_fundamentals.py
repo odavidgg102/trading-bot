@@ -112,6 +112,12 @@ INSTANT_TAG_GROUPS: dict[str, tuple[tuple[str, str], ...]] = {
     "assets": (
         ("us-gaap", "Assets"),
     ),
+    "current_assets": (
+        ("us-gaap", "AssetsCurrent"),
+    ),
+    "current_liabilities": (
+        ("us-gaap", "LiabilitiesCurrent"),
+    ),
     "equity": (
         ("us-gaap", "StockholdersEquity"),
         ("us-gaap", "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest"),
@@ -624,6 +630,8 @@ def _snapshot_as_of(raw_series: dict[str, Any], filed_cutoff: int) -> dict[str, 
     lt_total_l = _dedup_instant_as_of(inst.get("lt_debt_total", []), filed_cutoff)
     st_debt_l = _dedup_instant_as_of(inst.get("st_debt", []), filed_cutoff)
     assets_l = _dedup_instant_as_of(inst.get("assets", []), filed_cutoff)
+    cur_assets_l = _dedup_instant_as_of(inst.get("current_assets", []), filed_cutoff)
+    cur_liab_l = _dedup_instant_as_of(inst.get("current_liabilities", []), filed_cutoff)
     eq_l = _dedup_instant_as_of(inst.get("equity", []), filed_cutoff)
     sh_inst_l = _dedup_instant_as_of(inst.get("shares_inst", []), filed_cutoff)
 
@@ -668,12 +676,60 @@ def _snapshot_as_of(raw_series: dict[str, Any], filed_cutoff: int) -> dict[str, 
     if assets_raw is None:
         assets_raw = _latest_instant_near(assets_l, bs_end)
     total_assets = float(assets_raw) if assets_raw is not None and np.isfinite(assets_raw) and assets_raw > 0 else float("nan")
+    prev_bs_end: int | None = None
+    prev_total_assets = float("nan")
+    prev2_total_assets = float("nan")
     asset_growth_yoy = float("nan")
     if np.isfinite(total_assets) and assets_l:
         for ed_a, val_a in assets_l:
             if 300 <= (bs_end - ed_a) <= 430 and np.isfinite(val_a) and val_a > 0:
-                asset_growth_yoy = float((total_assets / float(val_a)) - 1.0)
+                prev_bs_end = int(ed_a)
+                prev_total_assets = float(val_a)
+                asset_growth_yoy = float((total_assets / prev_total_assets) - 1.0)
                 break
+        if prev_bs_end is not None:
+            for ed_a2, val_a2 in assets_l:
+                if 300 <= (prev_bs_end - ed_a2) <= 430 and np.isfinite(val_a2) and val_a2 > 0:
+                    prev2_total_assets = float(val_a2)
+                    break
+
+    def _lt_debt_on_date(target_ed: int) -> float:
+        nc = _inst_on_date(lt_noncur_l, target_ed)
+        cur = _inst_on_date(lt_cur_l, target_ed)
+        tot = _inst_on_date(lt_total_l, target_ed)
+        if nc is not None:
+            return max(0.0, nc) + (max(0.0, cur) if cur is not None else 0.0)
+        if tot is not None:
+            return max(0.0, tot)
+        if cur is not None:
+            return max(0.0, cur)
+        return 0.0
+
+    lt_debt_val = _lt_debt_on_date(bs_end)
+    lt_debt_to_assets = (
+        float(lt_debt_val / total_assets)
+        if np.isfinite(total_assets) and total_assets > 0
+        else float("nan")
+    )
+    prev_lt_debt_to_assets = float("nan")
+    if prev_bs_end is not None and np.isfinite(prev_total_assets) and prev_total_assets > 0:
+        prev_lt_debt_to_assets = float(_lt_debt_on_date(prev_bs_end) / prev_total_assets)
+
+    cur_assets_raw = _inst_on_date(cur_assets_l, bs_end)
+    cur_liab_raw = _inst_on_date(cur_liab_l, bs_end)
+    current_assets = float(cur_assets_raw) if cur_assets_raw is not None and np.isfinite(cur_assets_raw) and cur_assets_raw >= 0 else float("nan")
+    current_liabilities = float(cur_liab_raw) if cur_liab_raw is not None and np.isfinite(cur_liab_raw) and cur_liab_raw > 0 else float("nan")
+    current_ratio = (
+        float(current_assets / current_liabilities)
+        if np.isfinite(current_assets) and np.isfinite(current_liabilities) and current_liabilities > 0
+        else float("nan")
+    )
+    prev_current_ratio = float("nan")
+    if prev_bs_end is not None:
+        pca_raw = _inst_on_date(cur_assets_l, prev_bs_end)
+        pcl_raw = _inst_on_date(cur_liab_l, prev_bs_end)
+        if pca_raw is not None and pcl_raw is not None and np.isfinite(pca_raw) and pca_raw >= 0 and np.isfinite(pcl_raw) and pcl_raw > 0:
+            prev_current_ratio = float(pca_raw / pcl_raw)
 
     sh_dur_p = _dedup_duration_as_of(dur.get("diluted_shares_dur", []), filed_cutoff)
     diluted_shares = float("nan")
@@ -737,13 +793,24 @@ def _snapshot_as_of(raw_series: dict[str, Any], filed_cutoff: int) -> dict[str, 
     ni_p = _dedup_duration_as_of(dur.get("net_income", []), filed_cutoff)
     ni_res = _compute_ttm_and_prior(ni_p)
     ttm_ni = float(ni_res[0]) if ni_res is not None and np.isfinite(ni_res[0]) else float("nan")
+    prev_ni = float(ni_res[1]) if ni_res is not None and np.isfinite(ni_res[1]) else float("nan")
 
     gp_val = float("nan")
+    prev_gp_val = float("nan")
     if gp_res is not None and np.isfinite(gp_res[0]) and abs(gp_res[2] - rev_end) <= 45:
         gp_val = float(gp_res[0])
+        if np.isfinite(gp_res[1]):
+            prev_gp_val = float(gp_res[1])
     elif cor_res is not None and np.isfinite(cor_res[0]) and abs(cor_res[2] - rev_end) <= 45:
         gp_val = float(ttm_rev - cor_res[0])
+        if np.isfinite(prev_rev) and np.isfinite(cor_res[1]):
+            prev_gp_val = float(prev_rev - cor_res[1])
     gross_margin = float(gp_val / ttm_rev) if np.isfinite(gp_val) else float("nan")
+    prev_gross_margin = (
+        float(prev_gp_val / prev_rev)
+        if np.isfinite(prev_gp_val) and np.isfinite(prev_rev) and prev_rev > 0
+        else float("nan")
+    )
     gross_profitability = (
         float(gp_val / total_assets)
         if np.isfinite(gp_val) and np.isfinite(total_assets) and total_assets > 0
@@ -754,6 +821,54 @@ def _snapshot_as_of(raw_series: dict[str, Any], filed_cutoff: int) -> dict[str, 
         if np.isfinite(ttm_ocf) and np.isfinite(ttm_ni) and np.isfinite(total_assets) and total_assets > 0
         else float("nan")
     )
+
+    # Consistent apples-to-apples asset base for YoY ROA & Asset Turnover (Piotroski 2000)
+    use_beg_assets = np.isfinite(prev_total_assets) and prev_total_assets > 0 and np.isfinite(prev2_total_assets) and prev2_total_assets > 0
+    roa_denom = prev_total_assets if use_beg_assets else total_assets
+    prev_roa_denom = prev2_total_assets if use_beg_assets else prev_total_assets
+    roa = (
+        float(ttm_ni / roa_denom)
+        if np.isfinite(ttm_ni) and np.isfinite(roa_denom) and roa_denom > 0
+        else float("nan")
+    )
+    prev_roa = (
+        float(prev_ni / prev_roa_denom)
+        if np.isfinite(prev_ni) and np.isfinite(prev_roa_denom) and prev_roa_denom > 0
+        else float("nan")
+    )
+    asset_turnover = (
+        float(ttm_rev / roa_denom)
+        if np.isfinite(ttm_rev) and np.isfinite(roa_denom) and roa_denom > 0
+        else float("nan")
+    )
+    prev_asset_turnover = (
+        float(prev_rev / prev_roa_denom)
+        if np.isfinite(prev_rev) and np.isfinite(prev_roa_denom) and prev_roa_denom > 0
+        else float("nan")
+    )
+
+    # Exact causal Piotroski (2000) F-Score (9 binary signals; only evaluate available signals)
+    piotroski_score = 0
+    piotroski_available = 0
+    for cond in (
+        (roa > 0.0) if np.isfinite(roa) else None,                                                      # F1: ROA > 0
+        (ttm_ocf > 0.0) if np.isfinite(ttm_ocf) else None,                                              # F2: CFO > 0
+        (roa > prev_roa) if (np.isfinite(roa) and np.isfinite(prev_roa)) else None,                     # F3: dROA > 0
+        (ttm_ocf > ttm_ni) if (np.isfinite(ttm_ocf) and np.isfinite(ttm_ni)) else None,                 # F4: Accruals (CFO > NI)
+        (lt_debt_to_assets <= prev_lt_debt_to_assets)
+        if (np.isfinite(lt_debt_to_assets) and np.isfinite(prev_lt_debt_to_assets)) else None,          # F5: dLeverage <= 0
+        (current_ratio > prev_current_ratio)
+        if (np.isfinite(current_ratio) and np.isfinite(prev_current_ratio)) else None,                  # F6: dLiquidity > 0
+        (share_dilution_yoy <= 0.0) if np.isfinite(share_dilution_yoy) else None,                       # F7: No equity dilution
+        (gross_margin > prev_gross_margin)
+        if (np.isfinite(gross_margin) and np.isfinite(prev_gross_margin)) else None,                    # F8: dGrossMargin > 0
+        (asset_turnover > prev_asset_turnover)
+        if (np.isfinite(asset_turnover) and np.isfinite(prev_asset_turnover)) else None,                # F9: dAssetTurnover > 0
+    ):
+        if cond is not None:
+            piotroski_available += 1
+            if cond:
+                piotroski_score += 1
 
     op_income_growth = (
         (ttm_op / prev_op) - 1.0
@@ -849,16 +964,20 @@ def _snapshot_as_of(raw_series: dict[str, Any], filed_cutoff: int) -> dict[str, 
         "filed_d": float(filed_cutoff),
         "period_end_d": float(rev_end),
         "ttm_revenue": float(ttm_rev),
+        "prev_ttm_revenue": float(prev_rev),
         "rev_growth": float(rev_growth),
         "ttm_gross_profit": float(gp_val),
         "gross_margin": float(gross_margin),
+        "prev_gross_margin": float(prev_gross_margin),
         "gross_profitability": float(gross_profitability),
         "ttm_op_income": float(ttm_op),
+        "prev_ttm_op_income": float(prev_op),
         "op_margin": float(op_margin),
         "prev_op_margin": float(prev_op_margin),
         "op_income_growth": float(op_income_growth),
         "scalable": float(scalable),
         "ttm_net_income": float(ttm_ni),
+        "prev_ttm_net_income": float(prev_ni),
         "ttm_ocf": float(ttm_ocf),
         "ttm_fcf": float(ttm_fcf),
         "prev_ttm_fcf": float(prev_ttm_fcf),
@@ -871,7 +990,20 @@ def _snapshot_as_of(raw_series: dict[str, Any], filed_cutoff: int) -> dict[str, 
         "consec_pos_fcf_years": float(consec_pos_fcf_years),
         "annual_history_years": float(len(ocf_annual)),
         "total_assets": float(total_assets),
+        "prev_total_assets": float(prev_total_assets),
         "asset_growth_yoy": float(asset_growth_yoy),
+        "current_assets": float(current_assets),
+        "current_liabilities": float(current_liabilities),
+        "current_ratio": float(current_ratio),
+        "prev_current_ratio": float(prev_current_ratio),
+        "lt_debt_to_assets": float(lt_debt_to_assets),
+        "prev_lt_debt_to_assets": float(prev_lt_debt_to_assets),
+        "roa": float(roa),
+        "prev_roa": float(prev_roa),
+        "asset_turnover": float(asset_turnover),
+        "prev_asset_turnover": float(prev_asset_turnover),
+        "piotroski_score": float(piotroski_score),
+        "piotroski_available": float(piotroski_available),
         "total_cash": float(total_cash),
         "total_debt": float(debt_val),
         "equity": float(eq_val),
@@ -933,6 +1065,9 @@ class FundamentalTimeline:
                 int(snap["consec_pos_fcf_years"]),
                 round(snap["gross_margin"], 4) if np.isfinite(snap["gross_margin"]) else None,
                 round(snap["cash_conversion"], 4) if np.isfinite(snap["cash_conversion"]) else None,
+                round(snap["current_ratio"], 4) if np.isfinite(snap["current_ratio"]) else None,
+                int(snap.get("piotroski_score", 0.0)),
+                int(snap.get("piotroski_available", 0.0)),
                 int(snap.get("has_capex_data", 1.0)),
             )
             if sig != last_sig:
@@ -955,16 +1090,20 @@ class FundamentalTimeline:
                 "filed_d": float(fd),
                 "period_end_d": float(rec.get("period_end_d", fd)),
                 "ttm_revenue": float(rec.get("ttm_revenue", 1_000_000_000.0)),
+                "prev_ttm_revenue": float(rec.get("prev_ttm_revenue", float("nan"))),
                 "rev_growth": float(rec.get("rev_growth", 0.20)),
                 "ttm_gross_profit": float(rec.get("ttm_gross_profit", float("nan"))),
                 "gross_margin": float(rec.get("gross_margin", float("nan"))),
+                "prev_gross_margin": float(rec.get("prev_gross_margin", float("nan"))),
                 "gross_profitability": float(rec.get("gross_profitability", float("nan"))),
                 "ttm_op_income": float(rec.get("ttm_op_income", 250_000_000.0)),
+                "prev_ttm_op_income": float(rec.get("prev_ttm_op_income", float("nan"))),
                 "op_margin": float(rec.get("op_margin", 0.25)),
                 "prev_op_margin": float(rec.get("prev_op_margin", float("nan"))),
                 "op_income_growth": float(rec.get("op_income_growth", float("nan"))),
                 "scalable": float(rec.get("scalable", 1.0)),
                 "ttm_net_income": float(rec.get("ttm_net_income", float("nan"))),
+                "prev_ttm_net_income": float(rec.get("prev_ttm_net_income", float("nan"))),
                 "ttm_ocf": float(rec.get("ttm_ocf", float("nan"))),
                 "ttm_fcf": float(rec.get("ttm_fcf", 200_000_000.0)),
                 "prev_ttm_fcf": float(rec.get("prev_ttm_fcf", float("nan"))),
@@ -977,7 +1116,20 @@ class FundamentalTimeline:
                 "consec_pos_fcf_years": float(rec.get("consec_pos_fcf_years", 10.0)),
                 "annual_history_years": float(rec.get("annual_history_years", 10.0)),
                 "total_assets": float(rec.get("total_assets", float("nan"))),
+                "prev_total_assets": float(rec.get("prev_total_assets", float("nan"))),
                 "asset_growth_yoy": float(rec.get("asset_growth_yoy", float("nan"))),
+                "current_assets": float(rec.get("current_assets", float("nan"))),
+                "current_liabilities": float(rec.get("current_liabilities", float("nan"))),
+                "current_ratio": float(rec.get("current_ratio", float("nan"))),
+                "prev_current_ratio": float(rec.get("prev_current_ratio", float("nan"))),
+                "lt_debt_to_assets": float(rec.get("lt_debt_to_assets", float("nan"))),
+                "prev_lt_debt_to_assets": float(rec.get("prev_lt_debt_to_assets", float("nan"))),
+                "roa": float(rec.get("roa", float("nan"))),
+                "prev_roa": float(rec.get("prev_roa", float("nan"))),
+                "asset_turnover": float(rec.get("asset_turnover", float("nan"))),
+                "prev_asset_turnover": float(rec.get("prev_asset_turnover", float("nan"))),
+                "piotroski_score": float(rec.get("piotroski_score", float("nan"))),
+                "piotroski_available": float(rec.get("piotroski_available", 9.0 if "piotroski_score" in rec else 0.0)),
                 "total_cash": float(rec.get("total_cash", 500_000_000.0)),
                 "total_debt": float(rec.get("total_debt", 100_000_000.0)),
                 "equity": float(rec.get("equity", 800_000_000.0)),
@@ -1006,7 +1158,7 @@ def get_fundamental_timeline(ticker: str) -> FundamentalTimeline | None:
         return None
 
     cache_path = (
-        os.path.join(_cache_dir(), f"tl_{cik}_v1.pkl")
+        os.path.join(_cache_dir(), f"tl_{cik}_v2.pkl")
         if _use_disk_cache()
         else ""
     )

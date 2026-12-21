@@ -3,9 +3,9 @@ Unit tests verifying:
 1. Israeli Capital Gains Tax Engine (Mozes FX neutralization + Section 92 carryforward).
 2. Real-market order sizing, commissions, slippage, halt skips, and gap-down stops.
 3. Strict fail-loudly live Finviz handling & keyless point-in-time historical universes.
-4. Pure Asset Profitability Strategy (`profitability`, Daily 1D):
-   Novy-Marx Gross Profitability (GP/Assets) and BGLN Cash Operating
-   Profitability (OCF/Assets).
+4. Quality Dislocation Value Strategy (`dislocation_value`, Daily 1D):
+   Broad US universe, causal Piotroski F-Score, top-30% gross profitability,
+   sector-relative ROIC & valuation, historical EV/EBIT, and dislocation ranking.
 """
 
 from __future__ import annotations
@@ -464,17 +464,17 @@ def test_close_all_positions_at_test_period_end():
 
 
 def test_built_in_strategies_registry_and_single_timeframe_enforcement():
-    assert DEFAULT_STRATEGY == "profitability"
-    assert list_strategies() == ["profitability"]
-    assert [s.name for s in get_all_strategies("daily")] == ["profitability"]
+    assert DEFAULT_STRATEGY == "dislocation_value"
+    assert list_strategies() == ["dislocation_value"]
+    assert [s.name for s in get_all_strategies("daily")] == ["dislocation_value"]
     assert get_all_strategies("weekly") == []
 
     strat = get_strategy()
-    assert strat.name == "profitability"
-    assert get_strategy("profitability").name == "profitability"
+    assert strat.name == "dislocation_value"
+    assert get_strategy("dislocation_value").name == "dislocation_value"
 
     with pytest.raises(ValueError, match="locked to timeframe 'daily'"):
-        get_strategy("profitability").prepare_config("weekly")
+        get_strategy("dislocation_value").prepare_config("weekly")
 
     class _InvalidTfStrategy(BaseStrategy):
         name = "bad_tf"
@@ -1644,81 +1644,256 @@ def test_sec_assets_asset_growth_gross_profitability_and_accruals():
     assert snap["cash_accruals_ratio"] == pytest.approx(0.10, rel=1e-4)
 
 
-def test_profitability_gates_ranking_and_tax_deferred_exits():
-    from strategies.profitability import (
-        compute_profitability_scores,
-        score_profitability,
-    )
+def test_sec_piotroski_f_score_is_exact_and_causal():
+    from strategies._sec_fundamentals import FundamentalTimeline, _extract_raw_fact_series
+    from time_utils import to_day_i64
 
-    strat = get_strategy("profitability")
+    companyfacts = {
+        "facts": {
+            "us-gaap": {
+                "Revenues": {
+                    "units": {
+                        "USD": [
+                            {"form": "10-K", "start": "2022-01-01", "end": "2022-12-31", "filed": "2023-02-15", "val": 900.0},
+                            {"form": "10-K", "start": "2023-01-01", "end": "2023-12-31", "filed": "2024-02-15", "val": 1_000.0},
+                            {"form": "10-K", "start": "2024-01-01", "end": "2024-12-31", "filed": "2025-02-15", "val": 1_200.0},
+                        ]
+                    }
+                },
+                "GrossProfit": {
+                    "units": {
+                        "USD": [
+                            {"form": "10-K", "start": "2023-01-01", "end": "2023-12-31", "filed": "2024-02-15", "val": 500.0},  # 50.0%
+                            {"form": "10-K", "start": "2024-01-01", "end": "2024-12-31", "filed": "2025-02-15", "val": 660.0},  # 55.0% (+)
+                        ]
+                    }
+                },
+                "OperatingIncomeLoss": {
+                    "units": {
+                        "USD": [
+                            {"form": "10-K", "start": "2023-01-01", "end": "2023-12-31", "filed": "2024-02-15", "val": 180.0},
+                            {"form": "10-K", "start": "2024-01-01", "end": "2024-12-31", "filed": "2025-02-15", "val": 240.0},
+                        ]
+                    }
+                },
+                "NetIncomeLoss": {
+                    "units": {
+                        "USD": [
+                            {"form": "10-K", "start": "2023-01-01", "end": "2023-12-31", "filed": "2024-02-15", "val": 100.0},  # ROA = 100/950 = 10.5%
+                            {"form": "10-K", "start": "2024-01-01", "end": "2024-12-31", "filed": "2025-02-15", "val": 150.0},  # ROA = 150/1000 = 15.0% (+)
+                        ]
+                    }
+                },
+                "NetCashProvidedByUsedInOperatingActivities": {
+                    "units": {
+                        "USD": [
+                            {"form": "10-K", "start": "2023-01-01", "end": "2023-12-31", "filed": "2024-02-15", "val": 140.0},
+                            {"form": "10-K", "start": "2024-01-01", "end": "2024-12-31", "filed": "2025-02-15", "val": 220.0},  # CFO>0 (+), CFO>NI (+)
+                        ]
+                    }
+                },
+                "PaymentsToAcquirePropertyPlantAndEquipment": {
+                    "units": {
+                        "USD": [
+                            {"form": "10-K", "start": "2023-01-01", "end": "2023-12-31", "filed": "2024-02-15", "val": 40.0},
+                            {"form": "10-K", "start": "2024-01-01", "end": "2024-12-31", "filed": "2025-02-15", "val": 50.0},
+                        ]
+                    }
+                },
+                "WeightedAverageNumberOfDilutedSharesOutstanding": {
+                    "units": {
+                        "shares": [
+                            {"form": "10-K", "start": "2023-01-01", "end": "2023-12-31", "filed": "2024-02-15", "val": 100.0},
+                            {"form": "10-K", "start": "2024-01-01", "end": "2024-12-31", "filed": "2025-02-15", "val": 98.0},  # buyback (+)
+                        ]
+                    }
+                },
+                "CashAndCashEquivalentsAtCarryingValue": {
+                    "units": {
+                        "USD": [
+                            {"form": "10-K", "end": "2022-12-31", "filed": "2023-02-15", "val": 80.0},
+                            {"form": "10-K", "end": "2023-12-31", "filed": "2024-02-15", "val": 100.0},
+                            {"form": "10-K", "end": "2024-12-31", "filed": "2025-02-15", "val": 180.0},
+                        ]
+                    }
+                },
+                "LongTermDebtNoncurrent": {
+                    "units": {
+                        "USD": [
+                            {"form": "10-K", "end": "2023-12-31", "filed": "2024-02-15", "val": 200.0},  # 20%
+                            {"form": "10-K", "end": "2024-12-31", "filed": "2025-02-15", "val": 150.0},  # 13.6% (dLev <= 0 +)
+                        ]
+                    }
+                },
+                "Assets": {
+                    "units": {
+                        "USD": [
+                            {"form": "10-K", "end": "2022-12-31", "filed": "2023-02-15", "val": 950.0},
+                            {"form": "10-K", "end": "2023-12-31", "filed": "2024-02-15", "val": 1_000.0},
+                            {"form": "10-K", "end": "2024-12-31", "filed": "2025-02-15", "val": 1_100.0},
+                        ]
+                    }
+                },
+                "AssetsCurrent": {
+                    "units": {
+                        "USD": [
+                            {"form": "10-K", "end": "2023-12-31", "filed": "2024-02-15", "val": 300.0},  # CR = 1.5
+                            {"form": "10-K", "end": "2024-12-31", "filed": "2025-02-15", "val": 400.0},  # CR = 2.0 (+)
+                        ]
+                    }
+                },
+                "LiabilitiesCurrent": {
+                    "units": {
+                        "USD": [
+                            {"form": "10-K", "end": "2023-12-31", "filed": "2024-02-15", "val": 200.0},
+                            {"form": "10-K", "end": "2024-12-31", "filed": "2025-02-15", "val": 200.0},
+                        ]
+                    }
+                },
+                "StockholdersEquity": {
+                    "units": {
+                        "USD": [
+                            {"form": "10-K", "end": "2022-12-31", "filed": "2023-02-15", "val": 500.0},
+                            {"form": "10-K", "end": "2023-12-31", "filed": "2024-02-15", "val": 600.0},
+                            {"form": "10-K", "end": "2024-12-31", "filed": "2025-02-15", "val": 750.0},
+                        ]
+                    }
+                },
+            }
+        }
+    }
+    tl = FundamentalTimeline.from_raw_series(_extract_raw_fact_series(companyfacts))
+    assert tl is not None
+
+    # Before FY2024 filing, only FY2023 is visible (zero lookahead)
+    snap_2024 = tl.as_of(to_day_i64(pd.Timestamp("2025-02-01")))
+    assert snap_2024 is not None
+    assert snap_2024["ttm_revenue"] == pytest.approx(1_000.0)
+    assert snap_2024["piotroski_available"] < 9.0
+
+    # After FY2024 filing, all 9 Piotroski signals pass: ROA+, CFO+, dROA+, Accruals+, dLev<=0, dCR+, no dilution, dGM+, dAT+
+    snap_2025 = tl.as_of(to_day_i64(pd.Timestamp("2025-03-01")))
+    assert snap_2025 is not None
+    assert snap_2025["piotroski_available"] == pytest.approx(9.0)
+    assert snap_2025["piotroski_score"] == pytest.approx(9.0)
+    assert snap_2025["current_ratio"] == pytest.approx(2.0)
+    assert snap_2025["prev_current_ratio"] == pytest.approx(1.5)
+
+
+def test_dislocation_value_five_steps_and_lifecycle():
+    from strategies.dislocation_value import (
+        compute_dislocation_context,
+        compute_historical_ev_ebit_median,
+        evaluate_fundamentals,
+        screen_and_rank_opportunities,
+    )
+    from strategies._sec_fundamentals import FundamentalTimeline
+    from time_utils import to_day_i64
+
+    strat = get_strategy("dislocation_value")
     cfg = strat.prepare_config()
-    assert strat.universe_scope == "sp500"
+    assert strat.universe_scope == "all"
     assert strat.max_positions(cfg) == 15
-    assert strat.max_total_exposure(cfg) == pytest.approx(1.0)
     assert strat.max_position_weight(cfg) == pytest.approx(1.0 / 15.0)
     assert strat.cash_sweep_ticker(cfg) == "SPY"
     assert strat.initial_stop_price({"initial_stop": 0.0}) == 0.0
+    assert "SPY" in strat.extra_reference_tickers(cfg)
+    assert "XLK" in strat.extra_reference_tickers(cfg)
 
     rec = {
         "filed": "2024-02-15",
         "ttm_revenue": 10e9,
         "ttm_gross_profit": 6e9,
         "ttm_op_income": 3e9,
-        "ttm_ocf": 3.5e9,
-        "ttm_fcf": -0.5e9,  # Heavy growth CapEx must NOT disqualify OCF-based profitability
+        "op_margin": 0.30,
+        "prev_op_margin": 0.29,
+        "op_income_growth": 0.12,
+        "rev_growth": 0.08,
+        "ttm_ocf": 3.2e9,
+        "ttm_fcf": 2.4e9,
+        "has_capex_data": 1.0,
         "total_assets": 10e9,
-        "total_cash": 2e9,  # Operating Assets = $8B (cash earns interest, not GP/OCF)
-        "asset_growth_yoy": 0.40,  # Rapid organic expansion must NOT disqualify
-        "has_capex_data": 0.0,
+        "total_cash": 2e9,
+        "total_debt": 1e9,
+        "equity": 6e9,
+        "roic": 0.28,
+        "share_dilution_yoy": -0.02,
+        "piotroski_score": 8.0,
+        "piotroski_available": 9.0,
         "sec_sector_flag": 0.0,
-        "rev_growth": 0.25,
-        "op_income_growth": 0.30,
     }
-    ok = score_profitability(rec, sector="Technology")
+    ok = evaluate_fundamentals(rec, sector="Technology", cfg=cfg)
     assert ok["qualified"] is True
     assert ok["operating_assets"] == pytest.approx(8e9)
     assert ok["gross_profitability"] == pytest.approx(6.0 / 8.0)
-    assert ok["cash_profitability"] == pytest.approx(3.5 / 8.0)
 
-    # Misaligned cash >= total_assets is guarded by 10% floor
-    guarded = score_profitability(dict(rec, total_cash=11e9), sector="Technology")
-    assert guarded["operating_assets"] == pytest.approx(1e9)
-
-    # Excluded sectors and minimal accounting sign gates
+    # Step 2 & Step 4 gates
     for bad_sec in ("Financials", "Real Estate", "Utilities"):
-        assert score_profitability(rec, bad_sec)["exit_reason"] == "PROF_EXCLUDED_SECTOR"
-    assert score_profitability(dict(rec, sec_sector_flag=2.0), "")["exit_reason"] == "PROF_EXCLUDED_SECTOR"
-    assert score_profitability(dict(rec, ttm_revenue=0.0), "Technology")["exit_reason"] == "PROF_NON_POSITIVE_REVENUE"
-    assert score_profitability(dict(rec, ttm_gross_profit=0.0), "Technology")["exit_reason"] == "PROF_NON_POSITIVE_GROSS_PROFIT"
-    assert score_profitability(dict(rec, ttm_ocf=0.0), "Technology")["exit_reason"] == "PROF_NON_POSITIVE_OCF"
-    assert score_profitability(dict(rec, total_assets=0.0), "Technology")["exit_reason"] == "PROF_MISSING_ASSETS"
+        assert evaluate_fundamentals(rec, bad_sec, cfg=cfg)["exit_reason"] == "DV_EXCLUDED_SECTOR"
+    assert evaluate_fundamentals(dict(rec, piotroski_score=6.0), "Technology", cfg=cfg)["exit_reason"].startswith("DV_LOW_PIOTROSKI")
+    assert evaluate_fundamentals(dict(rec, ttm_fcf=-1e6), "Technology", cfg=cfg)["exit_reason"] == "DV_NON_POSITIVE_FCF"
+    assert evaluate_fundamentals(dict(rec, has_capex_data=0.0), "Technology", cfg=cfg)["exit_reason"] == "DV_MISSING_CAPEX"
+    assert evaluate_fundamentals(dict(rec, rev_growth=-0.12), "Technology", cfg=cfg)["qualified"] is False
+    assert evaluate_fundamentals(dict(rec, prev_op_margin=0.35), "Technology", cfg=cfg)["qualified"] is False
+    assert evaluate_fundamentals(dict(rec, equity=-1e6), "Technology", cfg=cfg)["qualified"] is False
+    assert evaluate_fundamentals(dict(rec, share_dilution_yoy=0.10), "Technology", cfg=cfg)["qualified"] is False
+    assert evaluate_fundamentals(dict(rec, total_debt=25e9), "Technology", cfg=cfg)["qualified"] is False
 
-    # Cross-sectional equal-weight percentile rank (50% GP/OA + 50% OCF/OA, global fallback when <5 peers)
-    ranked = compute_profitability_scores([
-        {"ticker": "WEAK", "sector": "Technology", "gross_profitability": 0.20, "cash_profitability": 0.08},
-        {"ticker": "MID", "sector": "Technology", "gross_profitability": 0.45, "cash_profitability": 0.20},
-        {"ticker": "BEST", "sector": "Technology", "gross_profitability": 0.70, "cash_profitability": 0.35},
+    # Step 3 causal historical EV/EBIT median with split alignment
+    hist_dates = pd.bdate_range("2020-01-02", "2024-03-01")
+    hist_days = np.array([to_day_i64(d) for d in hist_dates], dtype=np.int64)
+    hist_closes = np.full(len(hist_days), 50.0, dtype=float)  # Post-2:1 split price
+    tl = FundamentalTimeline.from_synthetic_records([
+        {"filed": "2020-05-01", "period_end_d": to_day_i64(pd.Timestamp("2020-03-31")), "ttm_op_income": 1e9, "diluted_shares": 100e6, "total_debt": 0.0, "total_cash": 0.0},
+        {"filed": "2021-05-01", "period_end_d": to_day_i64(pd.Timestamp("2021-03-31")), "ttm_op_income": 1e9, "diluted_shares": 200e6, "total_debt": 0.0, "total_cash": 0.0},
+        {"filed": "2022-05-01", "period_end_d": to_day_i64(pd.Timestamp("2022-03-31")), "ttm_op_income": 1e9, "diluted_shares": 200e6, "total_debt": 0.0, "total_cash": 0.0},
+        {"filed": "2023-05-01", "period_end_d": to_day_i64(pd.Timestamp("2023-03-31")), "ttm_op_income": 1e9, "diluted_shares": 200e6, "total_debt": 0.0, "total_cash": 0.0},
+        # Current filing (must be excluded from its own historical baseline)
+        {"filed": "2024-02-15", "period_end_d": to_day_i64(pd.Timestamp("2023-12-31")), "ttm_op_income": 1e9, "diluted_shares": 200e6, "total_debt": 0.0, "total_cash": 0.0},
     ])
-    assert [c["ticker"] for c in ranked] == ["BEST", "MID", "WEAK"]
-    assert ranked[0]["conviction"] == pytest.approx(100.0)
-    assert ranked[1]["conviction"] == pytest.approx(50.0)
-    assert ranked[2]["conviction"] == pytest.approx(0.0)
+    split_day = to_day_i64(pd.Timestamp("2020-08-31"))
+    hist_med, obs_cnt = compute_historical_ev_ebit_median(
+        timeline=tl,
+        dates_d=hist_days,
+        closes=hist_closes,
+        split_events=[(split_day, 2.0)],
+        current_filed_d=to_day_i64(pd.Timestamp("2024-02-15")),
+    )
+    assert obs_cnt == 4
+    assert hist_med == pytest.approx(10.0)  # $50 * 200M / $1B = 10x across all 4 prior filings
 
-    # Industry adjustment (Novy-Marx 2013 Sec. 3.3): removes sector baseline asset-intensity bias
-    retail_peers = [
-        {"ticker": f"R{i}", "sector": "Retail", "gross_profitability": 0.80, "cash_profitability": 0.40}
-        for i in range(5)
-    ] + [{"ticker": "R_AVG", "sector": "Retail", "gross_profitability": 0.82, "cash_profitability": 0.41}]
-    tech_peers = [
-        {"ticker": f"T{i}", "sector": "Technology", "gross_profitability": 0.30, "cash_profitability": 0.20}
-        for i in range(5)
-    ] + [{"ticker": "T_LEAD", "sector": "Technology", "gross_profitability": 0.65, "cash_profitability": 0.45}]
-    ind_ranked = compute_profitability_scores(retail_peers + tech_peers)
-    assert ind_ranked[0]["ticker"] == "T_LEAD"
-    assert ind_ranked[0]["sector_adj_gp"] == pytest.approx(0.35)
-    assert ind_ranked[0]["sector_adj_ocf"] == pytest.approx(0.25)
+    # Step 4 external-drive preference: broad-market/sector selloff beats idiosyncratic drop
+    broad_ctx = compute_dislocation_context(stock_dd_52w=-0.25, spy_dd_52w=-0.20, sector_dd_52w=-0.22)
+    idio_ctx = compute_dislocation_context(stock_dd_52w=-0.25, spy_dd_52w=-0.01, sector_dd_52w=-0.02)
+    assert broad_ctx["dislocation_type"] == "broad_market"
+    assert idio_ctx["dislocation_type"] == "idiosyncratic"
+    assert broad_ctx["external_drive_ratio"] > idio_ctx["external_drive_ratio"]
 
-    # Exit & hold rules: no arbitrary concentration trim, tax-deferred hold
+    # Step 2/3/4/5 cross-sectional screen & composite rank (10 peers -> top 30% GP keeps ranks >= 70%)
+    universe = [
+        {"ticker": f"LOW{i}", "sector": "Technology", "gross_profitability": 0.15 + i * 0.04, "roic": 0.12 + i * 0.01,
+         "ev_to_ebit": 18.0, "hist_ev_ebit_median": 17.0, "fcf_yield": 0.04, "drawdown_52w": -0.20,
+         "piotroski_score": 7, "external_drive_ratio": 0.5, "dollar_volume": 10e6}
+        for i in range(7)
+    ] + [
+        # Top 3 GP, all above sector median ROIC, cheaper than own history & peers, dislocated
+        {"ticker": "IDIO_DIP", "sector": "Technology", "gross_profitability": 0.80, "roic": 0.30,
+         "ev_to_ebit": 10.0, "hist_ev_ebit_median": 16.0, "fcf_yield": 0.08, "drawdown_52w": -0.25,
+         "piotroski_score": 8, "external_drive_ratio": 0.10, "dollar_volume": 20e6},
+        {"ticker": "MKT_DIP", "sector": "Technology", "gross_profitability": 0.80, "roic": 0.30,
+         "ev_to_ebit": 10.0, "hist_ev_ebit_median": 16.0, "fcf_yield": 0.08, "drawdown_52w": -0.25,
+         "piotroski_score": 8, "external_drive_ratio": 0.90, "dollar_volume": 20e6},
+        {"ticker": "NOT_DOWN", "sector": "Technology", "gross_profitability": 0.90, "roic": 0.35,
+         "ev_to_ebit": 10.0, "hist_ev_ebit_median": 16.0, "fcf_yield": 0.08, "drawdown_52w": -0.05,
+         "piotroski_score": 9, "external_drive_ratio": 0.90, "dollar_volume": 20e6},
+    ]
+    ranked = screen_and_rank_opportunities(universe, cfg=cfg)
+    assert [c["ticker"] for c in ranked] == ["MKT_DIP", "IDIO_DIP"]
+    assert all(c["buy_eligible"] is True for c in ranked)
+    assert strat.accept_candidate(ranked[0], cfg) == (True, "")
+    assert strat.accept_candidate({"buy_eligible": False, "reject_reason": "DV_GP_BELOW_TOP_30"}, cfg)[0] is False
+
+    # Lifecycle exits: Piotroski decay (<5), non-positive FCF, and valuation normalization after >=252 bars
     dates = pd.bdate_range("2024-01-02", periods=20)
     df = pd.DataFrame({
         "Date": dates,
@@ -1729,99 +1904,55 @@ def test_profitability_gates_ranking_and_tax_deferred_exits():
         "Volume": 2_000_000.0,
     })
     strat.set_fundamental_data({
-        "CONT": [dict(rec, filed="2024-01-10", rev_growth=-0.03, op_income_growth=-0.06)],
-        "BRK": [dict(rec, filed="2024-01-10", ttm_ocf=-1e8)],
+        "DECAY": [dict(rec, filed="2024-01-10", piotroski_score=4.0)],
+        "NOFCF": [dict(rec, filed="2024-01-10", ttm_fcf=-1e8)],
+        "NORM": [dict(rec, filed="2024-01-10", ttm_op_income=1e9, diluted_shares=100e6, total_debt=0.0, total_cash=0.0)],
     })
-    # Large winning position (25% weight) must NOT trigger an arbitrary concentration trim
-    hold_winner = strat.manage_position(
-        {"ticker": "CONT", "sector": "Technology", "shares": 250, "current_price": 100.0, "bars_held": 100, "last_checked_filed_d": -1},
-        df,
-        dates[-1],
-        cfg,
-        portfolio_equity=100_000.0,
+    ex_pio = strat.manage_position(
+        {"ticker": "DECAY", "sector": "Technology", "shares": 50, "current_price": 100.0, "bars_held": 10, "last_checked_filed_d": -1},
+        df, dates[-1], cfg, portfolio_equity=100_000.0,
     )
-    assert hold_winner is not None and not hold_winner.get("exit") and "trim_pct" not in hold_winner
+    assert ex_pio is not None and ex_pio.get("exit") is True and "DV_PIOTROSKI_DECAY" in ex_pio["exit_reason"]
 
-    # At >= 252 bars: simultaneous revenue & operating income contraction exits
-    exit_annual = strat.manage_position(
-        {"ticker": "CONT", "sector": "Technology", "shares": 50, "current_price": 100.0, "bars_held": 260, "last_checked_filed_d": -1},
-        df,
-        dates[-1],
-        cfg,
-        portfolio_equity=100_000.0,
+    ex_fcf = strat.manage_position(
+        {"ticker": "NOFCF", "sector": "Technology", "shares": 50, "current_price": 100.0, "bars_held": 10, "last_checked_filed_d": -1},
+        df, dates[-1], cfg, portfolio_equity=100_000.0,
     )
-    assert exit_annual is not None and exit_annual.get("exit") is True
-    assert exit_annual["exit_reason"] == "PROF_FUNDAMENTAL_CONTRACTION"
+    assert ex_fcf is not None and ex_fcf.get("exit") is True and ex_fcf["exit_reason"] == "DV_NON_POSITIVE_FCF"
 
-    # Non-positive OCF exits immediately regardless of bars_held
-    exit_brk = strat.manage_position(
-        {"ticker": "BRK", "sector": "Technology", "shares": 50, "current_price": 100.0, "bars_held": 10, "last_checked_filed_d": -1},
-        df,
-        dates[-1],
-        cfg,
-        portfolio_equity=100_000.0,
+    # Valuation normalized: EV = $100 * 100M = $10B, EBIT = $1B => EV/EBIT = 10x >= hist 9x
+    ex_norm = strat.manage_position(
+        {"ticker": "NORM", "sector": "Technology", "shares": 50, "current_price": 100.0, "bars_held": 260,
+         "hist_ev_ebit_median": 9.0, "last_checked_filed_d": to_day_i64(pd.Timestamp("2024-01-10"))},
+        df, dates[-1], cfg, portfolio_equity=100_000.0,
     )
-    assert exit_brk is not None and exit_brk.get("exit") is True
-    assert exit_brk["exit_reason"] == "PROF_NON_POSITIVE_OCF"
-
-    # Annual median rank-decay review hooks (no timer forced sale of strong winners)
-    due = strat.positions_needing_rank_review(
-        [
-            {"ticker": "NEW", "bars_held": 100, "last_rank_review_bars": 0},
-            {"ticker": "JUST_CHECKED", "bars_held": 300, "last_rank_review_bars": 252},
-            {"ticker": "KEEP", "bars_held": 252, "last_rank_review_bars": 0},
-            {"ticker": "DECAY", "bars_held": 504, "last_rank_review_bars": 252},
-            {"ticker": "SPY", "is_cash_sweep": True, "bars_held": 504, "last_rank_review_bars": 0},
-        ],
-        cfg,
-    )
-    assert due == ["KEEP", "DECAY"]
-    exits, reviewed = strat.select_rank_decay_exits(
-        [
-            {"ticker": "KEEP", "bars_held": 504},
-            {"ticker": "DECAY", "bars_held": 252},
-            {"ticker": "DEAD_MONEY", "bars_held": 504},
-            {"ticker": "EARLY_LAG", "bars_held": 252},
-            {"ticker": "HALTED", "bars_held": 504},
-        ],
-        [
-            {"ticker": "KEEP", "prof_pct": 65.0, "conviction": 40.0, "rel_ret_2y_vs_spy": 0.12},
-            {"ticker": "DECAY", "prof_pct": 42.0, "conviction": 70.0, "rel_ret_2y_vs_spy": 0.15},
-            {"ticker": "DEAD_MONEY", "prof_pct": 90.0, "conviction": 65.0, "rel_ret_2y_vs_spy": -0.18},
-            {"ticker": "EARLY_LAG", "prof_pct": 85.0, "conviction": 60.0, "rel_ret_2y_vs_spy": -0.10},
-        ],
-        cfg,
-    )
-    assert reviewed == {"KEEP", "DECAY", "DEAD_MONEY", "EARLY_LAG"}
-    assert "KEEP" not in exits and "EARLY_LAG" not in exits and "HALTED" not in exits
-    assert "PROF_RANK_DECAY" in exits["DECAY"]
-    assert "PROF_2Y_LAGGARD_VS_SPY" in exits["DEAD_MONEY"]
+    assert ex_norm is not None and ex_norm.get("exit") is True and "DV_VALUATION_NORMALIZED" in ex_norm["exit_reason"]
 
 
-def test_backtest_lookup_and_profitability_manage_position_are_strictly_causal():
+def test_backtest_lookup_and_dislocation_value_are_strictly_causal():
     """Future prices later in precomputed history must never leak out of _lookup_bar_at_date."""
     from portfolio_bot import _lookup_bar_at_date
-    from strategies.profitability import ProfitabilityStrategy
+    from strategies.dislocation_value import DislocationValueStrategy
     from time_utils import to_day_i64
 
-    dates = pd.bdate_range("2024-01-02", periods=30)
-    closes = [100.0] * 15 + [1000.0] * 15  # 10x future jump after session 15
+    dates = pd.bdate_range("2024-01-02", periods=280)
+    closes = [100.0] * 260 + [1000.0] * 20  # 10x future jump after bar 260
     df = pd.DataFrame({
         "Date": dates,
         "Open": closes,
         "High": [c * 1.01 for c in closes],
         "Low": [c * 0.99 for c in closes],
         "Close": closes,
-        "Volume": [2_000_000.0] * 30,
+        "Volume": [2_000_000.0] * 280,
     })
     df.attrs["ticker"] = "GWW"
 
-    strat = ProfitabilityStrategy()
+    strat = DislocationValueStrategy()
     cfg = strat.prepare_config()
     precomp = strat.precompute_history(df, dates[-1], cfg)
     assert precomp is not None
 
-    as_of = dates[9]
+    as_of = dates[255]
     as_of_d = to_day_i64(as_of)
     hit = _lookup_bar_at_date(
         ticker="GWW",
@@ -1837,7 +1968,7 @@ def test_backtest_lookup_and_profitability_manage_position_are_strictly_causal()
     assert hit is not None
     causal_bars = hit[5]
     assert causal_bars is not None
-    assert len(causal_bars) == 10
+    assert len(causal_bars) == 256
     assert float(causal_bars["Close"].iloc[-1]) == pytest.approx(100.0)
 
 

@@ -2,10 +2,8 @@
 Strategy Registry (Per-Timeframe, Separate Account)
 ===================================================
 Registers the active `BaseStrategy` implementation:
-  - `profitability` (Daily 1D): Pure asset profitability stock picker on the
-    point-in-time S&P 500 — equal-weight cross-sectional percentile rank across
-    Novy-Marx Gross Profitability (GP/Assets) and BGLN Cash Operating
-    Profitability (OCF/Assets).
+  - `dislocation_value` (Daily 1D): Five-step quality, valuation, and temporary
+    price dislocation strategy across the broad point-in-time US stock universe.
 
 Each strategy runs on its fixed native timeframe inside its isolated $100,000
 account (`data/accounts/<account_id>/portfolio_state.json`).
@@ -16,13 +14,13 @@ from __future__ import annotations
 import os
 
 from strategies.base import VALID_TIMEFRAMES, BaseStrategy, BaseStrategyConfig
-from strategies.profitability import ProfitabilityStrategy
+from strategies.dislocation_value import DislocationValueStrategy
 
 STRATEGIES: dict[str, type[BaseStrategy]] = {
-    ProfitabilityStrategy.name: ProfitabilityStrategy,
+    DislocationValueStrategy.name: DislocationValueStrategy,
 }
 
-DEFAULT_STRATEGY: str | None = ProfitabilityStrategy.name
+DEFAULT_STRATEGY: str | None = DislocationValueStrategy.name
 
 
 def register_strategy(strategy_cls: type[BaseStrategy], name: str | None = None) -> None:
