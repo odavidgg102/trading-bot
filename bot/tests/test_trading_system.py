@@ -2095,12 +2095,12 @@ def test_reversal_breakout_higher_low_and_rejects_uptrend_sideways_ll():
 def test_reversal_breakout_causality_and_trailing_stop_ratchet():
     from strategies.reversal_breakout import ReversalBreakoutStrategy
 
-    # Include noisy <10% mini-ripples inside the downtrend; 10% ZigZag must ignore them.
+    # Include noisy 3-4pt mini-ripples inside the downtrend; 4.0x ATR14 ZigZag must ignore them.
     df_base = _build_ohlcv_from_anchors([
         (0, 175.0),
         (130, 160.0),
         (155, 125.0),  # major L_prev2
-        (162, 130.0),  # small noise ripple (~4%)
+        (162, 130.0),  # small noise ripple
         (165, 127.0),  # small noise ripple
         (170, 140.0),  # major H_prev2
         (190, 110.0),  # major L_prev1
@@ -2109,15 +2109,15 @@ def test_reversal_breakout_causality_and_trailing_stop_ratchet():
         (240, 108.0),  # major H neckline
         (255, 95.5),   # major L2
         (267, 107.0),
-        (268, 109.5),  # fresh breakout close above 108.5 (~13.9% stop distance)
+        (268, 109.5),  # fresh breakout close above 108.5
     ])
     df_base.attrs["ticker"] = "CAUS"
 
     extra = _build_ohlcv_from_anchors([
         (0, 109.5),
         (10, 126.0),
-        (20, 113.0),  # new major higher swing low (low = 112.5, ~11.1% pullback from 126.5)
-        (30, 132.0),  # rallies >10% above 112.5 to confirm it
+        (20, 113.0),  # new major higher swing low (low = 112.5)
+        (30, 132.0),  # rallies far enough (>4 ATR) to confirm it
     ]).iloc[1:].reset_index(drop=True)
     extra["Date"] = pd.bdate_range(df_base["Date"].iloc[-1] + pd.tseries.offsets.BDay(1), periods=len(extra))
     df_full = pd.concat([df_base, extra], ignore_index=True)
@@ -2154,7 +2154,7 @@ def test_reversal_breakout_causality_and_trailing_stop_ratchet():
     assert pos["current_stop"] < upd["new_stop"] < 112.5
 
     # A confirmed post-entry swing low at/below consol_low must NOT ratchet stop even if ATR shrinks
-    from strategies.reversal_breakout import PivotPoint, compute_trailing_stop_from_pivots, find_confirmed_pivots
+    from strategies.reversal_breakout import PivotPoint, compute_trailing_stop_from_pivots
     same_low = [PivotPoint(idx=280, price=94.5, confirm_idx=290, kind="LOW")]
     assert compute_trailing_stop_from_pivots(
         current_stop=94.0,
@@ -2166,13 +2166,6 @@ def test_reversal_breakout_causality_and_trailing_stop_ratchet():
         stop_buffer_atr=0.1,
         ref_low=94.5,
     ) == (None, None)
-
-    # Shallow <10% pullback (110.0 -> 103.4 = -6%) after an 11% rally must NOT create a swing high or pullback low
-    hi_sh = [100.0, 105.0, 110.0, 106.0, 103.5, 107.0, 115.0]
-    lo_sh = [99.0, 104.0, 109.0, 105.0, 103.4, 106.0, 114.0]
-    pl_sh, ph_sh = find_confirmed_pivots(hi_sh, lo_sh, zigzag_pct=0.10)
-    assert ph_sh == []
-    assert [p.idx for p in pl_sh] == [0]
 
 
 def test_reversal_breakout_detects_first_reversal_with_pending_l2():
@@ -2187,7 +2180,7 @@ def test_reversal_breakout_detects_first_reversal_with_pending_l2():
         (205, 136.0),  # H_prev
         (225, 88.0),   # L1 < L0 (below falling SMA50 < SMA200)
         (240, 108.0),  # H < H_prev (neckline = 108.5)
-        (248, 97.0),   # L2 higher low (low = 96.5; 108.5 -> 96.5 = 11.1%)
+        (248, 97.0),   # L2 higher low (low = 96.5)
         (254, 107.0),
         (255, 110.0),  # breakout above 108.5 on bar 255
     ])
@@ -2201,7 +2194,7 @@ def test_reversal_breakout_detects_first_reversal_with_pending_l2():
     assert 95.5 < cand["initial_stop"] < 96.5
 
 
-def test_reversal_breakout_stop_cap_position_cap_and_cash_sweep():
+def test_reversal_breakout_no_stop_cap_position_cap_and_cash_sweep():
     from strategies.reversal_breakout import ReversalBreakoutStrategy
 
     strat = ReversalBreakoutStrategy()
@@ -2224,19 +2217,19 @@ def test_reversal_breakout_stop_cap_position_cap_and_cash_sweep():
     )
     assert shares * fill <= 100_000.0 * 0.12 + 1e-6
 
-    # Wide stop (~19.2% > 15% max_stop_pct) must be rejected by evaluate_entry
+    # Wide stop (~19.2%) is now ALLOWED (stop cap removed; 1% risk sizes it smaller)
     df_wide = _build_ohlcv_from_anchors([
         (0, 175.0), (130, 160.0), (155, 125.0), (170, 140.0), (190, 110.0),
         (205, 126.0), (225, 90.0), (240, 108.0), (255, 90.5), (267, 107.0), (268, 110.5),
     ])
     df_wide.attrs["ticker"] = "WIDE"
-    assert strat.evaluate_entry(df_wide, df_wide["Date"].iloc[-1], cfg)["date"] is None
+    cand_wide = strat.evaluate_entry(df_wide, df_wide["Date"].iloc[-1], cfg)
+    assert cand_wide["date"] is not None
+    assert cand_wide["stop_distance_pct"] > 15.0
 
-    # Quality filter removed: accept_candidate checks only the 15% stop cap
+    # No stop cap or quality filter in accept_candidate
     base = {"ticker": "ANY", "date": pd.Timestamp("2025-01-15"), "close": 100.0, "vol_ratio": 1.5}
-    assert strat.accept_candidate({**base, "initial_stop": 90.0}, cfg)[0] is True
-    assert strat.accept_candidate({**base, "initial_stop": 85.0}, cfg)[0] is True
-    assert strat.accept_candidate({**base, "initial_stop": 80.0}, cfg)[0] is False
+    assert strat.accept_candidate({**base, "initial_stop": 75.0}, cfg)[0] is True
 
 
 

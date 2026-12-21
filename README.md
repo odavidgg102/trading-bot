@@ -25,7 +25,7 @@ This project contains **two completely decoupled components** that communicate *
 └────────────────────────────────────────────────────────────────┘
 ```
 
-- Currently registered strategies: **`reversal_breakout` (Daily `1D`, default)** — Causal `10%` percentage ZigZag Double Bottom & Higher Low breakouts, `15%` max stop cap, `1%` risk/trade (`12%` max position weight, up to `20` positions), `QQQ` cash sweep, and trailing stops beneath newly confirmed higher major ZigZag swing lows.
+- Currently registered strategies: **`reversal_breakout` (Daily `1D`, default)** — Causal `4.0× ATR14` ZigZag Double Bottom & Higher Low breakouts (no stop-width cap), `1%` risk/trade (`12%` max position weight, up to `20` positions), `QQQ` cash sweep, and trailing stops beneath newly confirmed higher major ZigZag swing lows.
 - The local React dashboard persists imported account snapshots in browser `localStorage` (`breakout_ledger_accounts_v2`) and starts empty until JSON account files are imported.
 
 ---
