@@ -2095,26 +2095,29 @@ def test_reversal_breakout_higher_low_and_rejects_uptrend_sideways_ll():
 def test_reversal_breakout_causality_and_trailing_stop_ratchet():
     from strategies.reversal_breakout import ReversalBreakoutStrategy
 
+    # Include noisy 3-4pt mini-ripples inside the downtrend; ZigZag (4x ATR) must ignore them.
     df_base = _build_ohlcv_from_anchors([
         (0, 175.0),
         (130, 160.0),
-        (155, 125.0),
-        (170, 140.0),
-        (190, 110.0),
-        (205, 126.0),
-        (225, 90.0),
-        (240, 108.0),
-        (255, 90.5),
+        (155, 125.0),  # major L_prev2
+        (162, 130.0),  # small noise ripple
+        (165, 127.0),  # small noise ripple
+        (170, 140.0),  # major H_prev2
+        (190, 110.0),  # major L_prev1
+        (205, 126.0),  # major H_prev1
+        (225, 90.0),   # major L1
+        (240, 108.0),  # major H neckline
+        (255, 90.5),   # major L2
         (267, 107.0),
-        (268, 110.5),
+        (268, 110.5),  # fresh breakout close above 108.5
     ])
     df_base.attrs["ticker"] = "CAUS"
 
     extra = _build_ohlcv_from_anchors([
         (0, 110.5),
         (10, 126.0),
-        (20, 115.0),  # new higher swing low (low = 114.5), confirmed at bar 268+25=293
-        (30, 132.0),
+        (20, 115.0),  # new major higher swing low (low = 114.5)
+        (30, 132.0),  # rallies far enough (>4 ATR) to confirm it
     ]).iloc[1:].reset_index(drop=True)
     extra["Date"] = pd.bdate_range(df_base["Date"].iloc[-1] + pd.tseries.offsets.BDay(1), periods=len(extra))
     df_full = pd.concat([df_base, extra], ignore_index=True)
@@ -2133,13 +2136,46 @@ def test_reversal_breakout_causality_and_trailing_stop_ratchet():
     assert sig_base["pattern_type"] == sig_full["pattern_type"] == "DOUBLE_BOTTOM"
     assert sig_base["initial_stop"] == pytest.approx(sig_full["initial_stop"])
 
+    # Locate the newly confirmed major swing low formed after entry bar 268.
+    new_pivs = [p for p in pre_full["pivot_lows"] if p.idx > 268]
+    assert len(new_pivs) == 1
+    p_new = new_pivs[0]
+    assert p_new.price == pytest.approx(114.5)
+
     pos = {
         "entry_date": df_full["Date"].iloc[268].strftime("%Y-%m-%d"),
         "initial_stop": sig_full["initial_stop"],
         "current_stop": sig_full["initial_stop"],
     }
-    assert strat.update_trailing_stop(pos, df_full, df_full["Date"].iloc[292], cfg, precomputed=pre_full) is None
-    upd = strat.update_trailing_stop(pos, df_full, df_full["Date"].iloc[293], cfg, precomputed=pre_full)
+    assert strat.update_trailing_stop(pos, df_full, df_full["Date"].iloc[p_new.confirm_idx - 1], cfg, precomputed=pre_full) is None
+    upd = strat.update_trailing_stop(pos, df_full, df_full["Date"].iloc[p_new.confirm_idx], cfg, precomputed=pre_full)
     assert upd is not None
     assert pos["current_stop"] < upd["new_stop"] < 114.5
+
+
+def test_reversal_breakout_detects_first_reversal_with_pending_l2():
+    from strategies.reversal_breakout import ReversalBreakoutStrategy
+
+    # Only 2 lows before L2 (L0 -> H_prev -> L1 -> H -> L2 -> break H), and high ATR
+    # so L2 is still a pending low on the breakout bar (confirmed H is already visible).
+    df = _build_ohlcv_from_anchors([
+        (0, 175.0),
+        (160, 155.0),
+        (185, 118.0),  # L0
+        (205, 136.0),  # H_prev
+        (225, 88.0),   # L1 < L0 (below falling SMA50 < SMA200)
+        (240, 108.0),  # H < H_prev (neckline = 108.5)
+        (248, 97.0),   # L2 higher low (low = 96.5; 108.5 - 96.5 = 12)
+        (254, 107.0),
+        (255, 110.0),  # breakout above 108.5 on bar 255
+    ])
+    df.attrs["ticker"] = "PNDL"
+    strat = ReversalBreakoutStrategy()
+    cfg = strat.prepare_config()
+
+    cand = strat.evaluate_entry(df, df["Date"].iloc[-1], cfg)
+    assert cand["date"] is not None
+    assert cand["pattern_type"] == "HIGHER_LOW"
+    assert 95.5 < cand["initial_stop"] < 96.5
+
 
