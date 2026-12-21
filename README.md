@@ -25,7 +25,7 @@ This project contains **two completely decoupled components** that communicate *
 └────────────────────────────────────────────────────────────────┘
 ```
 
-- Currently registered strategies: **`reversal_breakout` (Daily `1D`, default)** — ATR ZigZag (`4.0× ATR14`) Double Bottom & Higher Low breakouts, `15%` max stop cap, `1%` risk/trade across up to `20` positions, `QQQ` cash sweep, and causal SEC EDGAR quality filter (`OpInc > 0`, `FCF > 0`, `Piotroski >= 5`).
+- Currently registered strategies: **`reversal_breakout` (Daily `1D`, default)** — Causal fractal (`10` bars each side) Double Bottom & Higher Low breakouts, `15%` max stop cap, `1%` risk/trade across up to `20` positions, `QQQ` cash sweep, and trailing stops beneath newly confirmed higher major fractal swing lows.
 - The local React dashboard persists imported account snapshots in browser `localStorage` (`breakout_ledger_accounts_v2`) and starts empty until JSON account files are imported.
 
 ---

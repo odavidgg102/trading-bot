@@ -2095,7 +2095,7 @@ def test_reversal_breakout_higher_low_and_rejects_uptrend_sideways_ll():
 def test_reversal_breakout_causality_and_trailing_stop_ratchet():
     from strategies.reversal_breakout import ReversalBreakoutStrategy
 
-    # Include noisy 3-4pt mini-ripples inside the downtrend; ZigZag (4x ATR) must ignore them.
+    # Include noisy 3-4pt mini-ripples inside the downtrend; 10-bar fractal pivots must ignore them.
     df_base = _build_ohlcv_from_anchors([
         (0, 175.0),
         (130, 160.0),
@@ -2117,7 +2117,7 @@ def test_reversal_breakout_causality_and_trailing_stop_ratchet():
         (0, 109.5),
         (10, 126.0),
         (20, 115.0),  # new major higher swing low (low = 114.5)
-        (30, 132.0),  # rallies far enough (>4 ATR) to confirm it
+        (30, 132.0),  # 10 bars later -> confirms fractal low at bar 288
     ]).iloc[1:].reset_index(drop=True)
     extra["Date"] = pd.bdate_range(df_base["Date"].iloc[-1] + pd.tseries.offsets.BDay(1), periods=len(extra))
     df_full = pd.concat([df_base, extra], ignore_index=True)
@@ -2146,11 +2146,36 @@ def test_reversal_breakout_causality_and_trailing_stop_ratchet():
         "entry_date": df_full["Date"].iloc[268].strftime("%Y-%m-%d"),
         "initial_stop": sig_full["initial_stop"],
         "current_stop": sig_full["initial_stop"],
+        "consol_low": sig_full["consol_low"],
     }
     assert strat.update_trailing_stop(pos, df_full, df_full["Date"].iloc[p_new.confirm_idx - 1], cfg, precomputed=pre_full) is None
     upd = strat.update_trailing_stop(pos, df_full, df_full["Date"].iloc[p_new.confirm_idx], cfg, precomputed=pre_full)
     assert upd is not None
     assert pos["current_stop"] < upd["new_stop"] < 114.5
+
+    # A confirmed post-entry swing low at/below consol_low must NOT ratchet stop even if ATR shrinks
+    from strategies.reversal_breakout import PivotPoint, collapse_alternating_pivots, compute_trailing_stop_from_pivots
+    same_low = [PivotPoint(idx=280, price=94.5, confirm_idx=290, kind="LOW")]
+    assert compute_trailing_stop_from_pivots(
+        current_stop=94.0,
+        close_now=110.0,
+        entry_idx=268,
+        last_idx=295,
+        pivot_lows=same_low,
+        atr_now=0.5,
+        stop_buffer_atr=0.1,
+        ref_low=94.5,
+    ) == (None, None)
+
+    # Consecutive same-side fractals collapse causally to the more extreme pivot
+    raw = [
+        PivotPoint(idx=10, price=100.0, confirm_idx=20, kind="LOW"),
+        PivotPoint(idx=25, price=95.0, confirm_idx=35, kind="LOW"),
+        PivotPoint(idx=40, price=120.0, confirm_idx=50, kind="HIGH"),
+        PivotPoint(idx=55, price=125.0, confirm_idx=65, kind="HIGH"),
+    ]
+    assert [(p.kind, p.price) for p in collapse_alternating_pivots(raw[:1])] == [("LOW", 100.0)]
+    assert [(p.kind, p.price) for p in collapse_alternating_pivots(raw)] == [("LOW", 95.0), ("HIGH", 125.0)]
 
 
 def test_reversal_breakout_detects_first_reversal_with_pending_l2():
@@ -2179,8 +2204,7 @@ def test_reversal_breakout_detects_first_reversal_with_pending_l2():
     assert 95.5 < cand["initial_stop"] < 96.5
 
 
-def test_reversal_breakout_stop_cap_cash_sweep_and_quality_filter():
-    from strategies._sec_fundamentals import FundamentalTimeline
+def test_reversal_breakout_stop_cap_and_cash_sweep():
     from strategies.reversal_breakout import ReversalBreakoutStrategy
 
     strat = ReversalBreakoutStrategy()
@@ -2197,39 +2221,12 @@ def test_reversal_breakout_stop_cap_cash_sweep_and_quality_filter():
     df_wide.attrs["ticker"] = "WIDE"
     assert strat.evaluate_entry(df_wide, df_wide["Date"].iloc[-1], cfg)["date"] is None
 
-    # Inject synthetic point-in-time SEC timelines (causal: filed <= session_date)
-    strat.set_quality_timelines({
-        "GOOD": FundamentalTimeline.from_synthetic_records([{
-            "filed_date": "2024-08-01", "ttm_op_income": 100.0, "ttm_fcf": 80.0,
-            "piotroski_score": 7.0, "piotroski_available": 9.0, "sec_sector_flag": 0.0,
-        }]),
-        "BURN": FundamentalTimeline.from_synthetic_records([{
-            "filed_date": "2024-08-01", "ttm_op_income": 50.0, "ttm_fcf": -10.0,
-            "piotroski_score": 7.0, "piotroski_available": 9.0, "sec_sector_flag": 0.0,
-        }]),
-        "LOWP": FundamentalTimeline.from_synthetic_records([{
-            "filed_date": "2024-08-01", "ttm_op_income": 50.0, "ttm_fcf": 40.0,
-            "piotroski_score": 3.0, "piotroski_available": 9.0, "sec_sector_flag": 0.0,
-        }]),
-        "FUTR": FundamentalTimeline.from_synthetic_records([{
-            "filed_date": "2026-01-01", "ttm_op_income": 100.0, "ttm_fcf": 80.0,
-            "piotroski_score": 8.0, "piotroski_available": 9.0, "sec_sector_flag": 0.0,
-        }]),
-        "BANK": FundamentalTimeline.from_synthetic_records([{
-            "filed_date": "2024-08-01", "ttm_op_income": 100.0, "ttm_fcf": 80.0,
-            "piotroski_score": 8.0, "piotroski_available": 9.0, "sec_sector_flag": 1.0,
-        }]),
-    })
+    # Quality filter removed: accept_candidate checks only the 15% stop cap
+    base = {"ticker": "ANY", "date": pd.Timestamp("2025-01-15"), "close": 100.0, "vol_ratio": 1.5}
+    assert strat.accept_candidate({**base, "initial_stop": 90.0}, cfg)[0] is True
+    assert strat.accept_candidate({**base, "initial_stop": 85.0}, cfg)[0] is True
+    assert strat.accept_candidate({**base, "initial_stop": 80.0}, cfg)[0] is False
 
-    base = {"date": pd.Timestamp("2025-01-15"), "close": 100.0, "initial_stop": 90.0, "vol_ratio": 1.5}
-    ok_good, _ = strat.accept_candidate({**base, "ticker": "GOOD"}, cfg)
-    assert ok_good is True
-    assert strat.accept_candidate({**base, "ticker": "BURN"}, cfg)[0] is False
-    assert strat.accept_candidate({**base, "ticker": "LOWP"}, cfg)[0] is False
-    assert strat.accept_candidate({**base, "ticker": "FUTR"}, cfg)[0] is False
-    assert strat.accept_candidate({**base, "ticker": "BANK"}, cfg)[0] is False
-    assert strat.accept_candidate({**base, "ticker": "MISS"}, cfg)[0] is False
-    assert strat.accept_candidate({**base, "ticker": "GOOD", "initial_stop": 80.0}, cfg)[0] is False
 
 
 
