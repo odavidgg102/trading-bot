@@ -4,18 +4,19 @@ Reversal Breakout Strategy (`reversal_breakout`, Daily 1D)
 Minimal, strictly causal Dow-Theory market-structure strategy with no arbitrary
 percentage filters or magic scoring weights:
 
-- **Major Swing Pivots (Causal Fractal Pivots):** A bar `i` is confirmed as a
-  major swing high/low once it is the extreme across `fractal_bars` (default `10`,
-  ~2 weeks) on both sides — strictly visible only at `confirm_idx = i + fractal_bars`.
-  Consecutive same-side fractals are collapsed causally (keeping the more
-  extreme pivot) so structure strictly alternates `LOW -> HIGH -> LOW -> HIGH`.
+- **Major Swing Pivots (Causal Percentage ZigZag):** A swing high or swing low
+  is only confirmed once price reverses away from it by at least `zigzag_pct`
+  (default `0.10` = `10%`). Every stock uses the same scale-invariant ruler—no
+  `ATR` distortion between low-vol and volatile stocks, and no shallow 2-week
+  fractal dips choking winners. Confirmed swings strictly alternate
+  `LOW -> HIGH -> LOW -> HIGH`.
 - **Prior Clear Downtrend into `L1`** (strictly adjacent major swings + primary trend):
   - Major swing sequence `L0 -> H_prev -> L1 -> H` (where `H` is the neckline
     after `L1`) with lower major low (`L1 < L0`) and lower major high (`H < H_prev`).
   - Primary moving-average downtrend at `L1`: `close[L1] < SMA50[L1] < SMA200[L1]`
     and `SMA50[L1] < SMA50[L0]`.
 - **Double Bottom vs Higher Low** (classified using 1 volatility unit = `ATR14`):
-  - Uses `L2` whether already confirmed as a fractal low **or** still forming as the
+  - Uses `L2` whether already confirmed by ZigZag **or** still forming as the
     lowest low between the confirmed swing high `H` and the breakout bar.
   - **Double Bottom (`DOUBLE_BOTTOM`):** `|L2 - L1| <= db_tolerance_atr * ATR14`.
     Stop anchor = `min(L1, L2)`.
@@ -25,14 +26,14 @@ percentage filters or magic scoring weights:
 - **Entry:** First close strictly breaking above `H` since `L2` formed, with
   the pattern low unbroken since `L2`.
 - **Stop Loss:** Just below the pattern low (`pattern_low - max(0.01, stop_buffer_atr * ATR14)`).
-  Entries whose stop is wider than `max_stop_pct` (default `0.15` = 15%) are skipped
-  so positions aren't shrunk into tiny slots by bloated stops.
-- **Position Risk & Deployment:** Fixed **1% of account equity per trade**
-  (`entry_notional_pct -> None`, `entry_risk_pct -> 0.01`), `max_positions = 20`
-  (so capital can stay ~fully deployed at 1% risk per trade), and idle cash is
-  swept into **`QQQ`** via `resolve_cash_sweep_ticker(default="QQQ")`.
+  Entries whose stop is wider than `max_stop_pct` (default `0.15` = 15%) are skipped.
+- **Position Risk, Size Cap & Deployment:** Fixed **1% of account equity per trade**
+  (`entry_notional_pct -> None`, `entry_risk_pct -> 0.01`), capped at
+  **`12%` of equity per position** (`RB_MAX_POSITION_WEIGHT`, default `0.12`)
+  so tight-stop names can't concentrate ~24% of the account, `max_positions = 20`,
+  and idle cash is swept into **`QQQ`** via `resolve_cash_sweep_ticker(default="QQQ")`.
 - **Trailing Stop:** After the initial stop, ratchets strictly upward just
-  below each newly confirmed **higher** major fractal swing low formed after entry.
+  below each newly confirmed **higher** major ZigZag swing low formed after entry.
 - **Ranking:** Breakout participation (`vol_ratio`).
 """
 
@@ -69,17 +70,18 @@ class ReversalBreakoutConfig(BaseStrategyConfig):
     """Minimal configuration for pure-structure Double Bottom / Higher Low breakouts."""
 
     timeframe: str = "daily"
-    fractal_bars: int = 10
+    zigzag_pct: float = 0.10
     db_tolerance_atr: float = 1.0
     stop_buffer_atr: float = 0.1
     max_stop_pct: float = 0.15
     risk_per_trade: float = 0.01
+    max_pos_weight: float = 0.12
     max_open_positions: int = 20
     cash_sweep_symbol: str | None = "QQQ"
 
     @property
     def min_strategy_bars(self) -> int:
-        return max(200, 2 * max(1, int(self.fractal_bars)) + 1)
+        return 200
 
     @classmethod
     def from_env(cls, timeframe: str | None = None) -> "ReversalBreakoutConfig":
@@ -102,11 +104,12 @@ class ReversalBreakoutConfig(BaseStrategyConfig):
             finviz_trend_filter=base.finviz_trend_filter,
             rs_benchmark=base.rs_benchmark,
             max_tickers=base.max_tickers,
-            fractal_bars=max(1, int(os.environ.get("RB_FRACTAL_BARS", 10))),
+            zigzag_pct=max(0.01, float(os.environ.get("RB_ZIGZAG_PCT", 0.10))),
             db_tolerance_atr=float(os.environ.get("RB_DB_TOLERANCE_ATR", 1.0)),
             stop_buffer_atr=float(os.environ.get("RB_STOP_BUFFER_ATR", 0.1)),
             max_stop_pct=float(os.environ.get("RB_MAX_STOP_PCT", 0.15)),
             risk_per_trade=float(os.environ.get("RB_RISK_PER_TRADE", 0.01)),
+            max_pos_weight=max(0.01, float(os.environ.get("RB_MAX_POSITION_WEIGHT", 0.12))),
             max_open_positions=int(os.environ.get("RB_MAX_POSITIONS", 20)),
             cash_sweep_symbol=resolve_cash_sweep_ticker(default="QQQ"),
         )
@@ -115,87 +118,96 @@ class ReversalBreakoutConfig(BaseStrategyConfig):
 def find_confirmed_pivots(
     highs: Sequence[float],
     lows: Sequence[float],
-    fractal_bars: int = 10,
+    zigzag_pct: float = 0.10,
 ) -> tuple[list[PivotPoint], list[PivotPoint]]:
     """
-    Strictly causal fractal swing-pivot detector.
+    Strictly causal percentage-reversal ZigZag major swing detector.
 
-    Bar `i` is a swing high when `high[i]` is `>=` all left bars and strictly `>`
-    all right bars within `fractal_bars` on each side (breaking flat ties to a
-    single pivot). Symmetrically for swing lows. Each pivot is visible strictly
-    from `confirm_idx = i + fractal_bars` onward.
+    A swing high is confirmed only once price falls from it by at least
+    `zigzag_pct` (e.g. `0.10` = 10%); a swing low is confirmed only once price
+    rallies from it by at least `zigzag_pct`. Confirmed swings strictly
+    alternate `LOW -> HIGH -> LOW -> HIGH` with zero lookahead.
     """
-    wing = max(1, int(fractal_bars))
     n = min(len(highs), len(lows))
     pivot_lows: list[PivotPoint] = []
     pivot_highs: list[PivotPoint] = []
-    if n < 2 * wing + 1:
+    pct = max(0.0, float(zigzag_pct))
+    if n < 3 or pct <= 0.0:
         return pivot_lows, pivot_highs
 
-    for i in range(wing, n - wing):
-        hi_i = float(highs[i])
-        lo_i = float(lows[i])
-        confirm_idx = i + wing
+    mode: str | None = None
+    hi_idx = 0
+    hi_val = float(highs[0])
+    lo_idx = 0
+    lo_val = float(lows[0])
+    cand_idx = 0
+    cand_val = 0.0
 
-        if math.isfinite(hi_i):
-            is_hi = True
-            for k in range(i - wing, i):
-                hk = float(highs[k])
-                if not math.isfinite(hk) or hk > hi_i:
-                    is_hi = False
-                    break
-            if is_hi:
-                for k in range(i + 1, i + wing + 1):
-                    hk = float(highs[k])
-                    if not math.isfinite(hk) or hk >= hi_i:
-                        is_hi = False
-                        break
-            if is_hi:
-                pivot_highs.append(PivotPoint(idx=i, price=hi_i, confirm_idx=confirm_idx, kind="HIGH"))
+    for t in range(1, n):
+        hi_t = float(highs[t])
+        lo_t = float(lows[t])
+        if not (math.isfinite(hi_t) and math.isfinite(lo_t) and lo_t > 0.0):
+            continue
 
-        if math.isfinite(lo_i) and lo_i > 0.0:
-            is_lo = True
-            for k in range(i - wing, i):
-                lk = float(lows[k])
-                if not math.isfinite(lk) or lk <= 0.0 or lk < lo_i:
-                    is_lo = False
-                    break
-            if is_lo:
-                for k in range(i + 1, i + wing + 1):
+        if mode is None:
+            if hi_t > hi_val:
+                hi_val = hi_t
+                hi_idx = t
+            if lo_t < lo_val:
+                lo_val = lo_t
+                lo_idx = t
+            if t > hi_idx and hi_val > 0.0 and (hi_val - lo_t) / hi_val >= pct:
+                pivot_highs.append(PivotPoint(idx=hi_idx, price=hi_val, confirm_idx=t, kind="HIGH"))
+                mode = "LOW"
+                cand_idx = t
+                cand_val = lo_t
+                for k in range(hi_idx + 1, t):
                     lk = float(lows[k])
-                    if not math.isfinite(lk) or lk <= 0.0 or lk <= lo_i:
-                        is_lo = False
-                        break
-            if is_lo:
-                pivot_lows.append(PivotPoint(idx=i, price=lo_i, confirm_idx=confirm_idx, kind="LOW"))
+                    if math.isfinite(lk) and lk > 0.0 and lk < cand_val:
+                        cand_val = lk
+                        cand_idx = k
+            elif t > lo_idx and lo_val > 0.0 and (hi_t - lo_val) / lo_val >= pct:
+                pivot_lows.append(PivotPoint(idx=lo_idx, price=lo_val, confirm_idx=t, kind="LOW"))
+                mode = "HIGH"
+                cand_idx = t
+                cand_val = hi_t
+                for k in range(lo_idx + 1, t):
+                    hk = float(highs[k])
+                    if math.isfinite(hk) and hk > cand_val:
+                        cand_val = hk
+                        cand_idx = k
+        elif mode == "HIGH":
+            if hi_t >= cand_val:
+                cand_val = hi_t
+                cand_idx = t
+            elif t > cand_idx and cand_val > 0.0 and (cand_val - lo_t) / cand_val >= pct:
+                pivot_highs.append(PivotPoint(idx=cand_idx, price=cand_val, confirm_idx=t, kind="HIGH"))
+                prev_idx = cand_idx
+                mode = "LOW"
+                cand_idx = t
+                cand_val = lo_t
+                for k in range(prev_idx + 1, t):
+                    lk = float(lows[k])
+                    if math.isfinite(lk) and lk > 0.0 and lk < cand_val:
+                        cand_val = lk
+                        cand_idx = k
+        else:  # mode == "LOW"
+            if lo_t <= cand_val:
+                cand_val = lo_t
+                cand_idx = t
+            elif t > cand_idx and cand_val > 0.0 and (hi_t - cand_val) / cand_val >= pct:
+                pivot_lows.append(PivotPoint(idx=cand_idx, price=cand_val, confirm_idx=t, kind="LOW"))
+                prev_idx = cand_idx
+                mode = "HIGH"
+                cand_idx = t
+                cand_val = hi_t
+                for k in range(prev_idx + 1, t):
+                    hk = float(highs[k])
+                    if math.isfinite(hk) and hk > cand_val:
+                        cand_val = hk
+                        cand_idx = k
 
     return pivot_lows, pivot_highs
-
-
-def _push_alternating_pivot(stack: list[PivotPoint], p: PivotPoint) -> None:
-    """Maintain strictly alternating `LOW <-> HIGH` stack by keeping the more extreme same-side pivot."""
-    if not stack:
-        stack.append(p)
-        return
-    prev = stack[-1]
-    if p.kind != prev.kind:
-        stack.append(p)
-        return
-    if p.kind == "HIGH":
-        if p.price >= prev.price:
-            stack[-1] = p
-    else:
-        if p.price <= prev.price:
-            stack[-1] = p
-
-
-def collapse_alternating_pivots(pivots: Sequence[PivotPoint]) -> list[PivotPoint]:
-    """Collapse chronologically confirmed pivots into a strictly alternating sequence."""
-    ordered = sorted(pivots, key=lambda p: (p.confirm_idx, p.idx, 0 if p.kind == "LOW" else 1))
-    stack: list[PivotPoint] = []
-    for p in ordered:
-        _push_alternating_pivot(stack, p)
-    return stack
 
 
 def compute_atr14(
@@ -303,7 +315,7 @@ def detect_reversal_setup_at_bar(
         visible = [p for p in pivot_lows if p.confirm_idx <= bar_idx] + [
             p for p in pivot_highs if p.confirm_idx <= bar_idx
         ]
-        confirmed = collapse_alternating_pivots(visible)
+        confirmed = sorted(visible, key=lambda p: (p.confirm_idx, p.idx))
 
     if len(confirmed) < 4:
         return None
@@ -474,8 +486,8 @@ class ReversalBreakoutStrategy(BaseStrategy):
     timeframe = "daily"
     universe_scope = "all"
     description = (
-        "Causal fractal Double Bottom & Higher Low breakouts with max stop cap, "
-        "1% risk per trade (20 max positions), QQQ cash sweep, and higher-low trailing stop."
+        "Causal percentage-ZigZag Double Bottom & Higher Low breakouts with 15% stop cap, "
+        "1% risk per trade (12% max position weight, 20 max positions), and QQQ cash sweep."
     )
 
     def prepare_config(
@@ -494,6 +506,9 @@ class ReversalBreakoutStrategy(BaseStrategy):
 
     def max_positions(self, cfg: Any) -> int:
         return int(getattr(cfg, "max_open_positions", 20))
+
+    def max_position_weight(self, cfg: Any) -> float:
+        return float(getattr(cfg, "max_pos_weight", 0.12))
 
     def entry_risk_pct(self, cand: dict[str, Any], cfg: Any) -> float:
         return float(getattr(cfg, "risk_per_trade", 0.01))
@@ -588,12 +603,9 @@ class ReversalBreakoutStrategy(BaseStrategy):
         pivot_lows, pivot_highs = find_confirmed_pivots(
             highs,
             lows,
-            fractal_bars=int(getattr(cfg, "fractal_bars", 10)),
+            zigzag_pct=float(getattr(cfg, "zigzag_pct", 0.10)),
         )
-        merged_pivots = sorted(
-            pivot_lows + pivot_highs,
-            key=lambda p: (p.confirm_idx, p.idx, 0 if p.kind == "LOW" else 1),
-        )
+        merged_pivots = sorted(pivot_lows + pivot_highs, key=lambda p: (p.confirm_idx, p.idx))
         sma50_vals = compute_sma(closes, window=50)
         sma200_vals = compute_sma(closes, window=200)
 
@@ -603,15 +615,13 @@ class ReversalBreakoutStrategy(BaseStrategy):
         np.cumsum(dv, out=dv_cs[1:])
 
         breakouts: dict[int, dict[str, Any]] = {}
-        alt_stack: list[PivotPoint] = []
         piv_pos = 0
         n_pivs = len(merged_pivots)
 
-        for bar_idx in range(len(closes)):
+        for bar_idx in range(max(min_bars - 1, 2), len(closes)):
             while piv_pos < n_pivs and merged_pivots[piv_pos].confirm_idx <= bar_idx:
-                _push_alternating_pivot(alt_stack, merged_pivots[piv_pos])
                 piv_pos += 1
-            if bar_idx < max(min_bars - 1, 2) or len(alt_stack) < 4:
+            if piv_pos < 4:
                 continue
 
             if float(vols[bar_idx]) <= 0.0 or float(closes[bar_idx]) < self.min_price(cfg):
@@ -635,7 +645,7 @@ class ReversalBreakoutStrategy(BaseStrategy):
                 db_tolerance_atr=float(getattr(cfg, "db_tolerance_atr", 1.0)),
                 stop_buffer_atr=float(getattr(cfg, "stop_buffer_atr", 0.1)),
                 max_stop_pct=float(getattr(cfg, "max_stop_pct", 0.15)),
-                confirmed_pivots=alt_stack,
+                confirmed_pivots=merged_pivots[:piv_pos],
             )
             if setup is not None:
                 setup["dollar_volume"] = dv20
@@ -719,7 +729,7 @@ class ReversalBreakoutStrategy(BaseStrategy):
         pivot_lows, pivot_highs = find_confirmed_pivots(
             highs,
             lows,
-            fractal_bars=int(getattr(cfg, "fractal_bars", 10)),
+            zigzag_pct=float(getattr(cfg, "zigzag_pct", 0.10)),
         )
         sma50_vals = compute_sma(closes, window=50)
         sma200_vals = compute_sma(closes, window=200)
@@ -793,9 +803,8 @@ class ReversalBreakoutStrategy(BaseStrategy):
             atr_vals = precomputed["atr_vals"]
             atr_now = float(atr_vals[last_idx]) if last_idx < len(atr_vals) else float("nan")
         else:
-            wing = max(1, int(getattr(cfg, "fractal_bars", 10)))
             work = prepare_ohlcv_df(bars_df, as_of_norm)
-            if len(work) < 2 * wing + 1:
+            if len(work) < 3:
                 return None
             arrays = work.attrs["_ohlc_arrays"]
             dates_d = series_to_day_i64(work["Date"])
@@ -806,7 +815,7 @@ class ReversalBreakoutStrategy(BaseStrategy):
             pivot_lows, _ = find_confirmed_pivots(
                 arrays["high"],
                 arrays["low"],
-                fractal_bars=wing,
+                zigzag_pct=float(getattr(cfg, "zigzag_pct", 0.10)),
             )
             atr_now = float(atr_vals[last_idx])
 

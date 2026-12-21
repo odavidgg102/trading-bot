@@ -2095,12 +2095,12 @@ def test_reversal_breakout_higher_low_and_rejects_uptrend_sideways_ll():
 def test_reversal_breakout_causality_and_trailing_stop_ratchet():
     from strategies.reversal_breakout import ReversalBreakoutStrategy
 
-    # Include noisy 3-4pt mini-ripples inside the downtrend; 10-bar fractal pivots must ignore them.
+    # Include noisy <10% mini-ripples inside the downtrend; 10% ZigZag must ignore them.
     df_base = _build_ohlcv_from_anchors([
         (0, 175.0),
         (130, 160.0),
         (155, 125.0),  # major L_prev2
-        (162, 130.0),  # small noise ripple
+        (162, 130.0),  # small noise ripple (~4%)
         (165, 127.0),  # small noise ripple
         (170, 140.0),  # major H_prev2
         (190, 110.0),  # major L_prev1
@@ -2116,8 +2116,8 @@ def test_reversal_breakout_causality_and_trailing_stop_ratchet():
     extra = _build_ohlcv_from_anchors([
         (0, 109.5),
         (10, 126.0),
-        (20, 115.0),  # new major higher swing low (low = 114.5)
-        (30, 132.0),  # 10 bars later -> confirms fractal low at bar 288
+        (20, 113.0),  # new major higher swing low (low = 112.5, ~11.1% pullback from 126.5)
+        (30, 132.0),  # rallies >10% above 112.5 to confirm it
     ]).iloc[1:].reset_index(drop=True)
     extra["Date"] = pd.bdate_range(df_base["Date"].iloc[-1] + pd.tseries.offsets.BDay(1), periods=len(extra))
     df_full = pd.concat([df_base, extra], ignore_index=True)
@@ -2140,7 +2140,7 @@ def test_reversal_breakout_causality_and_trailing_stop_ratchet():
     new_pivs = [p for p in pre_full["pivot_lows"] if p.idx > 268]
     assert len(new_pivs) == 1
     p_new = new_pivs[0]
-    assert p_new.price == pytest.approx(114.5)
+    assert p_new.price == pytest.approx(112.5)
 
     pos = {
         "entry_date": df_full["Date"].iloc[268].strftime("%Y-%m-%d"),
@@ -2151,10 +2151,10 @@ def test_reversal_breakout_causality_and_trailing_stop_ratchet():
     assert strat.update_trailing_stop(pos, df_full, df_full["Date"].iloc[p_new.confirm_idx - 1], cfg, precomputed=pre_full) is None
     upd = strat.update_trailing_stop(pos, df_full, df_full["Date"].iloc[p_new.confirm_idx], cfg, precomputed=pre_full)
     assert upd is not None
-    assert pos["current_stop"] < upd["new_stop"] < 114.5
+    assert pos["current_stop"] < upd["new_stop"] < 112.5
 
     # A confirmed post-entry swing low at/below consol_low must NOT ratchet stop even if ATR shrinks
-    from strategies.reversal_breakout import PivotPoint, collapse_alternating_pivots, compute_trailing_stop_from_pivots
+    from strategies.reversal_breakout import PivotPoint, compute_trailing_stop_from_pivots, find_confirmed_pivots
     same_low = [PivotPoint(idx=280, price=94.5, confirm_idx=290, kind="LOW")]
     assert compute_trailing_stop_from_pivots(
         current_stop=94.0,
@@ -2167,22 +2167,19 @@ def test_reversal_breakout_causality_and_trailing_stop_ratchet():
         ref_low=94.5,
     ) == (None, None)
 
-    # Consecutive same-side fractals collapse causally to the more extreme pivot
-    raw = [
-        PivotPoint(idx=10, price=100.0, confirm_idx=20, kind="LOW"),
-        PivotPoint(idx=25, price=95.0, confirm_idx=35, kind="LOW"),
-        PivotPoint(idx=40, price=120.0, confirm_idx=50, kind="HIGH"),
-        PivotPoint(idx=55, price=125.0, confirm_idx=65, kind="HIGH"),
-    ]
-    assert [(p.kind, p.price) for p in collapse_alternating_pivots(raw[:1])] == [("LOW", 100.0)]
-    assert [(p.kind, p.price) for p in collapse_alternating_pivots(raw)] == [("LOW", 95.0), ("HIGH", 125.0)]
+    # Shallow <10% pullback (110.0 -> 103.4 = -6%) after an 11% rally must NOT create a swing high or pullback low
+    hi_sh = [100.0, 105.0, 110.0, 106.0, 103.5, 107.0, 115.0]
+    lo_sh = [99.0, 104.0, 109.0, 105.0, 103.4, 106.0, 114.0]
+    pl_sh, ph_sh = find_confirmed_pivots(hi_sh, lo_sh, zigzag_pct=0.10)
+    assert ph_sh == []
+    assert [p.idx for p in pl_sh] == [0]
 
 
 def test_reversal_breakout_detects_first_reversal_with_pending_l2():
     from strategies.reversal_breakout import ReversalBreakoutStrategy
 
-    # Only 2 lows before L2 (L0 -> H_prev -> L1 -> H -> L2 -> break H), and high ATR
-    # so L2 is still a pending low on the breakout bar (confirmed H is already visible).
+    # Only 2 lows before L2 (L0 -> H_prev -> L1 -> H -> L2 -> break H), and
+    # L2 is still unconfirmed on the breakout bar (confirmed H is already visible).
     df = _build_ohlcv_from_anchors([
         (0, 175.0),
         (160, 155.0),
@@ -2190,7 +2187,7 @@ def test_reversal_breakout_detects_first_reversal_with_pending_l2():
         (205, 136.0),  # H_prev
         (225, 88.0),   # L1 < L0 (below falling SMA50 < SMA200)
         (240, 108.0),  # H < H_prev (neckline = 108.5)
-        (248, 97.0),   # L2 higher low (low = 96.5; 108.5 - 96.5 = 12)
+        (248, 97.0),   # L2 higher low (low = 96.5; 108.5 -> 96.5 = 11.1%)
         (254, 107.0),
         (255, 110.0),  # breakout above 108.5 on bar 255
     ])
@@ -2204,14 +2201,28 @@ def test_reversal_breakout_detects_first_reversal_with_pending_l2():
     assert 95.5 < cand["initial_stop"] < 96.5
 
 
-def test_reversal_breakout_stop_cap_and_cash_sweep():
+def test_reversal_breakout_stop_cap_position_cap_and_cash_sweep():
     from strategies.reversal_breakout import ReversalBreakoutStrategy
 
     strat = ReversalBreakoutStrategy()
     cfg = strat.prepare_config()
 
     assert strat.max_positions(cfg) == 20
+    assert strat.max_position_weight(cfg) == pytest.approx(0.12)
     assert strat.cash_sweep_ticker(cfg) == "QQQ"
+
+    # Tight 4.2% stop (ADC-style) must be capped at 12% of equity instead of 24%
+    shares, fill, _ = compute_shares_for_entry(
+        equity=100_000.0,
+        cash=100_000.0,
+        raw_entry_price=70.94,
+        initial_stop=67.99,
+        avg_dollar_volume=50_000_000.0,
+        slippage_bps=0.0,
+        risk_pct=strat.entry_risk_pct({}, cfg),
+        max_position_weight=strat.max_position_weight(cfg),
+    )
+    assert shares * fill <= 100_000.0 * 0.12 + 1e-6
 
     # Wide stop (~19.2% > 15% max_stop_pct) must be rejected by evaluate_entry
     df_wide = _build_ohlcv_from_anchors([
