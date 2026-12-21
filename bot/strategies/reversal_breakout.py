@@ -25,18 +25,19 @@ percentage filters or magic scoring weights:
 - **Entry:** First close strictly breaking above `H` since `L2` formed, with
   the pattern low unbroken since `L2`.
 - **Stop Loss:** Just below the pattern low (`pattern_low - max(0.01, stop_buffer_atr * ATR14)`).
-- **Position Risk:** Fixed **1% of account equity per trade** (`entry_notional_pct -> None`,
-  `entry_risk_pct -> 0.01`).
+  Entries whose stop is wider than `max_stop_pct` (default `0.15` = 15%) are skipped
+  so positions aren't shrunk into tiny slots by bloated stops.
+- **Position Risk & Deployment:** Fixed **1% of account equity per trade**
+  (`entry_notional_pct -> None`, `entry_risk_pct -> 0.01`), `max_positions = 20`
+  (so capital can stay ~fully deployed at 1% risk per trade), and idle cash is
+  swept into **`QQQ`** via `resolve_cash_sweep_ticker(default="QQQ")`.
+- **Causal Quality Filter (Point-in-Time SEC EDGAR, `filed <= session_date`):**
+  Requires operating company (`sec_sector_flag == 0`) with positive TTM
+  Operating Income, positive TTM Free Cash Flow, and Piotroski F-Score
+  `>= min_piotroski` (default `5`, when `piotroski_available >= 7`).
 - **Trailing Stop:** Ratchets strictly upward just below each newly confirmed
-  major swing low formed after entry.
-- **Tie-Break Ranking:** Pure breakout participation (`volume / 20-bar avg volume`),
-  no composite score weights.
-
-Only 4 explicit parameters exist across the entire strategy:
-1. `risk_per_trade = 0.01` (user-specified)
-2. `zigzag_atr_mult = 4.0` (minimum reversal in `ATR14` units to confirm a major swing point)
-3. `db_tolerance_atr = 1.0` (1 normal day's range separating Double Bottom from Higher/Lower Low)
-4. `stop_buffer_atr = 0.1` (tiny volatility cushion placing the stop just below the low)
+  major swing low formed after entry (unchanged `4.0× ATR14` ZigZag).
+- **Ranking:** Highest `piotroski_score`, then breakout participation (`vol_ratio`).
 """
 
 from __future__ import annotations
@@ -49,7 +50,16 @@ from typing import Any, Sequence
 import numpy as np
 import pandas as pd
 
-from strategies._common import NON_EQUITY_EXCLUSIONS
+from strategies._common import (
+    NON_EQUITY_EXCLUSIONS,
+    resolve_bool_override,
+    resolve_cash_sweep_ticker,
+)
+from strategies._sec_fundamentals import (
+    FundamentalTimeline,
+    get_fundamental_timeline,
+    prefetch_fundamental_timelines,
+)
 from strategies.base import BaseStrategy, BaseStrategyConfig
 from time_utils import day_i64_to_str, prepare_ohlcv_df, series_to_day_i64, to_day_i64, to_naive_market_ts
 
@@ -72,7 +82,12 @@ class ReversalBreakoutConfig(BaseStrategyConfig):
     zigzag_atr_mult: float = 4.0
     db_tolerance_atr: float = 1.0
     stop_buffer_atr: float = 0.1
+    max_stop_pct: float = 0.15
     risk_per_trade: float = 0.01
+    max_open_positions: int = 20
+    cash_sweep_symbol: str | None = "QQQ"
+    use_quality_filter: bool = True
+    min_piotroski: int = 5
 
     @property
     def min_strategy_bars(self) -> int:
@@ -102,7 +117,12 @@ class ReversalBreakoutConfig(BaseStrategyConfig):
             zigzag_atr_mult=float(os.environ.get("RB_ZIGZAG_ATR_MULT", 4.0)),
             db_tolerance_atr=float(os.environ.get("RB_DB_TOLERANCE_ATR", 1.0)),
             stop_buffer_atr=float(os.environ.get("RB_STOP_BUFFER_ATR", 0.1)),
+            max_stop_pct=float(os.environ.get("RB_MAX_STOP_PCT", 0.15)),
             risk_per_trade=float(os.environ.get("RB_RISK_PER_TRADE", 0.01)),
+            max_open_positions=int(os.environ.get("RB_MAX_POSITIONS", 20)),
+            cash_sweep_symbol=resolve_cash_sweep_ticker(default="QQQ"),
+            use_quality_filter=resolve_bool_override("RB_USE_QUALITY_FILTER", True),
+            min_piotroski=int(os.environ.get("RB_MIN_PIOTROSKI", 5)),
         )
 
 
@@ -284,6 +304,7 @@ def detect_reversal_setup_at_bar(
     *,
     db_tolerance_atr: float = 1.0,
     stop_buffer_atr: float = 0.1,
+    max_stop_pct: float = 0.15,
     merged_pivots: Sequence[PivotPoint] | None = None,
     piv_end_pos: int | None = None,
 ) -> dict[str, Any] | None:
@@ -403,6 +424,9 @@ def detect_reversal_setup_at_bar(
     initial_stop = compute_stop_price(pattern_low=pattern_low, atr_value=atr_now, stop_buffer_atr=stop_buffer_atr)
     if initial_stop <= 0.0 or initial_stop >= close_now:
         return None
+    stop_dist_frac = (close_now - initial_stop) / close_now
+    if max_stop_pct > 0.0 and stop_dist_frac > max_stop_pct:
+        return None
 
     # Observable breakout participation (20-bar avg volume for tie-break ranking only).
     v_start = max(0, bar_idx - 19)
@@ -476,9 +500,18 @@ class ReversalBreakoutStrategy(BaseStrategy):
     timeframe = "daily"
     universe_scope = "all"
     description = (
-        "Pure-structure Double Bottom & Downtrend Higher Low breakouts above prior swing high, "
-        "stop just below the low, 1% account risk per trade."
+        "ATR ZigZag Double Bottom & Higher Low breakouts with max stop cap, "
+        "1% risk per trade (20 max positions), QQQ cash sweep, and SEC quality filter."
     )
+
+    def __init__(self) -> None:
+        self._timelines: dict[str, FundamentalTimeline | None] = {}
+
+    def set_quality_timelines(self, timelines: dict[str, FundamentalTimeline | None]) -> None:
+        """Inject preloaded/synthetic point-in-time SEC timelines (useful in tests)."""
+        self._timelines = {
+            str(k).upper().strip().replace(".", "-"): v for k, v in timelines.items()
+        }
 
     def prepare_config(
         self,
@@ -492,7 +525,10 @@ class ReversalBreakoutStrategy(BaseStrategy):
         return cfg
 
     def min_history_bars(self, cfg: Any) -> int:
-        return int(getattr(cfg, "min_strategy_bars", 30))
+        return int(getattr(cfg, "min_strategy_bars", 200))
+
+    def max_positions(self, cfg: Any) -> int:
+        return int(getattr(cfg, "max_open_positions", 20))
 
     def entry_risk_pct(self, cand: dict[str, Any], cfg: Any) -> float:
         return float(getattr(cfg, "risk_per_trade", 0.01))
@@ -501,7 +537,87 @@ class ReversalBreakoutStrategy(BaseStrategy):
         return None
 
     def cash_sweep_ticker(self, cfg: Any) -> str | None:
-        return None
+        return getattr(cfg, "cash_sweep_symbol", None)
+
+    def prefetch_backtest_data(
+        self,
+        tickers: list[str],
+        start_ts: pd.Timestamp,
+        end_ts: pd.Timestamp,
+        cfg: Any,
+    ) -> None:
+        if not bool(getattr(cfg, "use_quality_filter", True)):
+            return
+        missing = [
+            str(t).upper().strip().replace(".", "-")
+            for t in tickers
+            if str(t).upper().strip().replace(".", "-") not in self._timelines
+        ]
+        if missing:
+            loaded = prefetch_fundamental_timelines(missing)
+            self._timelines.update(loaded)
+
+    def _quality_snapshot_for(self, ticker: str, day_i64: int) -> dict[str, float] | None:
+        tk = str(ticker or "").upper().strip().replace(".", "-")
+        if not tk:
+            return None
+        if tk not in self._timelines:
+            self._timelines[tk] = get_fundamental_timeline(tk)
+        tl = self._timelines.get(tk)
+        if tl is None:
+            return None
+        return tl.as_of(day_i64)
+
+    def accept_candidate(self, cand: dict[str, Any], cfg: Any) -> tuple[bool, str]:
+        max_stop_pct = float(getattr(cfg, "max_stop_pct", 0.15))
+        close_px = float(cand.get("close", 0.0))
+        init_stop = float(cand.get("initial_stop", 0.0))
+        if max_stop_pct > 0.0 and close_px > 0.0:
+            stop_frac = (close_px - init_stop) / close_px
+            if stop_frac > max_stop_pct:
+                return False, f"stop {stop_frac * 100:.1f}% > max {max_stop_pct * 100:.1f}%"
+
+        if not bool(getattr(cfg, "use_quality_filter", True)):
+            return True, ""
+
+        tk = str(cand.get("ticker", "") or "").upper().strip()
+        cand_date = cand.get("date")
+        if not tk or cand_date is None:
+            return False, "missing ticker/date for quality filter"
+
+        snap = self._quality_snapshot_for(tk, to_day_i64(cand_date))
+        if snap is None:
+            return False, "missing SEC fundamentals"
+        if float(snap.get("sec_sector_flag", 0.0)) != 0.0:
+            return False, "non-operating sector (bank/REIT/utility)"
+
+        ttm_op = float(snap.get("ttm_op_income", float("nan")))
+        ttm_fcf = float(snap.get("ttm_fcf", float("nan")))
+        if not (math.isfinite(ttm_op) and ttm_op > 0.0):
+            return False, "non-positive TTM operating income"
+        if not (math.isfinite(ttm_fcf) and ttm_fcf > 0.0):
+            return False, "non-positive TTM free cash flow"
+
+        min_pio = int(getattr(cfg, "min_piotroski", 5))
+        pio_avail = float(snap.get("piotroski_available", 0.0))
+        pio_score = float(snap.get("piotroski_score", float("nan")))
+        if min_pio > 0 and pio_avail >= 7.0 and math.isfinite(pio_score) and pio_score < min_pio:
+            return False, f"Piotroski {int(pio_score)}/{int(pio_avail)} < {min_pio}"
+
+        cand["piotroski_score"] = int(pio_score) if math.isfinite(pio_score) else None
+        cand["piotroski_available"] = int(pio_avail) if math.isfinite(pio_avail) else 0
+        cand["ttm_fcf"] = round(ttm_fcf, 2)
+        cand["ttm_op_income"] = round(ttm_op, 2)
+        return True, ""
+
+    def rank_key(self, cand: dict[str, Any]) -> tuple[Any, ...]:
+        pio = cand.get("piotroski_score")
+        pio_val = float(pio) if pio is not None and math.isfinite(float(pio)) else -1.0
+        return (
+            -pio_val,
+            -float(cand.get("vol_ratio", 0.0)),
+            str(cand.get("ticker", "")),
+        )
 
     def _build_candidate(
         self,
@@ -613,6 +729,7 @@ class ReversalBreakoutStrategy(BaseStrategy):
                 sma200_vals=sma200_vals,
                 db_tolerance_atr=float(getattr(cfg, "db_tolerance_atr", 1.0)),
                 stop_buffer_atr=float(getattr(cfg, "stop_buffer_atr", 0.1)),
+                max_stop_pct=float(getattr(cfg, "max_stop_pct", 0.15)),
                 merged_pivots=merged_pivots,
                 piv_end_pos=piv_pos,
             )
@@ -716,6 +833,7 @@ class ReversalBreakoutStrategy(BaseStrategy):
             sma200_vals=sma200_vals,
             db_tolerance_atr=float(getattr(cfg, "db_tolerance_atr", 1.0)),
             stop_buffer_atr=float(getattr(cfg, "stop_buffer_atr", 0.1)),
+            max_stop_pct=float(getattr(cfg, "max_stop_pct", 0.15)),
         )
         if setup is None:
             return {"date": None}
@@ -739,6 +857,7 @@ class ReversalBreakoutStrategy(BaseStrategy):
             "neckline_date": str(cand.get("neckline_date", "")),
             "neckline_price": round(float(cand.get("neckline_price", 0.0)), 2),
             "stop_distance_pct": round(float(cand.get("stop_distance_pct", 0.0)), 2),
+            "piotroski_score": cand.get("piotroski_score"),
         })
         return fields
 

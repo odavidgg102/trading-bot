@@ -1957,19 +1957,19 @@ def _build_ohlcv_from_anchors(anchors: list[tuple[int, float]], volume: float = 
 def test_reversal_breakout_double_bottom_and_one_percent_risk():
     from strategies.reversal_breakout import ReversalBreakoutStrategy
 
-    # Clear 250-bar downtrend: L_prev2(125) -> H_prev2(140) -> L_prev1(110) -> H_prev1(126) -> L1(90) -> H(108) -> L2(90.5) -> break 108.5
+    # Clear downtrend with compact Double Bottom (stop ~13.8% <= 15% max_stop_pct)
     df = _build_ohlcv_from_anchors([
         (0, 175.0),
         (130, 160.0),
         (155, 125.0),  # L_prev2
         (170, 140.0),  # H_prev2
-        (190, 110.0),  # L_prev1 < L_prev2
-        (205, 126.0),  # H_prev1 < H_prev2
-        (225, 90.0),   # L1 < L_prev1 (low = 89.5, below falling SMA50 < SMA200)
-        (240, 108.0),  # H < H_prev1 (neckline = 108.5)
-        (255, 90.5),   # L2 (low = 90.0, within 1 ATR of L1)
+        (190, 110.0),  # L_prev1
+        (205, 126.0),  # H_prev1
+        (225, 95.0),   # L1 (low = 94.5, below falling SMA50 < SMA200)
+        (240, 108.0),  # H (neckline = 108.5)
+        (255, 95.5),   # L2 (low = 95.0, within 1 ATR of L1)
         (267, 107.0),
-        (268, 110.5),  # fresh breakout close above 108.5
+        (268, 109.5),  # fresh breakout close above 108.5 (~13.9% stop distance)
     ])
     df.attrs["ticker"] = "DBOT"
     strat = ReversalBreakoutStrategy()
@@ -1978,7 +1978,7 @@ def test_reversal_breakout_double_bottom_and_one_percent_risk():
     cand = strat.evaluate_entry(df, df["Date"].iloc[-1], cfg)
     assert cand["date"] is not None
     assert cand["pattern_type"] == "DOUBLE_BOTTOM"
-    assert 88.5 < cand["initial_stop"] < 89.5
+    assert 93.5 < cand["initial_stop"] < 94.5
     assert strat.entry_notional_pct(cand, cfg) is None
     assert strat.entry_risk_pct(cand, cfg) == pytest.approx(0.01)
 
@@ -2105,16 +2105,16 @@ def test_reversal_breakout_causality_and_trailing_stop_ratchet():
         (170, 140.0),  # major H_prev2
         (190, 110.0),  # major L_prev1
         (205, 126.0),  # major H_prev1
-        (225, 90.0),   # major L1
+        (225, 95.0),   # major L1
         (240, 108.0),  # major H neckline
-        (255, 90.5),   # major L2
+        (255, 95.5),   # major L2
         (267, 107.0),
-        (268, 110.5),  # fresh breakout close above 108.5
+        (268, 109.5),  # fresh breakout close above 108.5 (~13.9% stop distance)
     ])
     df_base.attrs["ticker"] = "CAUS"
 
     extra = _build_ohlcv_from_anchors([
-        (0, 110.5),
+        (0, 109.5),
         (10, 126.0),
         (20, 115.0),  # new major higher swing low (low = 114.5)
         (30, 132.0),  # rallies far enough (>4 ATR) to confirm it
@@ -2177,5 +2177,59 @@ def test_reversal_breakout_detects_first_reversal_with_pending_l2():
     assert cand["date"] is not None
     assert cand["pattern_type"] == "HIGHER_LOW"
     assert 95.5 < cand["initial_stop"] < 96.5
+
+
+def test_reversal_breakout_stop_cap_cash_sweep_and_quality_filter():
+    from strategies._sec_fundamentals import FundamentalTimeline
+    from strategies.reversal_breakout import ReversalBreakoutStrategy
+
+    strat = ReversalBreakoutStrategy()
+    cfg = strat.prepare_config()
+
+    assert strat.max_positions(cfg) == 20
+    assert strat.cash_sweep_ticker(cfg) == "QQQ"
+
+    # Wide stop (~19.2% > 15% max_stop_pct) must be rejected by evaluate_entry
+    df_wide = _build_ohlcv_from_anchors([
+        (0, 175.0), (130, 160.0), (155, 125.0), (170, 140.0), (190, 110.0),
+        (205, 126.0), (225, 90.0), (240, 108.0), (255, 90.5), (267, 107.0), (268, 110.5),
+    ])
+    df_wide.attrs["ticker"] = "WIDE"
+    assert strat.evaluate_entry(df_wide, df_wide["Date"].iloc[-1], cfg)["date"] is None
+
+    # Inject synthetic point-in-time SEC timelines (causal: filed <= session_date)
+    strat.set_quality_timelines({
+        "GOOD": FundamentalTimeline.from_synthetic_records([{
+            "filed_date": "2024-08-01", "ttm_op_income": 100.0, "ttm_fcf": 80.0,
+            "piotroski_score": 7.0, "piotroski_available": 9.0, "sec_sector_flag": 0.0,
+        }]),
+        "BURN": FundamentalTimeline.from_synthetic_records([{
+            "filed_date": "2024-08-01", "ttm_op_income": 50.0, "ttm_fcf": -10.0,
+            "piotroski_score": 7.0, "piotroski_available": 9.0, "sec_sector_flag": 0.0,
+        }]),
+        "LOWP": FundamentalTimeline.from_synthetic_records([{
+            "filed_date": "2024-08-01", "ttm_op_income": 50.0, "ttm_fcf": 40.0,
+            "piotroski_score": 3.0, "piotroski_available": 9.0, "sec_sector_flag": 0.0,
+        }]),
+        "FUTR": FundamentalTimeline.from_synthetic_records([{
+            "filed_date": "2026-01-01", "ttm_op_income": 100.0, "ttm_fcf": 80.0,
+            "piotroski_score": 8.0, "piotroski_available": 9.0, "sec_sector_flag": 0.0,
+        }]),
+        "BANK": FundamentalTimeline.from_synthetic_records([{
+            "filed_date": "2024-08-01", "ttm_op_income": 100.0, "ttm_fcf": 80.0,
+            "piotroski_score": 8.0, "piotroski_available": 9.0, "sec_sector_flag": 1.0,
+        }]),
+    })
+
+    base = {"date": pd.Timestamp("2025-01-15"), "close": 100.0, "initial_stop": 90.0, "vol_ratio": 1.5}
+    ok_good, _ = strat.accept_candidate({**base, "ticker": "GOOD"}, cfg)
+    assert ok_good is True
+    assert strat.accept_candidate({**base, "ticker": "BURN"}, cfg)[0] is False
+    assert strat.accept_candidate({**base, "ticker": "LOWP"}, cfg)[0] is False
+    assert strat.accept_candidate({**base, "ticker": "FUTR"}, cfg)[0] is False
+    assert strat.accept_candidate({**base, "ticker": "BANK"}, cfg)[0] is False
+    assert strat.accept_candidate({**base, "ticker": "MISS"}, cfg)[0] is False
+    assert strat.accept_candidate({**base, "ticker": "GOOD", "initial_stop": 80.0}, cfg)[0] is False
+
 
 

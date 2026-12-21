@@ -25,7 +25,7 @@ This project contains **two completely decoupled components** that communicate *
 └────────────────────────────────────────────────────────────────┘
 ```
 
-- Currently registered strategies: **`reversal_breakout` (Daily `1D`, default)** — pure Dow-Theory Double Bottom & Downtrend Higher Low breakouts above prior major swing high (`zigzag_atr_mult=4.0`, `1.0× ATR14` classification, `0.1× ATR14` stop buffer, 1% account risk per trade, major higher-low trail).
+- Currently registered strategies: **`reversal_breakout` (Daily `1D`, default)** — ATR ZigZag (`4.0× ATR14`) Double Bottom & Higher Low breakouts, `15%` max stop cap, `1%` risk/trade across up to `20` positions, `QQQ` cash sweep, and causal SEC EDGAR quality filter (`OpInc > 0`, `FCF > 0`, `Piotroski >= 5`).
 - The local React dashboard persists imported account snapshots in browser `localStorage` (`breakout_ledger_accounts_v2`) and starts empty until JSON account files are imported.
 
 ---
