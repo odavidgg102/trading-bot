@@ -16,19 +16,26 @@ Adaptive, strictly causal **Trough-to-Base** reversal strategy (Stage 1 -> Stage
      Bases, and flat Stage 1 consolidations.
    - Requires:
      - **No new low** for at least `min_base_bars` (default `45`, ~2 months).
-     - **Volatility cooled off:** `ATR14[bar_idx] < ATR14[trough_idx]` **and**
-       genuinely calm pre-breakout volatility (`ATR14[bar_idx - 1] / close[bar_idx - 1]`
-       `<= max_natr_pct`, default `0.045` = `4.5%`).
-     - **No shock gap-downs inside the base:** every overnight gap in
-       `[trough_idx + 1, bar_idx - 1]` stays above `-max_base_gap_down_pct`
-       (default `0.08` = `-8%`). Constructive gap-up shelves remain allowed.
-     - **Pause under a ceiling:** `base_high_idx` (highest high since `trough_idx`
-       prior to today) occurred at least 2 bars before the breakout bar.
+     - **Volatility cooled off and alive:** `ATR14[bar_idx] < ATR14[trough_idx]`,
+       calm pre-breakout volatility (`ATR14[bar_idx - 1] / close[bar_idx - 1]`
+       between `min_natr_pct` = `0.8%` to skip buyout flatlines and `max_natr_pct`
+       = `4.5%` to skip unstable stocks).
+     - **No extreme overnight shocks inside the base:** every overnight gap in
+       `[trough_idx + 1, bar_idx - 1]` stays within `[-max_base_gap_down_pct,
+       +max_base_gap_up_pct]` (defaults `-8%` / `+30%`). Constructive earnings
+       gap-up shelves stay allowed; buyout jumps and crash shocks are skipped.
+     - **Real pause under a ceiling:** `base_high_idx` (highest high since
+       `trough_idx` prior to today) occurred at least `min_pause_bars` (default
+       `8`, ~1.5–2 weeks) before the breakout bar so 2-day stalls in V-rallies
+       don't trigger.
 3. **Breakout Entry & Risk Rules:**
    - **Buy:** First daily close strictly above `base_high`.
-   - **Stage 2 Trend Confirmation:** Requires `close > SMA200` on breakout day
-     (`RB_REQUIRE_ABOVE_SMA200=true`) and a flattened/rising `SMA200` over the
-     last `sma200_slope_bars` (default `20`, `RB_REQUIRE_FLAT_SMA200=true`).
+   - **Stage 2 Trend Confirmation (Not Over-Extended):** Requires
+     `close > SMA200` (`RB_REQUIRE_ABOVE_SMA200=true`), a flattened/rising
+     `SMA200` over the last `sma200_slope_bars` (default `20`,
+     `RB_REQUIRE_FLAT_SMA200=true`), and pre-breakout price not already
+     over-extended above `SMA200` (`close[prev] / SMA200[prev] - 1 <= 0.30`,
+     `RB_MAX_EXT_ABOVE_SMA200=0.30`).
    - **Market Regime Filter:** Requires `SPY > SMA200` (`RB_USE_SPY_REGIME=true`)
      so entries pause during bear markets like 2022.
    - **Stop Loss:** Just below the lowest low between `base_high_idx` and the
@@ -36,9 +43,9 @@ Adaptive, strictly causal **Trough-to-Base** reversal strategy (Stage 1 -> Stage
      with a `0.1 × ATR14` buffer.
    - **Stop-Width Cap:** Rejects entries wider than `max_stop_pct` (default
      `0.15` = `15%`) to keep out ultra-volatile speculative crashes.
-   - **Sizing & Deployment:** Fixed **1% equity risk/trade**, capped at **`12%`
-     max position weight**, up to **`20` open positions**, idle cash swept into
-     **`QQQ`**.
+   - **Sizing & Deployment:** Fixed **1% equity risk/trade**, capped at **`18%`
+     max position weight** (so calm bases aren't under-sized), up to **`20` open
+     positions**, idle cash swept into **`QQQ`**.
    - **Trailing Stop:** Ratchets strictly upward beneath newly confirmed
      **higher** major `4.0× ATR14` ZigZag swing lows after entry.
    - **Ranking:** Breakout participation (`vol_ratio`).
@@ -87,16 +94,20 @@ class ReversalBreakoutConfig(BaseStrategyConfig):
     timeframe: str = "daily"
     lookback_bars: int = 252
     min_base_bars: int = 45
+    min_pause_bars: int = 8
     zigzag_atr_mult: float = 4.0
     stop_buffer_atr: float = 0.1
     max_stop_pct: float = 0.15
+    min_natr_pct: float = 0.008
     max_natr_pct: float = 0.045
     max_base_gap_down_pct: float = 0.08
+    max_base_gap_up_pct: float = 0.30
+    max_ext_above_sma200: float = 0.30
     require_above_sma200: bool = True
     require_flat_sma200: bool = True
     sma200_slope_bars: int = 20
     risk_per_trade: float = 0.01
-    max_pos_weight: float = 0.12
+    max_pos_weight: float = 0.18
     max_open_positions: int = 20
     cash_sweep_symbol: str | None = "QQQ"
     use_spy_regime: bool = True
@@ -128,16 +139,20 @@ class ReversalBreakoutConfig(BaseStrategyConfig):
             max_tickers=base.max_tickers,
             lookback_bars=max(60, int(os.environ.get("RB_LOOKBACK_BARS", 252))),
             min_base_bars=max(5, int(os.environ.get("RB_MIN_BASE_BARS", 45))),
+            min_pause_bars=max(2, int(os.environ.get("RB_MIN_PAUSE_BARS", 8))),
             zigzag_atr_mult=float(os.environ.get("RB_ZIGZAG_ATR_MULT", 4.0)),
             stop_buffer_atr=float(os.environ.get("RB_STOP_BUFFER_ATR", 0.1)),
             max_stop_pct=float(os.environ.get("RB_MAX_STOP_PCT", 0.15)),
+            min_natr_pct=max(0.0, float(os.environ.get("RB_MIN_NATR_PCT", 0.008))),
             max_natr_pct=float(os.environ.get("RB_MAX_NATR_PCT", 0.045)),
             max_base_gap_down_pct=float(os.environ.get("RB_MAX_BASE_GAP_DOWN_PCT", 0.08)),
+            max_base_gap_up_pct=float(os.environ.get("RB_MAX_BASE_GAP_UP_PCT", 0.30)),
+            max_ext_above_sma200=float(os.environ.get("RB_MAX_EXT_ABOVE_SMA200", 0.30)),
             require_above_sma200=resolve_bool_override("RB_REQUIRE_ABOVE_SMA200", True),
             require_flat_sma200=resolve_bool_override("RB_REQUIRE_FLAT_SMA200", True),
             sma200_slope_bars=max(5, int(os.environ.get("RB_SMA200_SLOPE_BARS", 20))),
             risk_per_trade=float(os.environ.get("RB_RISK_PER_TRADE", 0.01)),
-            max_pos_weight=max(0.01, float(os.environ.get("RB_MAX_POSITION_WEIGHT", 0.12))),
+            max_pos_weight=max(0.01, float(os.environ.get("RB_MAX_POSITION_WEIGHT", 0.18))),
             max_open_positions=int(os.environ.get("RB_MAX_POSITIONS", 20)),
             cash_sweep_symbol=resolve_cash_sweep_ticker(default="QQQ"),
             use_spy_regime=resolve_bool_override("RB_USE_SPY_REGIME", True),
@@ -347,10 +362,14 @@ def detect_adaptive_base_breakout(
     opens: Sequence[float] | None = None,
     lookback_bars: int = 252,
     min_base_bars: int = 45,
+    min_pause_bars: int = 8,
     stop_buffer_atr: float = 0.1,
     max_stop_pct: float = 0.15,
+    min_natr_pct: float = 0.008,
     max_natr_pct: float = 0.045,
     max_base_gap_down_pct: float = 0.08,
+    max_base_gap_up_pct: float = 0.30,
+    max_ext_above_sma200: float = 0.30,
     require_above_sma200: bool = True,
     require_flat_sma200: bool = True,
     sma200_slope_bars: int = 20,
@@ -363,14 +382,14 @@ def detect_adaptive_base_breakout(
        and `close[trough_idx] < SMA200[trough_idx]`.
     3. Adaptive stabilization since `trough_idx`:
        - Held without a new low for >= `min_base_bars`
-       - Volatility cooled off (`ATR14[bar_idx] < ATR14[trough_idx]`) and genuinely
-         calm pre-breakout (`ATR14[bar_idx - 1] / close[bar_idx - 1] <= max_natr_pct`)
-       - No sharp overnight gap-down shock inside `[trough_idx + 1, bar_idx - 1]`
-         exceeding `-max_base_gap_down_pct` (gap-up shelves stay allowed)
-       - Ceiling `base_high` occurred at least 2 bars prior (`base_high_idx <= bar_idx - 2`)
-    4. Fresh close strictly above `base_high` (and above a flattened/rising `SMA200`
-       when enabled), stop below post-ceiling pullback low (or `trough_low`),
-       capped at `max_stop_pct`.
+       - Volatility cooled off (`ATR14[bar_idx] < ATR14[trough_idx]`), calm but
+         not buyout-flatlined (`min_natr_pct <= ATR14[prev] / close[prev] <= max_natr_pct`)
+       - Overnight gaps inside `[trough_idx + 1, bar_idx - 1]` stay within
+         `[-max_base_gap_down_pct, +max_base_gap_up_pct]`
+       - Ceiling `base_high` occurred at least `min_pause_bars` prior
+    4. Fresh close strictly above `base_high`, above a flattened/rising `SMA200`
+       without excessive pre-breakout extension above `SMA200`, stop below
+       post-ceiling pullback low (or `trough_low`), capped at `max_stop_pct`.
     """
     if bar_idx < 2 or bar_idx >= len(closes):
         return None
@@ -431,7 +450,7 @@ def detect_adaptive_base_breakout(
     if not math.isfinite(sma200_ref) or sma200_trough >= sma200_ref:
         return None
 
-    # 3. Volatility cooled off since the trough panic AND is genuinely calm pre-breakout.
+    # 3. Volatility cooled off since trough panic, calm pre-breakout, and not buyout-flatlined.
     if bar_idx >= len(atr_vals) or trough_idx >= len(atr_vals):
         return None
     atr_now = float(atr_vals[bar_idx])
@@ -442,16 +461,21 @@ def detect_adaptive_base_breakout(
     if atr_now >= atr_trough:
         return None
     pre_natr = atr_prev / close_prev if close_prev > 0.0 else float("inf")
+    if min_natr_pct > 0.0 and pre_natr < min_natr_pct:
+        return None
     if max_natr_pct > 0.0 and pre_natr > max_natr_pct:
         return None
 
-    # No sharp overnight gap-down shocks inside the base (gap-up shelves stay allowed).
-    if opens is not None and max_base_gap_down_pct > 0.0:
+    # No shock gap-downs or buyout-sized gap-ups inside the base.
+    if opens is not None and (max_base_gap_down_pct > 0.0 or max_base_gap_up_pct > 0.0):
         for k in range(trough_idx + 1, bar_idx):
             prev_c = float(closes[k - 1])
             open_k = float(opens[k])
             if math.isfinite(prev_c) and math.isfinite(open_k) and prev_c > 0.0:
-                if (open_k - prev_c) / prev_c < -max_base_gap_down_pct:
+                gap_pct = (open_k - prev_c) / prev_c
+                if max_base_gap_down_pct > 0.0 and gap_pct < -max_base_gap_down_pct:
+                    return None
+                if max_base_gap_up_pct > 0.0 and gap_pct > max_base_gap_up_pct:
                     return None
 
     # Ceiling (`base_high`) formed during stabilization strictly before today.
@@ -465,16 +489,17 @@ def detect_adaptive_base_breakout(
     if base_high_idx < 0 or base_high <= trough_low:
         return None
 
-    # Require a pause/pullback under the ceiling (not a vertical straight-up rally).
-    if base_high_idx > bar_idx - 2:
+    # Require a meaningful pause/pullback under the ceiling (reject 2-day stalls in V-rallies).
+    pause_bars = max(2, int(min_pause_bars))
+    if base_high_idx > bar_idx - pause_bars:
         return None
 
     # Fresh daily close strictly above `base_high`.
     if close_now <= base_high or close_prev > base_high:
         return None
 
-    # Stage 2 confirmation: close above SMA200 and flattened/rising SMA200 slope.
-    if require_above_sma200 or require_flat_sma200:
+    # Stage 2 confirmation: above a flattened/rising SMA200 without excessive pre-breakout extension.
+    if require_above_sma200 or require_flat_sma200 or max_ext_above_sma200 > 0.0:
         if bar_idx >= len(sma200_vals):
             return None
         sma200_now = float(sma200_vals[bar_idx])
@@ -487,6 +512,11 @@ def detect_adaptive_base_breakout(
             if slope_idx >= 0:
                 sma200_prior = float(sma200_vals[slope_idx])
                 if math.isfinite(sma200_prior) and sma200_now < sma200_prior:
+                    return None
+        if max_ext_above_sma200 > 0.0:
+            sma200_prev = float(sma200_vals[bar_idx - 1])
+            if math.isfinite(sma200_prev) and sma200_prev > 0.0:
+                if (close_prev / sma200_prev) - 1.0 > max_ext_above_sma200:
                     return None
 
     # 4. Stop anchor: tighter higher low after the ceiling if one formed, else trough_low.
@@ -566,9 +596,10 @@ def _spy_regime_allows(bench_close: pd.Series | None, target_day_i64: int, cfg: 
 class ReversalBreakoutStrategy(BaseStrategy):
     """
     Daily 1D adaptive Trough-to-Base reversal strategy:
-    falling SMA200 downtrend -> calm, shock-free base (>= 45d, pre-breakout NATR <= 4.5%)
-    -> first close above base ceiling & flattened/rising SMA200, SPY > SMA200 filter,
-    15% max stop cap, 1% risk (12% max position weight, 20 max positions), QQQ sweep,
+    falling SMA200 downtrend -> calm, alive base (>= 45d, 0.8% <= NATR <= 4.5%,
+    no shock gap-downs or buyout gap-ups, >= 8d pause under ceiling) -> first close
+    above ceiling & flat/rising SMA200 (pre-breakout ext <= 30%), SPY > SMA200 filter,
+    15% max stop cap, 1% risk (18% max weight, 20 max positions), QQQ sweep,
     and 4.0x ATR14 higher-low trailing stop.
     """
 
@@ -576,8 +607,8 @@ class ReversalBreakoutStrategy(BaseStrategy):
     timeframe = "daily"
     universe_scope = "all"
     description = (
-        "Adaptive Trough-to-Base breakouts (falling SMA200 -> calm >=45d base -> "
-        "break ceiling above flat/rising SMA200) with SPY > SMA200 filter, 15% stop cap, and QQQ sweep."
+        "Adaptive Trough-to-Base breakouts (falling SMA200 -> calm >=45d base with >=8d pause -> "
+        "break ceiling near flat/rising SMA200) with SPY > SMA200, 15% stop cap, 18% weight cap, QQQ sweep."
     )
 
     def prepare_config(
@@ -598,7 +629,7 @@ class ReversalBreakoutStrategy(BaseStrategy):
         return int(getattr(cfg, "max_open_positions", 20))
 
     def max_position_weight(self, cfg: Any) -> float:
-        return float(getattr(cfg, "max_pos_weight", 0.12))
+        return float(getattr(cfg, "max_pos_weight", 0.18))
 
     def entry_risk_pct(self, cand: dict[str, Any], cfg: Any) -> float:
         return float(getattr(cfg, "risk_per_trade", 0.01))
@@ -708,10 +739,14 @@ class ReversalBreakoutStrategy(BaseStrategy):
 
         lookback = int(getattr(cfg, "lookback_bars", 252))
         min_base = int(getattr(cfg, "min_base_bars", 45))
+        min_pause = int(getattr(cfg, "min_pause_bars", 8))
         stop_buf = float(getattr(cfg, "stop_buffer_atr", 0.1))
         max_stop = float(getattr(cfg, "max_stop_pct", 0.15))
+        min_natr = float(getattr(cfg, "min_natr_pct", 0.008))
         max_natr = float(getattr(cfg, "max_natr_pct", 0.045))
         max_gap_dn = float(getattr(cfg, "max_base_gap_down_pct", 0.08))
+        max_gap_up = float(getattr(cfg, "max_base_gap_up_pct", 0.30))
+        max_ext = float(getattr(cfg, "max_ext_above_sma200", 0.30))
         req_above = bool(getattr(cfg, "require_above_sma200", True))
         req_flat = bool(getattr(cfg, "require_flat_sma200", True))
         slope_bars = int(getattr(cfg, "sma200_slope_bars", 20))
@@ -736,10 +771,14 @@ class ReversalBreakoutStrategy(BaseStrategy):
                 opens=opens,
                 lookback_bars=lookback,
                 min_base_bars=min_base,
+                min_pause_bars=min_pause,
                 stop_buffer_atr=stop_buf,
                 max_stop_pct=max_stop,
+                min_natr_pct=min_natr,
                 max_natr_pct=max_natr,
                 max_base_gap_down_pct=max_gap_dn,
+                max_base_gap_up_pct=max_gap_up,
+                max_ext_above_sma200=max_ext,
                 require_above_sma200=req_above,
                 require_flat_sma200=req_flat,
                 sma200_slope_bars=slope_bars,
@@ -842,10 +881,14 @@ class ReversalBreakoutStrategy(BaseStrategy):
             opens=opens,
             lookback_bars=int(getattr(cfg, "lookback_bars", 252)),
             min_base_bars=int(getattr(cfg, "min_base_bars", 45)),
+            min_pause_bars=int(getattr(cfg, "min_pause_bars", 8)),
             stop_buffer_atr=float(getattr(cfg, "stop_buffer_atr", 0.1)),
             max_stop_pct=float(getattr(cfg, "max_stop_pct", 0.15)),
+            min_natr_pct=float(getattr(cfg, "min_natr_pct", 0.008)),
             max_natr_pct=float(getattr(cfg, "max_natr_pct", 0.045)),
             max_base_gap_down_pct=float(getattr(cfg, "max_base_gap_down_pct", 0.08)),
+            max_base_gap_up_pct=float(getattr(cfg, "max_base_gap_up_pct", 0.30)),
+            max_ext_above_sma200=float(getattr(cfg, "max_ext_above_sma200", 0.30)),
             require_above_sma200=bool(getattr(cfg, "require_above_sma200", True)),
             require_flat_sma200=bool(getattr(cfg, "require_flat_sma200", True)),
             sma200_slope_bars=int(getattr(cfg, "sma200_slope_bars", 20)),

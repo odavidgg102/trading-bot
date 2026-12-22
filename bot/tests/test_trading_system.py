@@ -1973,11 +1973,11 @@ def _make_adaptive_base_df(
 def test_reversal_breakout_adaptive_higher_low_base_and_risk():
     from strategies.reversal_breakout import ReversalBreakoutStrategy
 
-    # Realistic Stage 1 -> Stage 2 turnaround (CDNA-style):
+    # Realistic Stage 1 -> Stage 2 turnaround (FRO/IDT-style):
     # Peak ~180 early in history -> panic trough at bar 200 (low=89.0, falling SMA200)
     # -> calm ~220-bar consolidation so SMA200 genuinely flattens and curls up
-    # -> ceiling at bar 400 (high=112.5) -> higher low at bar 412 (low=104.5)
-    # -> fresh close above 112.5 on bar 420 (~7.7% stop <= 15%, calm NATR <= 4.5%).
+    # -> ceiling at bar 400 (high=112.5, 20-bar pause >= 8) -> higher low at bar 412 (low=104.5)
+    # -> fresh close above 112.5 on bar 420 (~8% stop <= 15%, calm NATR, ext <= 30%).
     df = _make_adaptive_base_df([
         (0, 180.0),
         (160, 160.0),
@@ -1995,9 +1995,13 @@ def test_reversal_breakout_adaptive_higher_low_base_and_risk():
     strat = ReversalBreakoutStrategy()
     cfg = strat.prepare_config()
     assert strat.max_positions(cfg) == 20
-    assert strat.max_position_weight(cfg) == pytest.approx(0.12)
+    assert strat.max_position_weight(cfg) == pytest.approx(0.18)
     assert strat.cash_sweep_ticker(cfg) == "QQQ"
     assert cfg.min_base_bars == 45
+    assert cfg.min_pause_bars == 8
+    assert cfg.min_natr_pct == pytest.approx(0.008)
+    assert cfg.max_base_gap_up_pct == pytest.approx(0.30)
+    assert cfg.max_ext_above_sma200 == pytest.approx(0.30)
 
     cand = strat.evaluate_entry(df, df["Date"].iloc[-1], cfg)
     assert cand["date"] is not None
@@ -2005,11 +2009,11 @@ def test_reversal_breakout_adaptive_higher_low_base_and_risk():
     assert cand["base_bars"] >= 45
     assert 103.5 < cand["initial_stop"] < 104.5
     assert cand["stop_distance_pct"] <= 15.0
-    assert cand["natr_pct"] <= 4.5
+    assert 0.8 <= cand["natr_pct"] <= 4.5
     assert strat.entry_notional_pct(cand, cfg) is None
     assert strat.entry_risk_pct(cand, cfg) == pytest.approx(0.01)
 
-    # Constructive gap-up shelf inside the base (no gap-down) must stay ALLOWED.
+    # Constructive earnings gap-up shelf (+10% <= 30%, no gap-down) must stay ALLOWED.
     df_gap_up_ok = _make_adaptive_base_df([
         (0, 180.0), (160, 160.0), (185, 145.0), (200, 92.0),
         (230, 102.0), (330, 100.0), (369, 100.0), (370, 110.0),
@@ -2019,7 +2023,7 @@ def test_reversal_breakout_adaptive_higher_low_base_and_risk():
     cand_gu = strat.evaluate_entry(df_gap_up_ok, df_gap_up_ok["Date"].iloc[-1], cfg)
     assert cand_gu["date"] is not None
 
-    # 1% risk sizing with 12% weight cap
+    # 1% risk sizing with 18% weight cap
     shares, fill, _ = compute_shares_for_entry(
         equity=100_000.0,
         cash=100_000.0,
@@ -2032,7 +2036,7 @@ def test_reversal_breakout_adaptive_higher_low_base_and_risk():
     )
     assert shares > 0
     assert shares * (fill - cand["initial_stop"]) <= 100_000.0 * 0.01 + 1e-6
-    assert shares * fill <= 100_000.0 * 0.12 + 1e-6
+    assert shares * fill <= 100_000.0 * 0.18 + 1e-6
 
     # Continuation bar must NOT re-trigger
     df_ext = pd.concat([
@@ -2081,7 +2085,23 @@ def test_reversal_breakout_rejects_uptrend_short_base_hot_atr_and_wide_stop():
     ], panic_range=(185, 205), panic_spread=3.0, ticker="DECL")
     assert strat.evaluate_entry(df_decl_sma, df_decl_sma["Date"].iloc[-1], cfg)["date"] is None
 
-    # 5. Pre-breakout volatility still too hot (NATR > 4.5%, AMPH-style) must be rejected
+    # 5. V-rally short pause under ceiling (WDC-style 2-day stall < 8 bars) must be rejected
+    df_short_pause = _make_adaptive_base_df([
+        (0, 180.0), (160, 160.0), (185, 145.0), (200, 92.0),
+        (230, 102.0), (330, 100.0), (380, 105.0), (417, 112.0),
+        (418, 108.0), (419, 111.5), (420, 113.5),
+    ], panic_range=(185, 205), panic_spread=3.0, ticker="VPAU")
+    assert strat.evaluate_entry(df_short_pause, df_short_pause["Date"].iloc[-1], cfg)["date"] is None
+
+    # 6. Already over-extended (>30% above SMA200 pre-breakout, WDC-style) must be rejected
+    df_ext_sma = _make_adaptive_base_df([
+        (0, 180.0), (160, 160.0), (185, 145.0), (200, 92.0),
+        (230, 100.0), (330, 100.0), (380, 130.0), (400, 148.0),
+        (412, 138.0), (419, 147.5), (420, 149.5),
+    ], panic_range=(185, 205), panic_spread=3.0, ticker="EXTS")
+    assert strat.evaluate_entry(df_ext_sma, df_ext_sma["Date"].iloc[-1], cfg)["date"] is None
+
+    # 7. Pre-breakout volatility too hot (NATR > 4.5%, AMPH-style) must be rejected
     df_hot = _make_adaptive_base_df([
         (0, 180.0), (160, 160.0), (185, 145.0), (200, 92.0),
         (230, 102.0), (330, 100.0), (380, 108.0), (400, 112.0),
@@ -2089,16 +2109,39 @@ def test_reversal_breakout_rejects_uptrend_short_base_hot_atr_and_wide_stop():
     ], panic_range=(405, 419), panic_spread=4.0, ticker="HOTV")
     assert strat.evaluate_entry(df_hot, df_hot["Date"].iloc[-1], cfg)["date"] is None
 
-    # 6. Shock gap-down inside the base (< -8%) must be rejected
+    # 8. Buyout flatline (NATR < 0.8% or > +30% gap-up, PTC-style) must be rejected
+    df_flat = _make_adaptive_base_df([
+        (0, 180.0), (160, 160.0), (185, 145.0), (200, 92.0),
+        (230, 102.0), (330, 100.0), (380, 108.0), (400, 112.0),
+        (412, 105.0), (419, 111.5), (420, 113.5),
+    ], panic_range=(185, 205), panic_spread=3.0, ticker="FLAT")
+    flat_mask = df_flat.index >= 402
+    df_flat.loc[flat_mask, "Open"] = 112.0
+    df_flat.loc[flat_mask, "Close"] = 112.0
+    df_flat.loc[flat_mask, "High"] = 112.1
+    df_flat.loc[flat_mask, "Low"] = 111.9
+    df_flat.loc[420, "Close"] = 112.8
+    df_flat.loc[420, "High"] = 112.9
+    assert strat.evaluate_entry(df_flat, df_flat["Date"].iloc[-1], cfg)["date"] is None
+
+    df_gap_up_big = _make_adaptive_base_df([
+        (0, 180.0), (160, 160.0), (185, 145.0), (200, 92.0),
+        (230, 102.0), (330, 100.0), (380, 108.0), (400, 112.0),
+        (412, 105.0), (419, 111.5), (420, 113.5),
+    ], panic_range=(185, 205), panic_spread=3.0, ticker="BUYU")
+    df_gap_up_big.loc[350, "Open"] = df_gap_up_big.loc[349, "Close"] * 1.40
+    assert strat.evaluate_entry(df_gap_up_big, df_gap_up_big["Date"].iloc[-1], cfg)["date"] is None
+
+    # 9. Shock gap-down inside the base (< -8%) must be rejected
     df_gap_dn = _make_adaptive_base_df([
         (0, 180.0), (160, 160.0), (185, 145.0), (200, 92.0),
         (230, 102.0), (330, 100.0), (380, 108.0), (400, 112.0),
         (412, 105.0), (419, 111.5), (420, 113.5),
     ], panic_range=(185, 205), panic_spread=3.0, ticker="GAPN")
-    df_gap_dn.loc[350, "Open"] = df_gap_dn.loc[349, "Close"] * 0.89  # -11% overnight gap-down
+    df_gap_dn.loc[350, "Open"] = df_gap_dn.loc[349, "Close"] * 0.89
     assert strat.evaluate_entry(df_gap_dn, df_gap_dn["Date"].iloc[-1], cfg)["date"] is None
 
-    # 7. Wide stop (>15% max_stop_pct) must be rejected
+    # 10. Wide stop (>15% max_stop_pct) must be rejected
     df_wide = _make_adaptive_base_df([
         (0, 180.0), (160, 160.0), (185, 145.0), (200, 80.0),
         (230, 102.0), (330, 100.0), (380, 108.0), (400, 112.0),
