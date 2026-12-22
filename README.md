@@ -25,7 +25,7 @@ This project contains **two completely decoupled components** that communicate *
 └────────────────────────────────────────────────────────────────┘
 ```
 
-- Currently registered strategies: **`reversal_breakout` (Daily `1D`, default)** — Adaptive Trough-to-Base breakouts (falling `SMA200` → held `≥20` bars with cooler `ATR14` → break base ceiling), `SPY > SMA200` regime filter, `15%` max stop cap, `1%` risk/trade (`12%` max position weight, up to `20` positions), `QQQ` cash sweep, and `4.0× ATR14` higher-low trailing stop.
+- Currently registered strategies: **`reversal_breakout` (Daily `1D`, default)** — Adaptive Trough-to-Base breakouts (falling `SMA200` → calm `≥45`-bar base with pre-breakout `NATR ≤ 4.5%` and no `<-8%` base gap-down → break ceiling above a flat/rising `SMA200`), `SPY > SMA200` regime filter, `15%` max stop cap, `1%` risk/trade (`12%` max position weight, up to `20` positions), `QQQ` cash sweep, and `4.0× ATR14` higher-low trailing stop.
 - The local React dashboard persists imported account snapshots in browser `localStorage` (`breakout_ledger_accounts_v2`) and starts empty until JSON account files are imported.
 
 ---

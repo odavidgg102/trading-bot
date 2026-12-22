@@ -1973,34 +1973,51 @@ def _make_adaptive_base_df(
 def test_reversal_breakout_adaptive_higher_low_base_and_risk():
     from strategies.reversal_breakout import ReversalBreakoutStrategy
 
-    # Clear falling SMA200 downtrend -> trough at bar 215 (low=89.0, panic ATR)
-    # -> stabilizes 44 bars -> ceiling at bar 235 (high=106.5) -> higher low at bar 250 (low=98.5)
-    # -> fresh close above 106.5 on bar 259 (~8% stop distance <= 15% cap).
+    # Realistic Stage 1 -> Stage 2 turnaround (CDNA-style):
+    # Peak ~180 early in history -> panic trough at bar 200 (low=89.0, falling SMA200)
+    # -> calm ~220-bar consolidation so SMA200 genuinely flattens and curls up
+    # -> ceiling at bar 400 (high=112.5) -> higher low at bar 412 (low=104.5)
+    # -> fresh close above 112.5 on bar 420 (~7.7% stop <= 15%, calm NATR <= 4.5%).
     df = _make_adaptive_base_df([
         (0, 180.0),
         (160, 160.0),
-        (195, 145.0),
-        (215, 92.0),
-        (235, 106.0),
-        (250, 99.0),
-        (258, 105.5),
-        (259, 107.5),
-    ], ticker="ADPT")
+        (185, 145.0),
+        (200, 92.0),
+        (230, 102.0),
+        (330, 100.0),
+        (380, 108.0),
+        (400, 112.0),
+        (412, 105.0),
+        (419, 111.5),
+        (420, 113.5),
+    ], panic_range=(185, 205), panic_spread=3.0, ticker="ADPT")
 
     strat = ReversalBreakoutStrategy()
     cfg = strat.prepare_config()
     assert strat.max_positions(cfg) == 20
     assert strat.max_position_weight(cfg) == pytest.approx(0.12)
     assert strat.cash_sweep_ticker(cfg) == "QQQ"
+    assert cfg.min_base_bars == 45
 
     cand = strat.evaluate_entry(df, df["Date"].iloc[-1], cfg)
     assert cand["date"] is not None
     assert cand["pattern_type"] == "HIGHER_LOW_BASE"
-    assert cand["base_bars"] >= 20
-    assert 97.5 < cand["initial_stop"] < 98.5
+    assert cand["base_bars"] >= 45
+    assert 103.5 < cand["initial_stop"] < 104.5
     assert cand["stop_distance_pct"] <= 15.0
+    assert cand["natr_pct"] <= 4.5
     assert strat.entry_notional_pct(cand, cfg) is None
     assert strat.entry_risk_pct(cand, cfg) == pytest.approx(0.01)
+
+    # Constructive gap-up shelf inside the base (no gap-down) must stay ALLOWED.
+    df_gap_up_ok = _make_adaptive_base_df([
+        (0, 180.0), (160, 160.0), (185, 145.0), (200, 92.0),
+        (230, 102.0), (330, 100.0), (369, 100.0), (370, 110.0),
+        (380, 111.0), (400, 112.0), (412, 105.0), (419, 111.5), (420, 113.5),
+    ], panic_range=(185, 205), panic_spread=3.0, ticker="GAPU")
+    df_gap_up_ok.loc[370, "Open"] = 110.0
+    cand_gu = strat.evaluate_entry(df_gap_up_ok, df_gap_up_ok["Date"].iloc[-1], cfg)
+    assert cand_gu["date"] is not None
 
     # 1% risk sizing with 12% weight cap
     shares, fill, _ = compute_shares_for_entry(
@@ -2022,7 +2039,7 @@ def test_reversal_breakout_adaptive_higher_low_base_and_risk():
         df,
         pd.DataFrame({
             "Date": [df["Date"].iloc[-1] + pd.tseries.offsets.BDay(1)],
-            "Open": [108.0], "High": [109.5], "Low": [107.5], "Close": [109.0], "Volume": [1_500_000.0],
+            "Open": [114.0], "High": [115.5], "Low": [113.5], "Close": [115.0], "Volume": [1_500_000.0],
         }),
     ], ignore_index=True)
     df_ext.attrs["ticker"] = "ADPT"
@@ -2035,32 +2052,58 @@ def test_reversal_breakout_rejects_uptrend_short_base_hot_atr_and_wide_stop():
     strat = ReversalBreakoutStrategy()
     cfg = strat.prepare_config()
 
-    # 1. Rising SMA200 uptrend must be rejected
+    # 1. Rising SMA200 uptrend (no prior downtrend) must be rejected
     df_up = _make_adaptive_base_df([
         (0, 80.0), (160, 120.0), (195, 130.0), (215, 118.0),
         (235, 132.0), (250, 126.0), (258, 131.5), (259, 133.5),
     ], ticker="UPTR")
     assert strat.evaluate_entry(df_up, df_up["Date"].iloc[-1], cfg)["date"] is None
 
-    # 2. Trough held fewer than 20 bars must be rejected
+    # 2. Trough held fewer than 45 bars (AMT-style micro-base) must be rejected
     df_short = _make_adaptive_base_df([
-        (0, 180.0), (160, 160.0), (195, 145.0), (215, 92.0),
-        (222, 106.0), (226, 99.0), (229, 105.5), (230, 107.5),
-    ], ticker="SHRT")
+        (0, 180.0), (160, 160.0), (185, 145.0), (200, 92.0),
+        (215, 106.0), (225, 99.0), (234, 105.5), (235, 107.5),
+    ], panic_range=(185, 205), panic_spread=3.0, ticker="SHRT")
     assert strat.evaluate_entry(df_short, df_short["Date"].iloc[-1], cfg)["date"] is None
 
-    # 3. Volatility still hotter at breakout than at trough must be rejected
-    df_hot = _make_adaptive_base_df([
+    # 3. Dead-cat bounce still below falling SMA200 (ACI-style) must be rejected
+    df_below_sma = _make_adaptive_base_df([
         (0, 180.0), (160, 160.0), (195, 145.0), (215, 92.0),
-        (235, 106.0), (250, 99.0), (258, 105.5), (259, 107.5),
-    ], panic_range=(245, 259), panic_spread=4.0, ticker="HOTV")
+        (240, 106.0), (255, 99.0), (264, 105.5), (265, 107.5),
+    ], panic_range=(195, 220), panic_spread=3.0, ticker="BLWS")
+    assert strat.evaluate_entry(df_below_sma, df_below_sma["Date"].iloc[-1], cfg)["date"] is None
+
+    # 4. Close > SMA200 while SMA200 is still declining must be rejected
+    df_decl_sma = _make_adaptive_base_df([
+        (0, 180.0), (160, 160.0), (185, 145.0), (200, 92.0),
+        (230, 102.0), (280, 100.0), (320, 108.0), (340, 112.0),
+        (352, 105.0), (359, 111.5), (360, 113.5),
+    ], panic_range=(185, 205), panic_spread=3.0, ticker="DECL")
+    assert strat.evaluate_entry(df_decl_sma, df_decl_sma["Date"].iloc[-1], cfg)["date"] is None
+
+    # 5. Pre-breakout volatility still too hot (NATR > 4.5%, AMPH-style) must be rejected
+    df_hot = _make_adaptive_base_df([
+        (0, 180.0), (160, 160.0), (185, 145.0), (200, 92.0),
+        (230, 102.0), (330, 100.0), (380, 108.0), (400, 112.0),
+        (412, 105.0), (419, 111.5), (420, 113.5),
+    ], panic_range=(405, 419), panic_spread=4.0, ticker="HOTV")
     assert strat.evaluate_entry(df_hot, df_hot["Date"].iloc[-1], cfg)["date"] is None
 
-    # 4. Wide stop (>15% max_stop_pct) must be rejected
+    # 6. Shock gap-down inside the base (< -8%) must be rejected
+    df_gap_dn = _make_adaptive_base_df([
+        (0, 180.0), (160, 160.0), (185, 145.0), (200, 92.0),
+        (230, 102.0), (330, 100.0), (380, 108.0), (400, 112.0),
+        (412, 105.0), (419, 111.5), (420, 113.5),
+    ], panic_range=(185, 205), panic_spread=3.0, ticker="GAPN")
+    df_gap_dn.loc[350, "Open"] = df_gap_dn.loc[349, "Close"] * 0.89  # -11% overnight gap-down
+    assert strat.evaluate_entry(df_gap_dn, df_gap_dn["Date"].iloc[-1], cfg)["date"] is None
+
+    # 7. Wide stop (>15% max_stop_pct) must be rejected
     df_wide = _make_adaptive_base_df([
-        (0, 180.0), (160, 160.0), (195, 145.0), (215, 80.0),
-        (235, 106.0), (250, 82.0), (258, 105.5), (259, 108.0),
-    ], ticker="WIDE")
+        (0, 180.0), (160, 160.0), (185, 145.0), (200, 80.0),
+        (230, 102.0), (330, 100.0), (380, 108.0), (400, 112.0),
+        (412, 88.0), (419, 111.5), (420, 113.5),
+    ], panic_range=(185, 205), panic_spread=3.0, ticker="WIDE")
     assert strat.evaluate_entry(df_wide, df_wide["Date"].iloc[-1], cfg)["date"] is None
     assert strat.accept_candidate({"close": 100.0, "initial_stop": 80.0}, cfg)[0] is False
     assert strat.accept_candidate({"close": 100.0, "initial_stop": 88.0}, cfg)[0] is True
@@ -2070,11 +2113,13 @@ def test_reversal_breakout_spy_regime_causality_and_trailing_stop():
     from strategies.reversal_breakout import PivotPoint, ReversalBreakoutStrategy, compute_trailing_stop_from_pivots
 
     df_base = _make_adaptive_base_df([
-        (0, 180.0), (160, 160.0), (195, 145.0), (215, 92.0),
-        (235, 106.0), (250, 99.0), (258, 105.5), (259, 107.5),
-    ], ticker="CAUS")
+        (0, 180.0), (160, 160.0), (185, 145.0), (200, 92.0),
+        (230, 102.0), (330, 100.0), (380, 108.0), (400, 112.0),
+        (412, 105.0), (419, 111.5), (420, 113.5),
+    ], panic_range=(185, 205), panic_spread=3.0, ticker="CAUS")
+    entry_idx = 420
     extra = _build_ohlcv_from_anchors([
-        (0, 107.5), (10, 126.0), (20, 113.0), (30, 132.0),
+        (0, 113.5), (10, 132.0), (20, 119.0), (30, 138.0),
     ]).iloc[1:].reset_index(drop=True)
     extra["Date"] = pd.bdate_range(df_base["Date"].iloc[-1] + pd.tseries.offsets.BDay(1), periods=len(extra))
     df_full = pd.concat([df_base, extra], ignore_index=True)
@@ -2090,18 +2135,18 @@ def test_reversal_breakout_spy_regime_causality_and_trailing_stop():
     dates = df_base["Date"]
     spy_bear = pd.Series([400.0] * (len(dates) - 5) + [300.0] * 5, index=dates)
     spy_bull = pd.Series([300.0] * (len(dates) - 5) + [400.0] * 5, index=dates)
-    assert strat.evaluate_precomputed_entry(pre_base, 259, cfg, bench_close=spy_bear) is None
-    sig_b = strat.evaluate_precomputed_entry(pre_base, 259, cfg, bench_close=spy_bull)
-    sig_f = strat.evaluate_precomputed_entry(pre_full, 259, cfg, bench_close=spy_bull)
+    assert strat.evaluate_precomputed_entry(pre_base, entry_idx, cfg, bench_close=spy_bear) is None
+    sig_b = strat.evaluate_precomputed_entry(pre_base, entry_idx, cfg, bench_close=spy_bull)
+    sig_f = strat.evaluate_precomputed_entry(pre_full, entry_idx, cfg, bench_close=spy_bull)
     assert sig_b is not None and sig_f is not None
     assert sig_b["initial_stop"] == pytest.approx(sig_f["initial_stop"])
 
     # Post-entry 4.0x ATR14 higher-low trailing stop ratchets only after confirmation
-    new_pivs = [p for p in pre_full["pivot_lows"] if p.idx > 259]
+    new_pivs = [p for p in pre_full["pivot_lows"] if p.idx > entry_idx]
     assert len(new_pivs) == 1
     p_new = new_pivs[0]
     pos = {
-        "entry_date": df_full["Date"].iloc[259].strftime("%Y-%m-%d"),
+        "entry_date": df_full["Date"].iloc[entry_idx].strftime("%Y-%m-%d"),
         "initial_stop": sig_f["initial_stop"],
         "current_stop": sig_f["initial_stop"],
         "consol_low": sig_f["consol_low"],
@@ -2111,10 +2156,10 @@ def test_reversal_breakout_spy_regime_causality_and_trailing_stop():
     assert upd is not None and pos["current_stop"] < upd["new_stop"] < p_new.price
 
     # Non-higher swing low must NOT ratchet stop even if ATR shrinks
-    same_low = [PivotPoint(idx=270, price=98.0, confirm_idx=280, kind="LOW")]
+    same_low = [PivotPoint(idx=430, price=104.0, confirm_idx=440, kind="LOW")]
     assert compute_trailing_stop_from_pivots(
-        current_stop=97.5, close_now=110.0, entry_idx=259, last_idx=285,
-        pivot_lows=same_low, atr_now=0.5, stop_buffer_atr=0.1, ref_low=98.5,
+        current_stop=103.5, close_now=116.0, entry_idx=entry_idx, last_idx=445,
+        pivot_lows=same_low, atr_now=0.5, stop_buffer_atr=0.1, ref_low=104.5,
     ) == (None, None)
 
 
