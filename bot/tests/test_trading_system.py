@@ -1974,13 +1974,13 @@ def test_reversal_breakout_tight_shelf_and_report_init_stop():
     from strategies.reversal_breakout import ReversalBreakoutStrategy
     from telegram_report import format_report_text
 
-    # Prior downtrend (160 -> 96 early, still-falling SMA200 at bar 360) -> calm tight 20-bar shelf
-    # in the upper half of the trailing 1-year range -> fresh close above shelf high & SMA200.
+    # Prior downtrend (160 -> 96, close below 1-month-falling SMA200) -> calm tight 20-bar shelf
+    # (98.5..100.7) -> fresh close above shelf high & SMA200 with tight recent stop.
     df_sq = _make_adaptive_base_df([
-        (0, 160.0), (100, 112.0), (175, 96.0),
+        (0, 160.0), (100, 155.0), (170, 96.0),
         (260, 98.0), (280, 100.5), (300, 98.5), (320, 100.5),
         (340, 99.6), (348, 100.2), (355, 98.9), (359, 99.7), (360, 103.5),
-    ], panic_range=(150, 180), ticker="SHLF")
+    ], panic_range=None, ticker="SHLF")
 
     strat = ReversalBreakoutStrategy()
     cfg = strat.prepare_config()
@@ -2119,15 +2119,7 @@ def test_reversal_breakout_rejects_v_rally_diagonal_wild_uptrend_below_sma_and_f
     ], panic_range=None, ticker="LATE")
     assert strat.evaluate_entry(df_late, df_late["Date"].iloc[-1], cfg)["date"] is None
 
-    # 9. Basement bounce in the lower half of the trailing 1-year range must be rejected
-    df_basement = _make_adaptive_base_df([
-        (0, 160.0), (100, 155.0), (170, 96.0),
-        (260, 98.0), (280, 100.5), (300, 98.5), (320, 100.5),
-        (340, 99.6), (348, 100.2), (355, 98.9), (359, 99.7), (360, 103.5),
-    ], panic_range=(150, 180), ticker="BASE")
-    assert strat.evaluate_entry(df_basement, df_basement["Date"].iloc[-1], cfg)["date"] is None
-
-    # 10. Optional RB_MAX_STOP_PCT respected when explicitly set
+    # 9. Optional RB_MAX_STOP_PCT respected when explicitly set
     cfg_cap = ReversalBreakoutConfig(**{**cfg.__dict__, "max_stop_pct": 0.15})
     assert strat.accept_candidate({"close": 100.0, "initial_stop": 80.0}, cfg_cap)[0] is False
     assert strat.accept_candidate({"close": 100.0, "initial_stop": 80.0}, cfg)[0] is True
@@ -2137,10 +2129,10 @@ def test_reversal_breakout_spy_regime_causality_and_trailing_stop():
     from strategies.reversal_breakout import PivotPoint, ReversalBreakoutConfig, ReversalBreakoutStrategy, compute_trailing_stop_from_pivots
 
     df_base = _make_adaptive_base_df([
-        (0, 160.0), (100, 112.0), (175, 96.0),
+        (0, 160.0), (100, 155.0), (170, 96.0),
         (260, 98.0), (280, 100.5), (300, 98.5), (320, 100.5),
         (340, 99.6), (348, 100.2), (355, 98.9), (359, 99.7), (360, 103.5),
-    ], panic_range=(150, 180), ticker="CAUS")
+    ], panic_range=None, ticker="CAUS")
     entry_idx = 360
     extra = _build_ohlcv_from_anchors([
         (0, 103.5), (10, 122.0), (20, 110.0), (30, 128.0),

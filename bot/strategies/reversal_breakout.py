@@ -31,15 +31,13 @@ drop or box-height cutoffs**:
    - **Pause under ceiling:** `high_20_idx < t - 1` (prevents chasing or
      re-triggering on continuation bars).
 3. **Breakout, Tight Stop & Ranking:**
-   - **Buy:** First daily close strictly above `high_20`, above `SMA200`
-     (`RB_REQUIRE_ABOVE_SMA200=true`) to skip dead-cat bounces (`ACI`), and in
-     the **upper half of the trailing 1-year range** (`close > 0.5 * (low_252 + high_252)`)
-     so overhead supply has already been absorbed.
+   - **Buy:** First daily close strictly above `high_20`, and above `SMA200`
+     (`RB_REQUIRE_ABOVE_SMA200=true`) to skip dead-cat bounces (`ACI`).
    - **Stop Loss:** Just below **`low_20`** (`min(lows[t - 20 : t]) - 0.1 × ATR14`)
      — always anchored to the recent tight shelf, never a stale low from months ago.
    - **Ranking:** Tightest base first (smallest `stop_distance_pct`), tie-broken
      by higher breakout `vol_ratio` — naturally demotes extreme news/biotech
-     spikes with wide 35%–58% stops without arbitrary volume caps.
+     spikes with wide 35%–58% stops without arbitrary volume cutoffs.
    - **Portfolio & Exit:** Fixed **1% risk/trade**, `18%` max weight
      (`RB_MAX_POSITION_WEIGHT`), `20` max positions (`RB_MAX_POSITIONS`), `QQQ`
      cash sweep, optional `SPY > SMA200` (`RB_USE_SPY_REGIME=false` default),
@@ -369,7 +367,6 @@ def detect_tight_shelf_breakout(
          (truly sideways — rejects V-rallies & diagonal climbs).
        - `high_20_idx < bar_idx - 1` (pause under ceiling; no double-triggers).
     3. Fresh close strictly above `high_20` (and above `SMA200` when enabled),
-       in the upper half of the trailing 1-year range (`close > 0.5 * (low_252 + high_252)`),
        with `SMA200[bar_idx] < SMA200[bar_idx - slope_window]` (200 DMA still
        sloping down — skips late recoveries).
     4. Stop just below `low_20` (always recent — never a stale months-old low).
@@ -476,11 +473,6 @@ def detect_tight_shelf_breakout(
     if range_20 >= 0.5 * range_long:
         return None
 
-    # Upper half of trailing 1-year range: overhead supply absorbed; skips basement bounces.
-    if close_now <= 0.5 * (long_low + long_high):
-        return None
-    pos_in_yr = (close_now - long_low) / range_long
-
     # 3. Stop strictly below the recent 20-bar shelf floor.
     initial_stop = compute_stop_price(pattern_low=box_low, atr_value=atr14_now, stop_buffer_atr=stop_buffer_atr)
     if initial_stop <= 0.0 or initial_stop >= close_now:
@@ -521,7 +513,6 @@ def detect_tight_shelf_breakout(
         "stop_distance_pct": round(stop_dist_frac * 100.0, 2),
         "vol_ratio": round(vol_ratio, 2),
         "headroom_r": headroom_r,
-        "pos_in_yr": round(pos_in_yr, 3),
         "potential": round(vol_ratio, 2),
         "conviction": round(vol_ratio, 2),
         "cleanliness_score": round(1.0 - (range_20 / range_long), 3),
@@ -544,8 +535,8 @@ class ReversalBreakoutStrategy(BaseStrategy):
     Daily 1D **200 DMA Downtrend → Tight Volatility-Contracted Shelf → Breakout**:
     prior year included close below 1-month-falling SMA200 -> prior 20-bar box
     contracted (`ATR14 < ATR252`, `range_20 < 0.5 * range_252`, net move < 0.5 * range_20)
-    -> fresh close above `high_20`, still-falling `SMA200`, and upper half of 1Y range,
-    stop below `low_20`, ranked tightest base first (tie-broken by higher breakout volume ratio),
+    -> fresh close above `high_20` & still-falling `SMA200`, stop below `low_20`,
+    ranked tightest base first (tie-broken by higher breakout volume ratio),
     1% risk (18% max weight, 20 max positions), QQQ sweep, 4.0× ATR14 higher-low trail.
     """
 
@@ -554,7 +545,7 @@ class ReversalBreakoutStrategy(BaseStrategy):
     universe_scope = "all"
     description = (
         "200 DMA Downtrend -> Tight Volatility-Contracted 20-bar Shelf -> Breakout "
-        "(ATR14 < ATR252, range20 < 0.5*range252, sideways, upper half of 1Y range, close > still-falling SMA200), tightest-stop rank, QQQ sweep."
+        "(ATR14 < ATR252, range20 < 0.5*range252, sideways, close > still-falling SMA200), tightest-stop rank, QQQ sweep."
     )
 
     def prepare_config(
