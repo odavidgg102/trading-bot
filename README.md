@@ -25,7 +25,7 @@ This project contains **two completely decoupled components** that communicate *
 └────────────────────────────────────────────────────────────────┘
 ```
 
-- Currently registered strategies: **`reversal_breakout` (Daily `1D`, default)** — Adaptive Trough-to-Base breakouts (falling `SMA200` → calm `≥45`-bar base, `0.8% ≤ NATR ≤ 4.5%`, gaps in `[-8%, +30%]`, `≥8`-bar pause under ceiling → break out near a flat/rising `SMA200`), `SPY > SMA200` filter, `15%` max stop cap, `1%` risk/trade (`18%` max weight, up to `20` positions), `QQQ` cash sweep, and `4.0× ATR14` higher-low trailing stop.
+- Currently registered strategies: **`reversal_breakout` (Daily `1D`, default)** — Pure Dow-Theory Drop → Consolidation → Breakout using ATR-scaled confirmed swings (`L1 < L0` prior downtrend, peak `H0 > consol_high`, confirmed bounce & support hold `>= L1`, first close above `consol_high` & `SMA200`, zero arbitrary %/bar/ratio cutoffs), optional `SPY > SMA200` filter (off by default), `1%` risk/trade (`18%` max weight, up to `20` positions), `QQQ` cash sweep, and higher-low trailing stop.
 - The local React dashboard persists imported account snapshots in browser `localStorage` (`breakout_ledger_accounts_v2`) and starts empty until JSON account files are imported.
 
 ---
