@@ -35,8 +35,8 @@ drop or box-height cutoffs**:
      (`RB_REQUIRE_ABOVE_SMA200=true`) to skip dead-cat bounces (`ACI`).
    - **Stop Loss:** Just below **`low_20`** (`min(lows[t - 20 : t]) - 0.1 × ATR14`)
      — always anchored to the recent tight shelf, never a stale low from months ago.
-   - **Ranking:** Tightest base first (smallest `stop_distance_pct`), tie-broken
-     by higher breakout volume ratio (`vol_ratio`).
+   - **Ranking:** Highest breakout volume ratio (`vol_ratio`) first, tie-broken
+     by tightest base (smallest `stop_distance_pct`).
    - **Portfolio & Exit:** Fixed **1% risk/trade**, `18%` max weight
      (`RB_MAX_POSITION_WEIGHT`), `20` max positions (`RB_MAX_POSITIONS`), `QQQ`
      cash sweep, optional `SPY > SMA200` (`RB_USE_SPY_REGIME=false` default),
@@ -535,7 +535,7 @@ class ReversalBreakoutStrategy(BaseStrategy):
     prior year included close below 1-month-falling SMA200 -> prior 20-bar box
     contracted (`ATR14 < ATR252`, `range_20 < 0.5 * range_252`, net move < 0.5 * range_20)
     -> fresh close above `high_20` & still-falling `SMA200`, stop below `low_20`, ranked
-    tightest first, 1% risk (18% max weight, 20 max positions), QQQ sweep, 4.0× ATR14 higher-low trail.
+    by breakout volume ratio (tie-broken tightest first), 1% risk (18% max weight, 20 max positions), QQQ sweep, 4.0× ATR14 higher-low trail.
     """
 
     name = "reversal_breakout"
@@ -543,7 +543,7 @@ class ReversalBreakoutStrategy(BaseStrategy):
     universe_scope = "all"
     description = (
         "200 DMA Downtrend -> Tight Volatility-Contracted 20-bar Shelf -> Breakout "
-        "(ATR14 < ATR252, range20 < 0.5*range252, sideways, close > still-falling SMA200), tightest-first rank, QQQ sweep."
+        "(ATR14 < ATR252, range20 < 0.5*range252, sideways, close > still-falling SMA200), vol-ratio rank, QQQ sweep."
     )
 
     def prepare_config(
@@ -586,10 +586,10 @@ class ReversalBreakoutStrategy(BaseStrategy):
         return True, ""
 
     def rank_key(self, cand: dict[str, Any]) -> tuple[Any, ...]:
-        # Prioritize tightest contracted bases first (lets 1% risk allocate meaningful size).
+        # Prioritize strongest breakout volume expansion first, tie-broken by tightest stop.
         return (
-            float(cand.get("stop_distance_pct", 999.0)),
             -float(cand.get("vol_ratio", 0.0)),
+            float(cand.get("stop_distance_pct", 999.0)),
             str(cand.get("ticker", "")),
         )
 

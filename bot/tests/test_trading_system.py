@@ -2004,9 +2004,12 @@ def test_reversal_breakout_tight_shelf_and_report_init_stop():
     assert strat.entry_notional_pct(cand, cfg) is None
     assert strat.entry_risk_pct(cand, cfg) == pytest.approx(0.01)
 
-    # Tightest base ranks first
-    assert strat.rank_key({"stop_distance_pct": 8.0, "vol_ratio": 1.0, "ticker": "AAA"}) < strat.rank_key(
-        {"stop_distance_pct": 25.0, "vol_ratio": 5.0, "ticker": "BBB"}
+    # Highest breakout volume ratio ranks first, tie-broken by tightest stop
+    assert strat.rank_key({"stop_distance_pct": 15.0, "vol_ratio": 2.5, "ticker": "BBB"}) < strat.rank_key(
+        {"stop_distance_pct": 8.0, "vol_ratio": 1.0, "ticker": "AAA"}
+    )
+    assert strat.rank_key({"stop_distance_pct": 8.0, "vol_ratio": 2.0, "ticker": "AAA"}) < strat.rank_key(
+        {"stop_distance_pct": 15.0, "vol_ratio": 2.0, "ticker": "BBB"}
     )
 
     # 1% risk sizing with 18% weight cap
