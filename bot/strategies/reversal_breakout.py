@@ -1,34 +1,32 @@
 """
 Reversal Breakout Strategy (`reversal_breakout`, Daily 1D)
 ==========================================================
-Pure Dow-Theory **Drop → Consolidation → Breakout** strategy with **zero
-arbitrary percentage, bar-count, or ratio cutoffs**:
+Strictly causal **Downtrend → Volatility Squeeze → Breakout** strategy using
+only classic textbook definitions (zero arbitrary %, bar-count, or ratio tuning):
 
-Everything adapts automatically to each stock's own volatility (`ATR14`) via
-strictly causal confirmed swing pivots (`find_confirmed_pivots`):
-
-1. **Dropped for a While (Confirmed Downtrend):**
-   - Walk backward through strictly causal confirmed swing lows to locate the
-     trough `L1` where price stopped making lower lows.
-   - Require a confirmed prior swing low `L0` strictly above `L1` (`L1 < L0` —
-     true Dow-Theory lower low, rejecting uptrend pullbacks and buyout gap-ups)
-     and a prior swing peak `H0` strictly above the consolidation ceiling
-     (`H0 > consol_high`).
-2. **Consolidated for a While (Confirmed Base & Support Hold):**
-   - After `L1`, price established at least one confirmed bounce ceiling
-     (`consol_high` = highest confirmed swing high after `L1`, still `< H0`).
-   - After `consol_high`, price pulled back to form a confirmed reversal low
-     `>= L1` (support held — no straight-line V-rallies).
+1. **Dropped for a While (200 DMA Downtrend):**
+   - When the consolidation squeeze forms, price is **below a downward-sloping
+     `SMA200`** (`close < SMA200` and `SMA200[t] < SMA200[t - 1]`). This rejects
+     uptrend pullbacks and buyout gap-ups with zero magic drop percentages.
+2. **Consolidated (TTM Volatility Squeeze — `BB(20, 2.0σ) ⊂ KC(20, 1.5× ATR20)`):**
+   - Tracks the standard 20-bar **Bollinger BandWidth inside Keltner Channels**
+     (`2.0 × std20(close) < 1.5 × ATR20`): automatically adapts to each stock's
+     own volatility, detects calm sideways ranges without regression lag, and
+     naturally rejects parabolic V-rallies (`WDC`) and wide chaotic gap-fests
+     (`AMPH`, `-35%` to `-46%` whipsaws).
+   - While price stays inside the squeeze box `[sq_low, sq_high]`, the box stays
+     armed (and expands if the squeeze remains active). A breakdown below
+     `sq_low` cancels the box.
 3. **Break the Consolidation & Risk Rules:**
-   - **Buy:** First daily close strictly above `consol_high`, and above the
-     standard `SMA200` (`RB_REQUIRE_ABOVE_SMA200=true`).
-   - **Market Regime:** Disabled by default (`RB_USE_SPY_REGIME=false`).
-   - **Stop Loss:** Just below the consolidation pullback low (`stop_low`),
-     minus `0.1 × ATR14`. No arbitrary stop-% cutoff is imposed by default
-     (`RB_MAX_STOP_PCT=0`), because fixed **1% equity risk/trade** sizing
-     automatically reduces share count on wider bases.
+   - **Buy:** First daily close strictly above `sq_high`, and above `SMA200`
+     (`RB_REQUIRE_ABOVE_SMA200=true`) to avoid dead-cat bounces (`ACI`).
+   - **Market Regime:** Optional `SPY > SMA200` (off by default,
+     `RB_USE_SPY_REGIME=false`).
+   - **Stop Loss:** Just below the tight squeeze floor (`sq_low`), minus
+     `0.1 × ATR14`. No arbitrary stop-% cap by default (`RB_MAX_STOP_PCT=0`),
+     since `1%` risk sizing scales shares automatically.
    - **Trailing Stop:** Ratchets strictly upward beneath newly confirmed
-     **higher** swing lows after entry.
+     **higher** `4.0× ATR14` ZigZag swing lows after entry.
    - **Ranking:** Breakout volume participation (`vol_ratio`).
 """
 
@@ -70,9 +68,12 @@ class PivotPoint:
 
 @dataclass(frozen=True)
 class ReversalBreakoutConfig(BaseStrategyConfig):
-    """Configuration for pure structural Drop → Consolidation → Breakout entries."""
+    """Configuration for Downtrend → Volatility Squeeze → Breakout entries."""
 
     timeframe: str = "daily"
+    squeeze_window: int = 20
+    bb_mult: float = 2.0
+    kc_mult: float = 1.5
     zigzag_atr_mult: float = 4.0
     require_above_sma200: bool = True
     stop_buffer_atr: float = 0.1
@@ -85,7 +86,7 @@ class ReversalBreakoutConfig(BaseStrategyConfig):
 
     @property
     def min_strategy_bars(self) -> int:
-        return 200 if self.require_above_sma200 else 30
+        return 200
 
     @classmethod
     def from_env(cls, timeframe: str | None = None) -> "ReversalBreakoutConfig":
@@ -108,6 +109,9 @@ class ReversalBreakoutConfig(BaseStrategyConfig):
             finviz_trend_filter=base.finviz_trend_filter,
             rs_benchmark=base.rs_benchmark,
             max_tickers=base.max_tickers,
+            squeeze_window=max(5, int(os.environ.get("RB_SQUEEZE_WINDOW", 20))),
+            bb_mult=float(os.environ.get("RB_BB_MULT", 2.0)),
+            kc_mult=float(os.environ.get("RB_KC_MULT", 1.5)),
             zigzag_atr_mult=float(os.environ.get("RB_ZIGZAG_ATR_MULT", 4.0)),
             require_above_sma200=resolve_bool_override("RB_REQUIRE_ABOVE_SMA200", True),
             stop_buffer_atr=float(os.environ.get("RB_STOP_BUFFER_ATR", 0.1)),
@@ -170,6 +174,34 @@ def compute_sma(values: Sequence[float], window: int) -> list[float]:
     return out
 
 
+def compute_rolling_std(values: Sequence[float], window: int) -> list[float]:
+    """Causal rolling population standard deviation."""
+    n = len(values)
+    out = [float("nan")] * n
+    if n == 0 or window <= 0:
+        return out
+    s = 0.0
+    s2 = 0.0
+    valid_cnt = 0
+    for i in range(n):
+        v = float(values[i])
+        if math.isfinite(v):
+            s += v
+            s2 += v * v
+            valid_cnt += 1
+        if i >= window:
+            old = float(values[i - window])
+            if math.isfinite(old):
+                s -= old
+                s2 -= old * old
+                valid_cnt -= 1
+        if i + 1 >= window and valid_cnt == window:
+            mean = s / float(window)
+            var = max(0.0, (s2 / float(window)) - mean * mean)
+            out[i] = math.sqrt(var)
+    return out
+
+
 def compute_stop_price(
     pattern_low: float,
     atr_value: float,
@@ -192,7 +224,7 @@ def find_confirmed_pivots(
     zigzag_atr_mult: float = 4.0,
 ) -> tuple[list[PivotPoint], list[PivotPoint]]:
     """
-    Strictly causal ATR-based ZigZag major swing detector.
+    Strictly causal ATR-based ZigZag major swing detector (used for trailing stops).
 
     A swing high or swing low is confirmed ONLY once price reverses away from
     it by at least `zigzag_atr_mult * ATR14[confirm_idx]`.
@@ -311,185 +343,192 @@ def compute_trailing_stop_from_pivots(
     return best_stop, best_pivot
 
 
-def detect_dow_consolidation_breakout(
-    bar_idx: int,
+def scan_squeeze_breakouts(
     highs: Sequence[float],
     lows: Sequence[float],
     closes: Sequence[float],
     volumes: Sequence[float],
-    atr_vals: Sequence[float],
+    atr14_vals: Sequence[float],
     sma200_vals: Sequence[float],
-    pivot_lows: Sequence[PivotPoint],
-    pivot_highs: Sequence[PivotPoint],
     *,
+    squeeze_window: int = 20,
+    bb_mult: float = 2.0,
+    kc_mult: float = 1.5,
     require_above_sma200: bool = True,
     stop_buffer_atr: float = 0.1,
     max_stop_pct: float = 0.0,
-) -> dict[str, Any] | None:
+) -> dict[int, dict[str, Any]]:
     """
-    Pure Dow-Theory Drop → Consolidation → Breakout detector (strictly causal).
+    Strictly causal O(N) **Downtrend (close < falling SMA200) → TTM Volatility
+    Squeeze (BB ⊂ KC) → Breakout** scanner.
 
-    Uses only confirmed ATR-scaled swing pivots — no arbitrary drop %, box height %,
-    bar-count, pause, or horizontal ratio cutoffs:
-
-    1. **Dropped:** Locate the trough `L1` by stepping backward through confirmed
-       swing lows until hitting a higher prior low `L0` (`L1 < L0`), with a prior
-       confirmed swing high `H0` strictly above the consolidation ceiling.
-    2. **Consolidated:** At least one confirmed swing high formed after `L1`
-       (`consol_high` = highest confirmed high after `L1`, strictly `< H0`),
-       followed by a pullback/retest low strictly `>= L1` (support held).
-    3. **Breakout:** First daily close strictly above `consol_high` (and above
-       `SMA200` when `require_above_sma200=True`).
-    4. **Stop:** Just below the pullback low (`stop_low`), minus `stop_buffer_atr * ATR14`.
+    Because both Bollinger Bands (`bb_mult * std_w(close)`) and Keltner Channels
+    (`kc_mult * ATR_w`) share the same rolling window `w` (`20` bars), a squeeze
+    is simply `bb_mult * std_w < kc_mult * ATR_w` — pure self-normalizing
+    volatility compression with zero hardcoded percentages or magic bar counts.
     """
-    if bar_idx < 2 or bar_idx >= len(closes):
-        return None
-    close_now = float(closes[bar_idx])
-    close_prev = float(closes[bar_idx - 1])
-    vol_now = float(volumes[bar_idx])
-    if not (math.isfinite(close_now) and math.isfinite(close_prev) and close_now > 0.0 and vol_now > 0.0):
-        return None
+    n = min(len(highs), len(lows), len(closes), len(volumes))
+    out: dict[int, dict[str, Any]] = {}
+    w = max(5, int(squeeze_window))
+    if n < max(w + 1, 200):
+        return out
 
-    atr_now = float(atr_vals[bar_idx]) if bar_idx < len(atr_vals) else float("nan")
-    if not (math.isfinite(atr_now) and atr_now > 0.0):
-        return None
+    std_w = compute_rolling_std(closes, window=w)
+    atr_w = compute_atr14(highs, lows, closes, period=w)
 
-    if require_above_sma200:
-        if bar_idx >= len(sma200_vals):
-            return None
-        sma200_now = float(sma200_vals[bar_idx])
-        if not math.isfinite(sma200_now) or close_now <= sma200_now:
-            return None
+    active = False
+    sq_start = -1
+    sq_end = -1
+    sq_low = 0.0
+    sq_low_idx = -1
+    sq_high = 0.0
+    sq_high_idx = -1
+    saw_downtrend = False
 
-    # Strictly causal confirmed pivots visible on `bar_idx`.
-    known_lows = [p for p in pivot_lows if p.confirm_idx <= bar_idx]
-    known_highs = [p for p in pivot_highs if p.confirm_idx <= bar_idx]
-    if len(known_lows) < 2 or len(known_highs) < 2:
-        return None
+    for t in range(w, n):
+        hi_t = float(highs[t])
+        lo_t = float(lows[t])
+        c_t = float(closes[t])
+        c_prev = float(closes[t - 1])
+        v_t = float(volumes[t])
+        if not (math.isfinite(hi_t) and math.isfinite(lo_t) and math.isfinite(c_t) and lo_t > 0.0 and c_t > 0.0):
+            active = False
+            continue
 
-    # Must have a confirmed swing high after the trough — step backward through
-    # confirmed lows strictly before the latest confirmed high to locate trough `L1`.
-    latest_high = known_highs[-1]
-    pre_high_lows = [p for p in known_lows if p.idx < latest_high.idx]
-    if len(pre_high_lows) < 2:
-        return None
+        # 1. Check breakout or breakdown against the PRIOR armed squeeze box (strictly causal).
+        if active:
+            if c_t > sq_high:
+                sma200_now = float(sma200_vals[t]) if t < len(sma200_vals) else float("nan")
+                atr14_now = float(atr14_vals[t]) if t < len(atr14_vals) else float("nan")
+                above_ok = (not require_above_sma200) or (math.isfinite(sma200_now) and c_t > sma200_now)
+                if (
+                    saw_downtrend
+                    and above_ok
+                    and c_prev <= sq_high
+                    and v_t > 0.0
+                    and math.isfinite(atr14_now)
+                    and atr14_now > 0.0
+                    and sq_high > sq_low
+                ):
+                    initial_stop = compute_stop_price(
+                        pattern_low=sq_low,
+                        atr_value=atr14_now,
+                        stop_buffer_atr=stop_buffer_atr,
+                    )
+                    stop_dist_frac = (c_t - initial_stop) / c_t if c_t > 0.0 else float("inf")
+                    if 0.0 < initial_stop < c_t and (max_stop_pct <= 0.0 or stop_dist_frac <= max_stop_pct):
+                        v_start = max(0, t - 19)
+                        vol_slice = [float(volumes[k]) for k in range(v_start, t + 1) if math.isfinite(float(volumes[k]))]
+                        vol_ma20 = (sum(vol_slice) / len(vol_slice)) if vol_slice else v_t
+                        vol_ratio = (v_t / vol_ma20) if vol_ma20 > 0.0 else 1.0
+                        box_height = (sq_high - sq_low) / sq_high if sq_high > 0.0 else 0.0
+                        base_bars = t - sq_start
+                        risk_ps = c_t - initial_stop
+                        headroom_r = round((sq_high - sq_low) / risk_ps, 2) if risk_ps > 0.0 else 0.0
 
-    # Step backward from the low just before `latest_high` until hitting a higher low `L0`.
-    trough_pos = len(pre_high_lows) - 1
-    while trough_pos > 0 and pre_high_lows[trough_pos - 1].price <= pre_high_lows[trough_pos].price:
-        trough_pos -= 1
-    if trough_pos == 0:
-        return None
+                        out[t] = {
+                            "bar_idx": t,
+                            "pattern_type": "SQUEEZE_BREAKOUT",
+                            "close": c_t,
+                            "volume": v_t,
+                            "initial_stop": initial_stop,
+                            "consol_low": round(sq_low, 2),
+                            "consol_high": round(sq_high, 2),
+                            "signal_high": round(sq_high, 2),
+                            "low1_idx": sq_start,
+                            "low1_price": round(sq_low, 2),
+                            "low2_idx": sq_low_idx,
+                            "low2_price": round(sq_low, 2),
+                            "neckline_idx": sq_high_idx,
+                            "neckline_price": round(sq_high, 2),
+                            "base_bars": base_bars,
+                            "box_height_pct": round(box_height * 100.0, 2),
+                            "drop_pct": 0.0,
+                            "stop_distance_pct": round(stop_dist_frac * 100.0, 2),
+                            "vol_ratio": round(vol_ratio, 2),
+                            "headroom_r": headroom_r,
+                            "potential": round(vol_ratio, 2),
+                            "conviction": round(vol_ratio, 2),
+                            "cleanliness_score": round(vol_ratio, 2),
+                            "is_recovery_base": True,
+                        }
+                # Box resolved on upside exit (never re-triggers on continuation bars).
+                active = False
+            elif lo_t < sq_low:
+                # Support broke — invalidate this squeeze box.
+                active = False
 
-    l1 = pre_high_lows[trough_pos]
-    l0 = pre_high_lows[trough_pos - 1]
-    if l1.price >= l0.price:
-        return None
+        # 2. Update/arm volatility squeeze box for future bars.
+        s_t = float(std_w[t]) if t < len(std_w) else float("nan")
+        a_t = float(atr_w[t]) if t < len(atr_w) else float("nan")
+        is_squeeze = (
+            math.isfinite(s_t)
+            and math.isfinite(a_t)
+            and a_t > 0.0
+            and (float(bb_mult) * s_t) < (float(kc_mult) * a_t)
+        )
+        if not is_squeeze:
+            continue
 
-    # Consolidation highs = all confirmed highs strictly after trough `L1`.
-    consol_highs = [p for p in known_highs if p.idx > l1.idx]
-    if not consol_highs:
-        return None
-    ceil_piv = max(consol_highs, key=lambda p: p.price)
-    consol_high = ceil_piv.price
-    if consol_high <= l1.price:
-        return None
+        sma200_t = float(sma200_vals[t]) if t < len(sma200_vals) else float("nan")
+        sma200_prev_t = float(sma200_vals[t - 1]) if t >= 1 and (t - 1) < len(sma200_vals) else float("nan")
+        in_downtrend_now = (
+            math.isfinite(sma200_t)
+            and math.isfinite(sma200_prev_t)
+            and c_t < sma200_t
+            and sma200_t < sma200_prev_t
+        )
 
-    # Confirm a prior swing peak `H0` strictly before `L1` and above the consolidation ceiling.
-    prior_highs = [p for p in known_highs if p.idx < l1.idx]
-    if not prior_highs:
-        return None
-    peak_piv = max(prior_highs, key=lambda p: p.price)
-    if peak_piv.price <= consol_high:
-        return None
+        if active:
+            if lo_t < sq_low:
+                sq_low = lo_t
+                sq_low_idx = t
+            if hi_t > sq_high:
+                sq_high = hi_t
+                sq_high_idx = t
+            sq_end = t
+            saw_downtrend = saw_downtrend or in_downtrend_now
+        else:
+            win_start = max(0, t - w + 1)
+            box_lo = float("inf")
+            box_lo_idx = -1
+            box_hi = -float("inf")
+            box_hi_idx = -1
+            for k in range(win_start, t + 1):
+                hk = float(highs[k])
+                lk = float(lows[k])
+                if math.isfinite(lk) and lk > 0.0 and lk < box_lo:
+                    box_lo = lk
+                    box_lo_idx = k
+                if math.isfinite(hk) and hk > box_hi:
+                    box_hi = hk
+                    box_hi_idx = k
+            if box_lo_idx < 0 or box_hi_idx < 0 or box_hi <= box_lo:
+                continue
+            c_start = float(closes[win_start])
+            sma200_start = float(sma200_vals[win_start]) if win_start < len(sma200_vals) else float("nan")
+            sma200_start_prev = (
+                float(sma200_vals[win_start - 1])
+                if win_start >= 1 and (win_start - 1) < len(sma200_vals)
+                else float("nan")
+            )
+            in_downtrend_start = (
+                math.isfinite(c_start)
+                and math.isfinite(sma200_start)
+                and math.isfinite(sma200_start_prev)
+                and c_start < sma200_start
+                and sma200_start < sma200_start_prev
+            )
+            active = True
+            sq_start = win_start
+            sq_end = t
+            sq_low = box_lo
+            sq_low_idx = box_lo_idx
+            sq_high = box_hi
+            sq_high_idx = box_hi_idx
+            saw_downtrend = in_downtrend_now or in_downtrend_start
 
-    # Fresh first daily close strictly above the consolidation ceiling.
-    if close_now <= consol_high or close_prev > consol_high:
-        return None
-    for j in range(ceil_piv.idx + 1, bar_idx):
-        cj = float(closes[j])
-        if math.isfinite(cj) and cj > consol_high:
-            return None
-
-    # Stop anchor: pullback low after `ceil_piv` (confirmed low if present, else lowest bar low
-    # between `ceil_piv` and yesterday — guaranteed >= 4x ATR pullback since `ceil_piv` is confirmed).
-    post_ceil_lows = [p for p in known_lows if p.idx > ceil_piv.idx]
-    if post_ceil_lows:
-        stop_piv = post_ceil_lows[-1]
-        stop_low = stop_piv.price
-        stop_low_idx = stop_piv.idx
-        # Ensure price did not undercut `stop_low` between the pivot and breakout.
-        for j in range(stop_piv.idx + 1, bar_idx):
-            lj = float(lows[j])
-            if math.isfinite(lj) and lj > 0.0 and lj < stop_low:
-                stop_low = lj
-                stop_low_idx = j
-    else:
-        stop_low = float("inf")
-        stop_low_idx = -1
-        for j in range(ceil_piv.idx + 1, bar_idx):
-            lj = float(lows[j])
-            if math.isfinite(lj) and lj > 0.0 and lj < stop_low:
-                stop_low = lj
-                stop_low_idx = j
-    if stop_low_idx < 0 or not math.isfinite(stop_low):
-        return None
-
-    # Support must have held at or above `L1` (no lower-low breakdown inside the consolidation).
-    if stop_low < l1.price:
-        return None
-
-    initial_stop = compute_stop_price(pattern_low=stop_low, atr_value=atr_now, stop_buffer_atr=stop_buffer_atr)
-    if initial_stop <= 0.0 or initial_stop >= close_now:
-        return None
-
-    stop_dist_frac = (close_now - initial_stop) / close_now
-    if max_stop_pct > 0.0 and stop_dist_frac > max_stop_pct:
-        return None
-
-    pattern_type = "CONSOL_HIGHER_LOW" if stop_low > l1.price else "CONSOL_DOUBLE_BOTTOM"
-
-    # Informational metrics (not used as arbitrary filter cutoffs).
-    drop_pct = (peak_piv.price - l1.price) / peak_piv.price if peak_piv.price > 0.0 else 0.0
-    box_height = (consol_high - l1.price) / consol_high if consol_high > 0.0 else 0.0
-    base_bars = bar_idx - l1.idx
-
-    v_start = max(0, bar_idx - 19)
-    vol_slice = [float(volumes[k]) for k in range(v_start, bar_idx + 1) if math.isfinite(float(volumes[k]))]
-    vol_ma20 = (sum(vol_slice) / len(vol_slice)) if vol_slice else vol_now
-    vol_ratio = (vol_now / vol_ma20) if vol_ma20 > 0.0 else 1.0
-
-    risk_per_share = close_now - initial_stop
-    headroom_r = round((peak_piv.price - consol_high) / risk_per_share, 2) if risk_per_share > 0.0 else 0.0
-
-    return {
-        "bar_idx": bar_idx,
-        "pattern_type": pattern_type,
-        "close": close_now,
-        "volume": vol_now,
-        "initial_stop": initial_stop,
-        "consol_low": round(stop_low, 2),
-        "consol_high": round(consol_high, 2),
-        "signal_high": round(consol_high, 2),
-        "low1_idx": l1.idx,
-        "low1_price": round(l1.price, 2),
-        "low2_idx": stop_low_idx,
-        "low2_price": round(stop_low, 2),
-        "neckline_idx": ceil_piv.idx,
-        "neckline_price": round(consol_high, 2),
-        "peak_idx": peak_piv.idx,
-        "peak_price": round(peak_piv.price, 2),
-        "drop_pct": round(drop_pct * 100.0, 1),
-        "base_bars": base_bars,
-        "box_height_pct": round(box_height * 100.0, 2),
-        "stop_distance_pct": round(stop_dist_frac * 100.0, 2),
-        "vol_ratio": round(vol_ratio, 2),
-        "headroom_r": headroom_r,
-        "potential": round(vol_ratio, 2),
-        "conviction": round(vol_ratio, 2),
-        "cleanliness_score": round(vol_ratio, 2),
-        "is_recovery_base": True,
-    }
+    return out
 
 
 def _spy_regime_allows(bench_close: pd.Series | None, target_day_i64: int, cfg: Any) -> bool:
@@ -504,19 +543,19 @@ def _spy_regime_allows(bench_close: pd.Series | None, target_day_i64: int, cfg: 
 
 class ReversalBreakoutStrategy(BaseStrategy):
     """
-    Pure Dow-Theory Drop → Consolidation → Breakout strategy (Daily 1D):
-    confirmed lower-low downtrend (L1 < L0, peak H0 > ceiling) -> confirmed
-    bounce & support hold (>= L1) -> first close above consolidation ceiling
-    and SMA200, 1% risk sizing (18% max weight, 20 max positions), QQQ cash
-    sweep, and higher-low trailing stop (optional SPY > SMA200 off by default).
+    Daily 1D Downtrend → TTM Volatility Squeeze → Breakout strategy:
+    price below falling SMA200 -> Bollinger(20, 2.0) inside Keltner(20, 1.5)
+    volatility squeeze -> first close strictly above squeeze_high and SMA200,
+    1% risk sizing (18% max weight, 20 max positions), QQQ cash sweep, and
+    4.0× ATR14 higher-low trailing stop (optional SPY > SMA200 off by default).
     """
 
     name = "reversal_breakout"
     timeframe = "daily"
     universe_scope = "all"
     description = (
-        "Pure Dow-Theory Drop -> Consolidation -> Breakout using ATR-scaled confirmed swings "
-        "(no arbitrary %/bar/ratio cutoffs), SMA200, 1% risk, QQQ sweep."
+        "Downtrend (price < falling SMA200) -> TTM Volatility Squeeze (BB20 inside KC20) -> Breakout "
+        "above squeeze_high & SMA200, 1% risk, 18% weight cap, QQQ sweep."
     )
 
     def prepare_config(
@@ -645,36 +684,32 @@ class ReversalBreakoutStrategy(BaseStrategy):
         dv_cs[0] = 0.0
         np.cumsum(dv, out=dv_cs[1:])
 
-        req_above = bool(getattr(cfg, "require_above_sma200", True))
-        stop_buf = float(getattr(cfg, "stop_buffer_atr", 0.1))
-        max_stop = float(getattr(cfg, "max_stop_pct", 0.0))
+        raw_breakouts = scan_squeeze_breakouts(
+            highs=highs,
+            lows=lows,
+            closes=closes,
+            volumes=vols,
+            atr14_vals=atr_vals,
+            sma200_vals=sma200_vals,
+            squeeze_window=int(getattr(cfg, "squeeze_window", 20)),
+            bb_mult=float(getattr(cfg, "bb_mult", 2.0)),
+            kc_mult=float(getattr(cfg, "kc_mult", 1.5)),
+            require_above_sma200=bool(getattr(cfg, "require_above_sma200", True)),
+            stop_buffer_atr=float(getattr(cfg, "stop_buffer_atr", 0.1)),
+            max_stop_pct=float(getattr(cfg, "max_stop_pct", 0.0)),
+        )
 
         breakouts: dict[int, dict[str, Any]] = {}
-        for bar_idx in range(max(min_bars - 1, 2), len(closes)):
-            if float(vols[bar_idx]) <= 0.0 or float(closes[bar_idx]) < self.min_price(cfg):
+        min_px = self.min_price(cfg)
+        for bar_idx, setup in raw_breakouts.items():
+            if bar_idx < min_bars - 1 or float(closes[bar_idx]) < min_px:
                 continue
             win_start = max(0, bar_idx - 19)
             dv20 = float(dv_cs[bar_idx + 1] - dv_cs[win_start]) / float(bar_idx + 1 - win_start)
             if dv20 < min_dv:
                 continue
-
-            setup = detect_dow_consolidation_breakout(
-                bar_idx=bar_idx,
-                highs=highs,
-                lows=lows,
-                closes=closes,
-                volumes=vols,
-                atr_vals=atr_vals,
-                sma200_vals=sma200_vals,
-                pivot_lows=pivot_lows,
-                pivot_highs=pivot_highs,
-                require_above_sma200=req_above,
-                stop_buffer_atr=stop_buf,
-                max_stop_pct=max_stop,
-            )
-            if setup is not None:
-                setup["dollar_volume"] = dv20
-                breakouts[bar_idx] = setup
+            setup["dollar_volume"] = dv20
+            breakouts[bar_idx] = setup
 
         out: dict[str, Any] = {
             "work": work,
@@ -758,26 +793,21 @@ class ReversalBreakoutStrategy(BaseStrategy):
 
         atr_vals = compute_atr14(highs, lows, closes, period=14)
         sma200_vals = compute_sma(closes, window=200)
-        pivot_lows, pivot_highs = find_confirmed_pivots(
-            highs,
-            lows,
-            atr_vals,
-            zigzag_atr_mult=float(getattr(cfg, "zigzag_atr_mult", 4.0)),
-        )
-        setup = detect_dow_consolidation_breakout(
-            bar_idx=bar_idx,
+        bmap = scan_squeeze_breakouts(
             highs=highs,
             lows=lows,
             closes=closes,
             volumes=vols,
-            atr_vals=atr_vals,
+            atr14_vals=atr_vals,
             sma200_vals=sma200_vals,
-            pivot_lows=pivot_lows,
-            pivot_highs=pivot_highs,
+            squeeze_window=int(getattr(cfg, "squeeze_window", 20)),
+            bb_mult=float(getattr(cfg, "bb_mult", 2.0)),
+            kc_mult=float(getattr(cfg, "kc_mult", 1.5)),
             require_above_sma200=bool(getattr(cfg, "require_above_sma200", True)),
             stop_buffer_atr=float(getattr(cfg, "stop_buffer_atr", 0.1)),
             max_stop_pct=float(getattr(cfg, "max_stop_pct", 0.0)),
         )
+        setup = bmap.get(bar_idx)
         if setup is None:
             return {"date": None}
 

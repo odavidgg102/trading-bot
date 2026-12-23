@@ -233,7 +233,17 @@ def format_report_text(state: dict[str, Any], report_kind: str = "daily") -> str
             else:
                 tag = f"{p['ticker']} [2X {p['underlying_ticker']}]" if p.get("is_leveraged_etf") and p.get("underlying_ticker") else p["ticker"]
                 cur_stop = float(p.get("current_stop", 0.0) or 0.0)
-                role_str = f"Stop ${cur_stop:.2f}" if cur_stop > 0 else unarmed_label
+                init_stop = float(p.get("initial_stop", 0.0) or 0.0)
+                if cur_stop > 0 and init_stop > 0:
+                    entry_px = float(p.get("entry_price", 0.0) or 0.0)
+                    init_pct = f" ({(init_stop - entry_px) / entry_px * 100:.1f}%)" if entry_px > 0 else ""
+                    role_str = f"Stop ${cur_stop:.2f} | Init ${init_stop:.2f}{init_pct}"
+                elif cur_stop > 0:
+                    role_str = f"Stop ${cur_stop:.2f}"
+                elif init_stop > 0:
+                    role_str = f"Init ${init_stop:.2f}"
+                else:
+                    role_str = unarmed_label
             lines.append(
                 f"• {tag}: {p['shares']}sh | Entered {entry_dt} @ ${p['entry_price']:.2f} -> Now ${p['current_price']:.2f} "
                 f"({p['unrealized_pnl_pct']:+.1f}%, ${p['unrealized_pnl_usd']:+,.0f}) | {role_str}"
