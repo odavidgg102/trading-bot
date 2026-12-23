@@ -11,6 +11,9 @@ drop or box-height cutoffs**:
      downward-sloping `SMA200`** (`close[k] < SMA200[k]` AND
      `SMA200[k] < SMA200[k - 20]`). Using a 1-month slope prevents single-day
      flickering while rejecting uptrends and buyout gap-ups (`PTC`).
+   - At the breakout bar itself, **`SMA200` must still be sloping down**
+     (`SMA200[t] < SMA200[t - 20]`) to catch true early reversals and skip
+     late recoveries where the 200 DMA has already turned up.
 2. **Tight Sideways Consolidation (Prior 1-Month Box `[t - 20, t - 1]`):**
    - **Fixed 20-bar box** (never expands backward to stale months-old lows):
      - `high_20 = max(highs[t - 20 : t])`, `low_20 = min(lows[t - 20 : t])`,
@@ -362,7 +365,9 @@ def detect_tight_shelf_breakout(
        - `|close[bar_idx - 1] - close[bar_idx - box_window]| < 0.5 * range_20`
          (truly sideways — rejects V-rallies & diagonal climbs).
        - `high_20_idx < bar_idx - 1` (pause under ceiling; no double-triggers).
-    3. Fresh close strictly above `high_20` (and above `SMA200` when enabled).
+    3. Fresh close strictly above `high_20` (and above `SMA200` when enabled),
+       with `SMA200[bar_idx] < SMA200[bar_idx - slope_window]` (200 DMA still
+       sloping down — skips late recoveries).
     4. Stop just below `low_20` (always recent — never a stale months-old low).
     """
     bw = max(5, int(box_window))
@@ -384,6 +389,15 @@ def detect_tight_shelf_breakout(
         sma200_now = float(sma200_vals[bar_idx])
         if not math.isfinite(sma200_now) or close_now <= sma200_now:
             return None
+
+    # True early reversal: 200 DMA must still be sloping down over `slope_window`
+    # right as price breaks back above it (skips late recoveries after turn-up).
+    if bar_idx < sw or bar_idx >= len(sma200_vals):
+        return None
+    sma200_cur = float(sma200_vals[bar_idx])
+    sma200_ref = float(sma200_vals[bar_idx - sw])
+    if not (math.isfinite(sma200_cur) and math.isfinite(sma200_ref)) or sma200_cur >= sma200_ref:
+        return None
 
     atr14_now = float(atr14_vals[bar_idx]) if bar_idx < len(atr14_vals) else float("nan")
     atr14_prev = float(atr14_vals[bar_idx - 1]) if (bar_idx - 1) < len(atr14_vals) else float("nan")
@@ -520,8 +534,8 @@ class ReversalBreakoutStrategy(BaseStrategy):
     Daily 1D **200 DMA Downtrend → Tight Volatility-Contracted Shelf → Breakout**:
     prior year included close below 1-month-falling SMA200 -> prior 20-bar box
     contracted (`ATR14 < ATR252`, `range_20 < 0.5 * range_252`, net move < 0.5 * range_20)
-    -> fresh close above `high_20` & `SMA200`, stop below `low_20`, ranked tightest first,
-    1% risk (18% max weight, 20 max positions), QQQ sweep, 4.0× ATR14 higher-low trail.
+    -> fresh close above `high_20` & still-falling `SMA200`, stop below `low_20`, ranked
+    tightest first, 1% risk (18% max weight, 20 max positions), QQQ sweep, 4.0× ATR14 higher-low trail.
     """
 
     name = "reversal_breakout"
@@ -529,7 +543,7 @@ class ReversalBreakoutStrategy(BaseStrategy):
     universe_scope = "all"
     description = (
         "200 DMA Downtrend -> Tight Volatility-Contracted 20-bar Shelf -> Breakout "
-        "(ATR14 < ATR252, range20 < 0.5*range252, sideways, close > SMA200), tightest-first rank, QQQ sweep."
+        "(ATR14 < ATR252, range20 < 0.5*range252, sideways, close > still-falling SMA200), tightest-first rank, QQQ sweep."
     )
 
     def prepare_config(

@@ -25,7 +25,7 @@ This project contains **two completely decoupled components** that communicate *
 └────────────────────────────────────────────────────────────────┘
 ```
 
-- Currently registered strategies: **`reversal_breakout` (Daily `1D`, default)** — 200 DMA Downtrend (smoothed 1-month falling `SMA200`) → Tight Volatility-Contracted 20-bar Shelf (`ATR14 < ATR252`, `range_20 < 0.5×range_252`, sideways) → Breakout above `high_20` & `SMA200`, stop below `low_20`, tightest-first ranking, optional `SPY > SMA200` filter (off by default), `1%` risk/trade (`18%` max weight, up to `20` positions), `QQQ` cash sweep, and `4.0× ATR14` higher-low trailing stop.
+- Currently registered strategies: **`reversal_breakout` (Daily `1D`, default)** — 200 DMA Downtrend (smoothed 1-month falling `SMA200`) → Tight Volatility-Contracted 20-bar Shelf (`ATR14 < ATR252`, `range_20 < 0.5×range_252`, sideways) → Breakout above `high_20` & still-falling `SMA200`, stop below `low_20`, tightest-first ranking, optional `SPY > SMA200` filter (off by default), `1%` risk/trade (`18%` max weight, up to `20` positions), `QQQ` cash sweep, and `4.0× ATR14` higher-low trailing stop.
 - The local React dashboard persists imported account snapshots in browser `localStorage` (`breakout_ledger_accounts_v2`) and starts empty until JSON account files are imported.
 
 ---

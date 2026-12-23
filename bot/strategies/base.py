@@ -73,7 +73,7 @@ class BaseStrategyConfig:
     timeframe: str = "daily"
     min_dollar_vol: float = 3_000_000.0
     min_price: float = 5.0
-    use_adjusted_data: bool = True
+    use_adjusted_data: bool = False
     history_calendar_days: int = 3000
     yf_max_workers: int = 10
     yf_retries: int = 3
@@ -128,7 +128,7 @@ class BaseStrategyConfig:
         mt = os.environ.get("MAX_TICKERS", "").strip()
         return cls(
             timeframe=tf,
-            use_adjusted_data=os.environ.get("USE_ADJUSTED_DATA", "true").strip().lower() != "false",
+            use_adjusted_data=os.environ.get("USE_ADJUSTED_DATA", "false").strip().lower() in {"1", "true", "yes", "on", "enabled"},
             max_tickers=int(mt) if mt else None,
             min_dollar_vol=float(os.environ.get("MIN_DOLLAR_VOL", 3_000_000)),
             min_price=float(os.environ.get("MIN_PRICE", 5.0)),

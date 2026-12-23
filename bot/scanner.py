@@ -1120,7 +1120,7 @@ def fetch_single_symbol_daily(
     symbol: str,
     as_of_day: pd.Timestamp,
     lookback_days: int = 3000,
-    auto_adjust: bool = True,
+    auto_adjust: bool = False,
 ) -> pd.DataFrame:
     target_day = to_naive_market_ts(as_of_day)
     start = (target_day - timedelta(days=lookback_days * 2)).strftime("%Y-%m-%d")

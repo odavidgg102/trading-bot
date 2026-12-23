@@ -1977,7 +1977,7 @@ def test_reversal_breakout_tight_shelf_and_report_init_stop():
     # Prior downtrend (160 -> 96, close below 1-month-falling SMA200) -> calm tight 20-bar shelf
     # (98.5..100.7) -> fresh close above shelf high & SMA200 with tight recent stop.
     df_sq = _make_adaptive_base_df([
-        (0, 160.0), (100, 155.0), (140, 96.0),
+        (0, 160.0), (100, 155.0), (170, 96.0),
         (260, 98.0), (280, 100.5), (300, 98.5), (320, 100.5),
         (340, 99.6), (348, 100.2), (355, 98.9), (359, 99.7), (360, 103.5),
     ], panic_range=None, ticker="SHLF")
@@ -2109,7 +2109,14 @@ def test_reversal_breakout_rejects_v_rally_diagonal_wild_uptrend_below_sma_and_f
     ], panic_range=None, ticker="DIPR")
     assert strat.evaluate_entry(df_dip_rising, df_dip_rising["Date"].iloc[-1], cfg)["date"] is None
 
-    # 8. Optional RB_MAX_STOP_PCT respected when explicitly set
+    # 8. Late recovery where prior downtrend occurred, but SMA200 already turned UP at breakout
+    df_late = _make_adaptive_base_df([
+        (0, 160.0), (100, 155.0), (140, 96.0), (170, 105.0), (240, 105.0),
+        (360, 106.0), (380, 107.0), (385, 108.0), (390, 106.5), (395, 107.8), (399, 107.2), (400, 110.5),
+    ], panic_range=None, ticker="LATE")
+    assert strat.evaluate_entry(df_late, df_late["Date"].iloc[-1], cfg)["date"] is None
+
+    # 9. Optional RB_MAX_STOP_PCT respected when explicitly set
     cfg_cap = ReversalBreakoutConfig(**{**cfg.__dict__, "max_stop_pct": 0.15})
     assert strat.accept_candidate({"close": 100.0, "initial_stop": 80.0}, cfg_cap)[0] is False
     assert strat.accept_candidate({"close": 100.0, "initial_stop": 80.0}, cfg)[0] is True
@@ -2119,7 +2126,7 @@ def test_reversal_breakout_spy_regime_causality_and_trailing_stop():
     from strategies.reversal_breakout import PivotPoint, ReversalBreakoutConfig, ReversalBreakoutStrategy, compute_trailing_stop_from_pivots
 
     df_base = _make_adaptive_base_df([
-        (0, 160.0), (100, 155.0), (140, 96.0),
+        (0, 160.0), (100, 155.0), (170, 96.0),
         (260, 98.0), (280, 100.5), (300, 98.5), (320, 100.5),
         (340, 99.6), (348, 100.2), (355, 98.9), (359, 99.7), (360, 103.5),
     ], panic_range=None, ticker="CAUS")
