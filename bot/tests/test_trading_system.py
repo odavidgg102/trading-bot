@@ -2057,6 +2057,7 @@ def test_reversal_breakout_squeeze_base_and_report_init_stop():
     assert cfg.base_window == 20
     assert cfg.bbw_median_window == 126
     assert cfg.trail_atr_mult == pytest.approx(4.0)
+    assert cfg.be_lock_r == pytest.approx(3.0)
     assert cfg.dead_money_bars == 90
     assert cfg.use_spy_regime is False
 
@@ -2238,4 +2239,36 @@ def test_reversal_breakout_causality_spy_regime_and_zigzag_trail():
     res_win = strat.update_trailing_stop(pos_win, df_trail, t_dates[-1], cfg)
     assert res_win is not None and not res_win.get("exit")
     assert res_win["new_stop"] > 95.0
+
+    # Breakeven profit-lock at +3.0R works even on straight-line rallies with no swing low
+    sl_dates = pd.bdate_range("2025-01-02", periods=30)
+    pos_be = {
+        "entry_date": sl_dates[0].strftime("%Y-%m-%d"),
+        "entry_price": 100.0,
+        "initial_stop": 90.0,
+        "current_stop": 90.0,
+    }
+    rally_25 = np.linspace(100.0, 125.0, 30)
+    df_25 = pd.DataFrame({
+        "Date": sl_dates, "Open": rally_25, "High": rally_25 + 0.2, "Low": rally_25 - 0.2,
+        "Close": rally_25, "Volume": np.full(30, 1_000_000.0),
+    })
+    assert strat.update_trailing_stop(pos_be, df_25, sl_dates[-1], cfg) is None
+
+    rally_30 = np.linspace(100.0, 130.0, 30)
+    df_30 = pd.DataFrame({
+        "Date": sl_dates, "Open": rally_30, "High": rally_30 + 0.2, "Low": rally_30 - 0.2,
+        "Close": rally_30, "Volume": np.full(30, 1_000_000.0),
+    })
+    res_be = strat.update_trailing_stop(pos_be, df_30, sl_dates[-1], cfg)
+    assert res_be is not None and res_be["new_stop"] == pytest.approx(100.0)
+    assert "Breakeven lock @ $100.00" in res_be["reason"]
+
+    # Higher ZigZag swing low above entry beats the breakeven lock
+    res_higher = strat.update_trailing_stop(
+        {**pos, "entry_price": 100.0}, df_trail, t_dates[-1], cfg
+    )
+    assert res_higher is not None and res_higher["new_stop"] > 100.0
+    assert "Higher swing low @" in res_higher["reason"]
+
 

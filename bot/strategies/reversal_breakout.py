@@ -41,9 +41,14 @@ methods (zero tuned magic-box or arbitrary volume-spike cutoffs):
      `RB_RISK_PER_TRADE=0.02`, capped at slot-balanced `1 / max_positions = 10%`
      weight via `RB_MAX_POSITION_WEIGHT`).
    - Idle cash sweeps into `QQQ` (`CASH_SWEEP_TICKER=QQQ`).
+   - **Breakeven profit-lock (`RB_BREAKEVEN_LOCK_R=3.0`):** once close reaches
+     `>= +3.0R` above entry (`close >= entry + 3.0 × initial_risk`), ratchets
+     the stop to at least breakeven (`entry_price`) so proven big winners can
+     never round-trip into a net loss.
    - Causal `4.0× ATR14` ZigZag higher-swing-low trailing stop
      (`RB_TRAIL_ATR_MULT=4.0`), ratcheting upward only when a confirmed swing low
-     prints strictly above the current stop and below current close.
+     prints strictly above the current stop (and above breakeven if locked) and
+     below current close.
    - **Dead-money time stop (`RB_DEAD_MONEY_BARS=90`):** exits a flat/underwater
      position (`close <= entry_price`) once held for `>= 90` trading sessions so
      stalled consolidation names free their slot for active recovery leaders.
@@ -94,6 +99,7 @@ class ReversalBreakoutConfig(BaseStrategyConfig):
     min_stop_dist_pct: float = 0.01
     max_stop_dist_pct: float = 0.45
     trail_atr_mult: float = 4.0
+    be_lock_r: float = 3.0
     dead_money_bars: int = 90
     risk_per_trade: float = 0.02
     max_pos_weight: float = 0.10
@@ -147,6 +153,7 @@ class ReversalBreakoutConfig(BaseStrategyConfig):
             min_stop_dist_pct=max(0.005, float(os.environ.get("RB_MIN_STOP_DIST_PCT", 0.01))),
             max_stop_dist_pct=min(0.80, float(os.environ.get("RB_MAX_STOP_DIST_PCT", 0.45))),
             trail_atr_mult=max(1.0, float(os.environ.get("RB_TRAIL_ATR_MULT", 4.0))),
+            be_lock_r=max(0.0, float(os.environ.get("RB_BREAKEVEN_LOCK_R", 3.0))),
             dead_money_bars=max(0, int(os.environ.get("RB_DEAD_MONEY_BARS", 90))),
             risk_per_trade=max(0.001, float(os.environ.get("RB_RISK_PER_TRADE", 0.02))),
             max_pos_weight=max(0.01, float(os.environ.get("RB_MAX_POSITION_WEIGHT", default_max_weight))),
@@ -564,8 +571,8 @@ class ReversalBreakoutStrategy(BaseStrategy):
     base ceiling and `SMA200` with positive 6M recovery drift (`ret_126 > 0`),
     ranked by **`ret_126 × (close / high_252)`** descending (no volatility-collapse
     buyout-pin bias), concentrated top-10 sizing (`2.0%` risk / `10%` slot cap,
-    same `20%` total risk heat), `4.0× ATR14` causal ZigZag trailing stop,
-    `90`-bar dead-money time stop, and `QQQ` sweep.
+    same `20%` total risk heat), `+3.0R` breakeven profit-lock, `4.0× ATR14`
+    causal ZigZag trailing stop, `90`-bar dead-money time stop, and `QQQ` sweep.
     """
 
     name = "reversal_breakout"
@@ -574,7 +581,7 @@ class ReversalBreakoutStrategy(BaseStrategy):
     description = (
         "Downtrend -> No-New-Lows Squeeze Base -> Breakout (death-cross + >=20% drop, "
         "trough age >=30b, BBW20 <= med126 & ATR14 < ATR252, close > 20b high & SMA200, "
-        "ret126 > 0, rank by ret126*near52w, 2% risk / 10% cap (10 slots), 4x ATR14 ZigZag + 90b dead-money stop, QQQ sweep)."
+        "ret126 > 0, rank by ret126*near52w, 2% risk / 10% cap (10 slots), BE@+3R + 4x ATR14 ZigZag + 90b dead-money stop, QQQ sweep)."
     )
 
     def prepare_config(
@@ -938,20 +945,26 @@ class ReversalBreakoutStrategy(BaseStrategy):
         precomputed: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         """
-        Causal `4.0× ATR14` ZigZag higher-swing-low trailing stop plus a
-        `90`-bar dead-money time stop (`RB_DEAD_MONEY_BARS`):
+        Causal `4.0× ATR14` ZigZag higher-swing-low trailing stop, `+3.0R`
+        breakeven profit-lock (`RB_BREAKEVEN_LOCK_R`), and `90`-bar dead-money
+        time stop (`RB_DEAD_MONEY_BARS`):
         1. If held `>= dead_money_bars` sessions and `close <= entry_price`,
            return a close-of-bar exit so stalled names free their slot.
-        2. Otherwise ratchet the stop upward when a newly confirmed swing low
-           forms strictly above `current_stop` and below current `close`.
+        2. If close reaches `>= +be_lock_r` above entry, treat breakeven
+           (`entry_price`) as a candidate stop floor.
+        3. Also evaluate newly confirmed ZigZag swing lows strictly above
+           `current_stop` and below current `close`, keeping whichever valid
+           stop candidate is highest.
         """
         as_of_str = as_of_day.strftime("%Y-%m-%d")
         as_of_i64 = to_day_i64(as_of_str)
         entry_str = str(pos.get("entry_date") or "").strip()
         entry_i64 = to_day_i64(entry_str) if entry_str else -1
         entry_px = float(pos.get("entry_price", 0.0))
-        current_stop = float(pos.get("current_stop", pos.get("initial_stop", 0.0)))
+        init_stop = float(pos.get("initial_stop", 0.0))
+        current_stop = float(pos.get("current_stop", init_stop))
         trail_mult = float(getattr(cfg, "trail_atr_mult", 4.0))
+        be_lock_r = max(0.0, float(getattr(cfg, "be_lock_r", 3.0)))
         dead_money_bars = max(0, int(getattr(cfg, "dead_money_bars", 90)))
 
         cur_close = float("nan")
@@ -1004,12 +1017,28 @@ class ReversalBreakoutStrategy(BaseStrategy):
                     "exit_reason": f"DEAD_MONEY_{dead_money_bars}B",
                 }
 
-        if not pivots:
-            return None
-
         best_stop: float | None = None
-        best_piv_d = -1
-        for _, conf_d, piv_px, piv_d in pivots:
+        best_reason = ""
+
+        # Breakeven profit-lock: once a trade reaches +be_lock_r, never let it round-trip to a loss
+        if (
+            be_lock_r > 0.0
+            and math.isfinite(entry_px)
+            and entry_px > 0.0
+            and math.isfinite(init_stop)
+            and init_stop > 0.0
+            and entry_px > init_stop
+        ):
+            init_r = entry_px - init_stop
+            gain_r = (cur_close - entry_px) / init_r
+            if gain_r >= be_lock_r:
+                be_stop = round(entry_px, 2)
+                if be_stop > current_stop and be_stop < cur_close:
+                    best_stop = be_stop
+                    best_reason = f"Breakeven lock @ ${be_stop:.2f} (+{gain_r:.1f}R)"
+
+        # Causal ZigZag higher swing low (wins when strictly higher than breakeven)
+        for _, conf_d, piv_px, piv_d in (pivots or ()):
             if conf_d > as_of_i64:
                 break
             if entry_i64 >= 0 and conf_d <= entry_i64:
@@ -1018,14 +1047,14 @@ class ReversalBreakoutStrategy(BaseStrategy):
             if cand_stop > current_stop and cand_stop < cur_close:
                 if best_stop is None or cand_stop > best_stop:
                     best_stop = cand_stop
-                    best_piv_d = piv_d
+                    piv_date_str = day_i64_to_str(piv_d)
+                    best_reason = f"Higher swing low @ ${best_stop:.2f} ({piv_date_str})"
 
         if best_stop is None:
             return None
 
-        piv_date_str = day_i64_to_str(best_piv_d)
         return {
             "new_stop": best_stop,
-            "reason": f"Higher swing low @ ${best_stop:.2f} ({piv_date_str})",
+            "reason": best_reason,
             "last_range_end_date": as_of_str,
         }
