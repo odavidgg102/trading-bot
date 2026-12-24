@@ -2371,3 +2371,56 @@ def test_reversal_breakout_retest_entry_toggle(monkeypatch):
     pre_exp = strat.precompute_history(df_exp, df_exp["Date"].iloc[-1], cfg_ret)
     assert pre_exp is not None and (b_idx + 12) not in pre_exp["breakouts"]
 
+
+def test_github_get_json_retries_transient_503_and_fails_fast_on_404():
+    import requests
+    from scanner import _github_get_json
+
+    class _FakeResp:
+        def __init__(self, status_code: int, payload=None, headers=None, text: str = ""):
+            self.status_code = status_code
+            self._payload = payload if payload is not None else []
+            self.headers = headers or {}
+            self.text = text
+
+        def raise_for_status(self) -> None:
+            if self.status_code >= 400:
+                err = requests.HTTPError(f"{self.status_code} Server Error")
+                err.response = self
+                raise err
+
+        def json(self):
+            return self._payload
+
+    calls = []
+    sleeps = []
+
+    def fake_503_then_ok(url, params=None, headers=None, timeout=30):
+        calls.append(url)
+        if len(calls) <= 4:
+            hdrs = {"Retry-After": "2"} if len(calls) == 2 else {}
+            return _FakeResp(503, headers=hdrs, text="Backend.max_conn reached")
+        return _FakeResp(200, payload=[{"symbol": "AAPL"}])
+
+    raw_url = "https://raw.githubusercontent.com/rreichel3/US-Stock-Symbols/deadbeef/amex/amex_full_tickers.json"
+    with patch("scanner.requests.get", side_effect=fake_503_then_ok):
+        with patch("scanner.time.sleep", side_effect=lambda s: sleeps.append(s)):
+            data = _github_get_json(raw_url, timeout=30)
+
+    assert data == [{"symbol": "AAPL"}]
+    assert len(calls) == 5
+    assert sleeps[1] == pytest.approx(2.0)
+
+    # Non-transient 404 must fail immediately without retrying
+    calls_404 = []
+    def fake_404(url, params=None, headers=None, timeout=30):
+        calls_404.append(url)
+        return _FakeResp(404, text="Not Found")
+
+    with patch("scanner.requests.get", side_effect=fake_404):
+        with patch("scanner.time.sleep", side_effect=lambda s: sleeps.append(s)):
+            with pytest.raises(requests.HTTPError):
+                _github_get_json(raw_url, timeout=30)
+    assert len(calls_404) == 1
+
+
