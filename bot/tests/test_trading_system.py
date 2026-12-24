@@ -2047,8 +2047,8 @@ def test_reversal_breakout_squeeze_base_and_report_init_stop():
     df_rev = _build_reversal_squeeze_df("REV")
     strat = ReversalBreakoutStrategy()
     cfg = strat.prepare_config()
-    assert strat.max_positions(cfg) == 20
-    assert strat.max_position_weight(cfg) == pytest.approx(0.05)
+    assert strat.max_positions(cfg) == 10
+    assert strat.max_position_weight(cfg) == pytest.approx(0.10)
     assert strat.cash_sweep_ticker(cfg) == "QQQ"
     assert cfg.min_down_bars == 40
     assert cfg.min_drawdown_pct == pytest.approx(0.20)
@@ -2057,6 +2057,7 @@ def test_reversal_breakout_squeeze_base_and_report_init_stop():
     assert cfg.base_window == 20
     assert cfg.bbw_median_window == 126
     assert cfg.trail_atr_mult == pytest.approx(4.0)
+    assert cfg.dead_money_bars == 90
     assert cfg.use_spy_regime is False
 
     cand = strat.evaluate_entry(df_rev, df_rev["Date"].iloc[-1], cfg)
@@ -2067,6 +2068,7 @@ def test_reversal_breakout_squeeze_base_and_report_init_stop():
     assert cand["prior_drawdown_pct"] >= 20.0
     assert cand["trough_age"] >= 30
     assert cand["ret_126_pct"] > 0.0
+    assert cand["turnaround_lead_score"] > 0.0
     assert cand["atr14"] < cand["atr252"]
     assert cand["bbw_prev"] <= cand["bbw_median"]
     assert cand["close"] > cand["sma200"]
@@ -2075,9 +2077,9 @@ def test_reversal_breakout_squeeze_base_and_report_init_stop():
     assert cand["initial_stop"] < cand["close"]
     assert strat.accept_candidate(cand, cfg)[0] is True
     assert strat.entry_notional_pct(cand, cfg) is None
-    assert strat.entry_risk_pct(cand, cfg) == pytest.approx(0.01)
+    assert strat.entry_risk_pct(cand, cfg) == pytest.approx(0.02)
 
-    # Native 1% risk / 20-day base floor stop sizing capped at slot-balanced 5% weight (1/20)
+    # Native 2% risk / 20-day base floor stop sizing capped at slot-balanced 10% weight (1/10)
     shares, fill, _ = compute_shares_for_entry(
         equity=100_000.0,
         cash=100_000.0,
@@ -2089,21 +2091,22 @@ def test_reversal_breakout_squeeze_base_and_report_init_stop():
         max_position_weight=strat.max_position_weight(cfg),
     )
     assert shares > 0
-    assert shares * (fill - cand["initial_stop"]) <= 100_000.0 * 0.01 + 1e-6
-    assert shares * fill <= 100_000.0 * 0.05 + 1e-6
+    assert shares * (fill - cand["initial_stop"]) <= 100_000.0 * 0.02 + 1e-6
+    assert shares * fill <= 100_000.0 * 0.10 + 1e-6
 
-    # Equal-weight 3-factor composite ranking beats a single-factor outlier
-    c_all_round = {
-        "ticker": "ROUND", "turnaround_score": 0.40, "accum_ratio": 1.80, "contraction_ratio": 0.55,
+    # Ranking by ret_126 * near_52w avoids rewarding collapsed buyout pins
+    c_leader = {
+        "ticker": "LEAD", "turnaround_lead_score": 0.42, "accum_ratio": 1.60, "contraction_ratio": 0.85,
     }
-    c_one_trick = {
-        "ticker": "SPIKE", "turnaround_score": 0.60, "accum_ratio": 0.60, "contraction_ratio": 0.95,
+    c_pin = {
+        "ticker": "PIN_", "turnaround_lead_score": 0.18, "accum_ratio": 4.00, "contraction_ratio": 0.11,
     }
     c_mid = {
-        "ticker": "MID__", "turnaround_score": 0.30, "accum_ratio": 1.20, "contraction_ratio": 0.70,
+        "ticker": "MID_", "turnaround_lead_score": 0.30, "accum_ratio": 1.20, "contraction_ratio": 0.70,
     }
-    ranked = strat.rank_candidates([c_one_trick, c_mid, c_all_round])
-    assert ranked[0]["ticker"] == "ROUND"
+    ranked = strat.rank_candidates([c_pin, c_mid, c_leader])
+    assert ranked[0]["ticker"] == "LEAD"
+    assert ranked[-1]["ticker"] == "PIN_"
 
     # Open Positions report retains both current stop and initial stop %
     fake_state = {
@@ -2217,4 +2220,22 @@ def test_reversal_breakout_causality_spy_regime_and_zigzag_trail():
     assert res["new_stop"] > 95.0
     assert res["new_stop"] < float(df_trail["Close"].iloc[-1])
     assert "Higher swing low @" in res["reason"]
+
+    # Dead-money time stop exits flat/underwater positions held >= 90 bars
+    pos_dead = {
+        "entry_date": t_dates[0].strftime("%Y-%m-%d"),
+        "entry_price": 150.0,
+        "initial_stop": 95.0,
+        "current_stop": 95.0,
+        "bars_held": 90,
+    }
+    res_dead = strat.update_trailing_stop(pos_dead, df_trail, t_dates[-1], cfg)
+    assert res_dead is not None and res_dead["exit"] is True
+    assert res_dead["exit_reason"] == "DEAD_MONEY_90B"
+
+    # Profitable positions held >= 90 bars stay open and continue trailing
+    pos_win = {**pos_dead, "entry_price": 100.0}
+    res_win = strat.update_trailing_stop(pos_win, df_trail, t_dates[-1], cfg)
+    assert res_win is not None and not res_win.get("exit")
+    assert res_win["new_stop"] > 95.0
 

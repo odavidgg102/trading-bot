@@ -30,23 +30,23 @@ methods (zero tuned magic-box or arbitrary volume-spike cutoffs):
      out of the downtrend rather than bouncing inside a still-negative 6M drift.
    - Protective initial stop at the 20-day consolidation floor
      (`min(low[t - 20 : t])`), enforcing `1% <= stop_distance_pct <= 45%`.
-4. **Equal-Weight Composite Cross-Sectional Ranking (`rank_candidates`):**
-   Qualifying breakouts on a session are ranked by the **equal-weight sum of 3
-   structural ranks** (lower sum = better; ties broken by `turnaround_score` desc,
-   then `ticker`):
-   - **Turnaround Leadership:** `(close / high_252) × (ret_126 / (std_126 × sqrt(126)))` descending.
-   - **Base Accumulation:** `up_day_volume / down_day_volume` over the 20-day base descending.
-   - **Volatility Contraction:** `ATR14 / ATR252` ascending (tightest coiled spring first).
-5. **Risk Sizing & Trailing Exit:**
-   - Native `1%` account risk per trade (`RB_RISK_PER_TRADE=0.01`), capped at
-     slot-balanced weight `1 / max_positions` (`5%` for `20` slots via
-     `RB_MAX_POSITION_WEIGHT`, preventing tight buyout-pin bases from soaking up
-     `12%` while giving volatile turnaround winners full fair-share slots and
-     still capping extreme `>20%` stop-distance trades at `1%` equity risk).
+4. **Turnaround Leadership Ranking (`rank_candidates`):**
+   Qualifying breakouts on a session are ranked by **`ret_126 × (close / high_252)`**
+   descending (pure recovery velocity × distance reclaimed toward the 52-week high;
+   zero volatility-denominator bias that previously rewarded collapsed M&A buyout
+   pins; ties broken by `accum_ratio` desc, then `ticker`).
+5. **Concentrated Sizing & Trailing / Dead-Money Exits:**
+   - Top **`10` concurrent positions** (`RB_MAX_POSITIONS=10`), preserving the
+     same `20%` total portfolio stop-out risk heat (`2.0%` risk per trade via
+     `RB_RISK_PER_TRADE=0.02`, capped at slot-balanced `1 / max_positions = 10%`
+     weight via `RB_MAX_POSITION_WEIGHT`).
    - Idle cash sweeps into `QQQ` (`CASH_SWEEP_TICKER=QQQ`).
    - Causal `4.0× ATR14` ZigZag higher-swing-low trailing stop
      (`RB_TRAIL_ATR_MULT=4.0`), ratcheting upward only when a confirmed swing low
      prints strictly above the current stop and below current close.
+   - **Dead-money time stop (`RB_DEAD_MONEY_BARS=90`):** exits a flat/underwater
+     position (`close <= entry_price`) once held for `>= 90` trading sessions so
+     stalled consolidation names free their slot for active recovery leaders.
 """
 
 from __future__ import annotations
@@ -94,9 +94,10 @@ class ReversalBreakoutConfig(BaseStrategyConfig):
     min_stop_dist_pct: float = 0.01
     max_stop_dist_pct: float = 0.45
     trail_atr_mult: float = 4.0
-    risk_per_trade: float = 0.01
-    max_pos_weight: float = 0.05
-    max_open_positions: int = 20
+    dead_money_bars: int = 90
+    risk_per_trade: float = 0.02
+    max_pos_weight: float = 0.10
+    max_open_positions: int = 10
     cash_sweep_symbol: str | None = "QQQ"
     use_spy_regime: bool = False
 
@@ -111,7 +112,7 @@ class ReversalBreakoutConfig(BaseStrategyConfig):
     @classmethod
     def from_env(cls, timeframe: str | None = None) -> "ReversalBreakoutConfig":
         base = BaseStrategyConfig.from_env(timeframe="daily")
-        max_pos = max(1, int(os.environ.get("RB_MAX_POSITIONS", 20)))
+        max_pos = max(1, int(os.environ.get("RB_MAX_POSITIONS", 10)))
         default_max_weight = round(1.0 / float(max_pos), 6)
         return cls(
             timeframe="daily",
@@ -146,7 +147,8 @@ class ReversalBreakoutConfig(BaseStrategyConfig):
             min_stop_dist_pct=max(0.005, float(os.environ.get("RB_MIN_STOP_DIST_PCT", 0.01))),
             max_stop_dist_pct=min(0.80, float(os.environ.get("RB_MAX_STOP_DIST_PCT", 0.45))),
             trail_atr_mult=max(1.0, float(os.environ.get("RB_TRAIL_ATR_MULT", 4.0))),
-            risk_per_trade=max(0.001, float(os.environ.get("RB_RISK_PER_TRADE", 0.01))),
+            dead_money_bars=max(0, int(os.environ.get("RB_DEAD_MONEY_BARS", 90))),
+            risk_per_trade=max(0.001, float(os.environ.get("RB_RISK_PER_TRADE", 0.02))),
             max_pos_weight=max(0.01, float(os.environ.get("RB_MAX_POSITION_WEIGHT", default_max_weight))),
             max_open_positions=max_pos,
             cash_sweep_symbol=resolve_cash_sweep_ticker(default="QQQ"),
@@ -482,6 +484,7 @@ def evaluate_reversal_setup(
             high_252 = hk
     near_52w = (close_now / high_252) if (math.isfinite(high_252) and high_252 > 0.0) else 0.0
     turnaround_score = near_52w * rs_sharpe
+    turnaround_lead_score = ret_mom * near_52w
 
     up_vol = float(upv_cs[bar_idx + 1]) - float(upv_cs[bw_start])
     dn_vol = float(dnv_cs[bar_idx + 1]) - float(dnv_cs[bw_start])
@@ -530,11 +533,12 @@ def evaluate_reversal_setup(
         "rs_126_sharpe": round(rs_sharpe, 4),
         "near_52w_high": round(near_52w, 4),
         "turnaround_score": round(turnaround_score, 6),
+        "turnaround_lead_score": round(turnaround_lead_score, 6),
         "accum_ratio": round(accum_ratio, 4),
         "stop_distance_pct": round(stop_dist_frac * 100.0, 2),
         "vol_ratio": round(vol_ratio, 2),
         "potential": round(ret_mom * 100.0, 2),
-        "conviction": round(turnaround_score * 100.0, 2),
+        "conviction": round(turnaround_lead_score * 100.0, 2),
         "headroom_r": round(headroom_r, 2),
         "cleanliness_score": round(cleanliness, 3),
         "is_recovery_base": True,
@@ -558,10 +562,10 @@ class ReversalBreakoutStrategy(BaseStrategy):
     decline), no new 1Y low for `>= 30` bars, two-scale volatility squeeze
     (`BBW20 <= 126d median` and `ATR14 < ATR252`), breakout above the 20-day
     base ceiling and `SMA200` with positive 6M recovery drift (`ret_126 > 0`),
-    equal-weight 3-factor composite ranking (`near_52w × 6M risk-adjusted
-    momentum`, base up/down volume accumulation, and volatility contraction),
-    `1%` risk capped at slot-balanced weight (`1 / max_positions = 5%` for `20`
-    slots), `4.0× ATR14` causal ZigZag swing-low trailing stop, and `QQQ` sweep.
+    ranked by **`ret_126 × (close / high_252)`** descending (no volatility-collapse
+    buyout-pin bias), concentrated top-10 sizing (`2.0%` risk / `10%` slot cap,
+    same `20%` total risk heat), `4.0× ATR14` causal ZigZag trailing stop,
+    `90`-bar dead-money time stop, and `QQQ` sweep.
     """
 
     name = "reversal_breakout"
@@ -570,7 +574,7 @@ class ReversalBreakoutStrategy(BaseStrategy):
     description = (
         "Downtrend -> No-New-Lows Squeeze Base -> Breakout (death-cross + >=20% drop, "
         "trough age >=30b, BBW20 <= med126 & ATR14 < ATR252, close > 20b high & SMA200, "
-        "ret126 > 0, equal-weight composite rank, 1% risk / 5% slot cap, 4x ATR14 ZigZag trail, QQQ sweep)."
+        "ret126 > 0, rank by ret126*near52w, 2% risk / 10% cap (10 slots), 4x ATR14 ZigZag + 90b dead-money stop, QQQ sweep)."
     )
 
     def prepare_config(
@@ -588,13 +592,13 @@ class ReversalBreakoutStrategy(BaseStrategy):
         return int(getattr(cfg, "min_strategy_bars", 254))
 
     def max_positions(self, cfg: Any) -> int:
-        return int(getattr(cfg, "max_open_positions", 20))
+        return int(getattr(cfg, "max_open_positions", 10))
 
     def max_position_weight(self, cfg: Any) -> float:
-        return float(getattr(cfg, "max_pos_weight", 0.05))
+        return float(getattr(cfg, "max_pos_weight", 0.10))
 
     def entry_risk_pct(self, cand: dict[str, Any], cfg: Any) -> float:
-        return float(getattr(cfg, "risk_per_trade", 0.01))
+        return float(getattr(cfg, "risk_per_trade", 0.02))
 
     def entry_notional_pct(self, cand: dict[str, Any], cfg: Any) -> float | None:
         return None
@@ -615,52 +619,26 @@ class ReversalBreakoutStrategy(BaseStrategy):
         return True, ""
 
     def rank_key(self, cand: dict[str, Any]) -> tuple[Any, ...]:
+        lead = cand.get("turnaround_lead_score")
+        if lead is None:
+            ret_pct = float(cand.get("ret_126_pct", 0.0)) / 100.0
+            n52 = float(cand.get("near_52w_high", 0.0))
+            lead = ret_pct * n52
         return (
-            -float(cand.get("turnaround_score", -1e9)),
+            -float(lead),
             -float(cand.get("accum_ratio", -1e9)),
-            float(cand.get("contraction_ratio", 1e9)),
             str(cand.get("ticker", "")),
         )
 
     def rank_candidates(self, candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """
-        Equal-weight 3-factor cross-sectional composite rank (zero magic weights):
-          1. Turnaround leadership (`near_52w × 6M risk-adjusted momentum`) desc
-          2. Institutional base accumulation (`up_vol / down_vol`) desc
-          3. Tightest volatility contraction (`ATR14 / ATR252`) asc
+        Rank qualifying breakouts by **`ret_126 × (close / high_252)`** descending
+        (recovery velocity × distance reclaimed toward the 52-week high; avoids
+        volatility-denominator distortion that promoted M&A buyout pins).
         """
         if len(candidates) <= 1:
             return list(candidates)
-
-        def _cid(idx: int) -> int:
-            return idx
-
-        idxs = list(range(len(candidates)))
-        order_lead = sorted(
-            idxs,
-            key=lambda i: (-float(candidates[i].get("turnaround_score", -1e9)), str(candidates[i].get("ticker", ""))),
-        )
-        order_accum = sorted(
-            idxs,
-            key=lambda i: (-float(candidates[i].get("accum_ratio", -1e9)), str(candidates[i].get("ticker", ""))),
-        )
-        order_contr = sorted(
-            idxs,
-            key=lambda i: (float(candidates[i].get("contraction_ratio", 1e9)), str(candidates[i].get("ticker", ""))),
-        )
-        r_lead = {_cid(i): rank for rank, i in enumerate(order_lead)}
-        r_accum = {_cid(i): rank for rank, i in enumerate(order_accum)}
-        r_contr = {_cid(i): rank for rank, i in enumerate(order_contr)}
-
-        ranked_idxs = sorted(
-            idxs,
-            key=lambda i: (
-                r_lead[i] + r_accum[i] + r_contr[i],
-                -float(candidates[i].get("turnaround_score", -1e9)),
-                str(candidates[i].get("ticker", "")),
-            ),
-        )
-        return [candidates[i] for i in ranked_idxs]
+        return sorted(candidates, key=self.rank_key)
 
     def _build_candidate(
         self,
@@ -703,6 +681,7 @@ class ReversalBreakoutStrategy(BaseStrategy):
             "rs_126_sharpe": float(setup["rs_126_sharpe"]),
             "near_52w_high": float(setup["near_52w_high"]),
             "turnaround_score": float(setup["turnaround_score"]),
+            "turnaround_lead_score": float(setup["turnaround_lead_score"]),
             "accum_ratio": float(setup["accum_ratio"]),
             "stop_distance_pct": float(setup["stop_distance_pct"]),
             "vol_ratio": float(setup["vol_ratio"]),
@@ -936,6 +915,7 @@ class ReversalBreakoutStrategy(BaseStrategy):
         fields.update({
             "pattern_type": str(cand.get("pattern_type", "REVERSAL_SQUEEZE_BASE")),
             "turnaround_score": round(float(cand.get("turnaround_score", 0.0)), 6),
+            "turnaround_lead_score": round(float(cand.get("turnaround_lead_score", 0.0)), 6),
             "rs_126_sharpe": round(float(cand.get("rs_126_sharpe", 0.0)), 4),
             "near_52w_high": round(float(cand.get("near_52w_high", 0.0)), 4),
             "accum_ratio": round(float(cand.get("accum_ratio", 0.0)), 4),
@@ -958,18 +938,24 @@ class ReversalBreakoutStrategy(BaseStrategy):
         precomputed: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         """
-        Causal `4.0× ATR14` ZigZag higher-swing-low trailing stop:
-        ratchets upward only when a newly confirmed swing low forms strictly
-        above `current_stop` and below current `close`.
+        Causal `4.0× ATR14` ZigZag higher-swing-low trailing stop plus a
+        `90`-bar dead-money time stop (`RB_DEAD_MONEY_BARS`):
+        1. If held `>= dead_money_bars` sessions and `close <= entry_price`,
+           return a close-of-bar exit so stalled names free their slot.
+        2. Otherwise ratchet the stop upward when a newly confirmed swing low
+           forms strictly above `current_stop` and below current `close`.
         """
         as_of_str = as_of_day.strftime("%Y-%m-%d")
         as_of_i64 = to_day_i64(as_of_str)
         entry_str = str(pos.get("entry_date") or "").strip()
         entry_i64 = to_day_i64(entry_str) if entry_str else -1
+        entry_px = float(pos.get("entry_price", 0.0))
         current_stop = float(pos.get("current_stop", pos.get("initial_stop", 0.0)))
         trail_mult = float(getattr(cfg, "trail_atr_mult", 4.0))
+        dead_money_bars = max(0, int(getattr(cfg, "dead_money_bars", 90)))
 
         cur_close = float("nan")
+        dates_d = None
         pivots: list[tuple[int, int, float, int]] = []
 
         if precomputed is not None and precomputed.get("zigzag_pivots") is not None:
@@ -998,7 +984,27 @@ class ReversalBreakoutStrategy(BaseStrategy):
                 atr_vals, dates_d=dates_d, mult=trail_mult,
             )
 
-        if not (math.isfinite(cur_close) and cur_close > 0.0) or not pivots:
+        if not (math.isfinite(cur_close) and cur_close > 0.0):
+            return None
+
+        # Dead-money time stop: free slots held >= dead_money_bars with zero progress
+        if dead_money_bars > 0 and math.isfinite(entry_px) and entry_px > 0.0 and cur_close <= entry_px:
+            bars_held = pos.get("bars_held")
+            if bars_held is not None:
+                held_n = int(bars_held)
+            elif dates_d is not None and entry_i64 >= 0:
+                e_pos = int(np.searchsorted(dates_d, entry_i64, side="right"))
+                a_pos = int(np.searchsorted(dates_d, as_of_i64, side="right"))
+                held_n = max(0, a_pos - e_pos)
+            else:
+                held_n = 0
+            if held_n >= dead_money_bars:
+                return {
+                    "exit": True,
+                    "exit_reason": f"DEAD_MONEY_{dead_money_bars}B",
+                }
+
+        if not pivots:
             return None
 
         best_stop: float | None = None
