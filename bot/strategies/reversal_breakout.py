@@ -563,6 +563,16 @@ def evaluate_reversal_setup(
     }
 
 
+def _is_bullish_rejection(low_px: float, high_px: float, close_px: float) -> bool:
+    """True when `close_px` finishes in the upper half of the bar's range (filters falling knives)."""
+    if not (math.isfinite(low_px) and math.isfinite(high_px) and math.isfinite(close_px)):
+        return False
+    span = high_px - low_px
+    if span <= 0.0:
+        return True
+    return (close_px - low_px) >= 0.5 * span
+
+
 def _build_retest_confirmation(
     bar_idx: int,
     pending: dict[str, Any],
@@ -601,6 +611,9 @@ def _build_retest_confirmation(
     atr14 = float(atr_vals[bar_idx]) if bar_idx < len(atr_vals) else float("nan")
     atr252 = float(atr_avg_vals[bar_idx]) if bar_idx < len(atr_avg_vals) else float("nan")
     if not (math.isfinite(atr14) and atr14 > 0.0 and math.isfinite(atr252) and atr252 > 0.0):
+        return None
+    # Match breakout macro volatility cool-down guard so post-breakout blowups cannot enter
+    if atr14 >= atr252:
         return None
 
     initial_stop = float(pending["base_low"])
@@ -735,13 +748,19 @@ def scan_retest_setups(
     """
     Strictly causal forward scan for breakout-retest entries over `[start_idx, end_idx]`.
     1. Detect a qualifying `evaluate_reversal_setup` breakout on bar `b` (freezes
-       `base_high` and `base_low`).
-    2. Over the next `retest_window` sessions, cancel if any bar closes below
-       `base_low` or if `bar_idx - b > retest_window`.
-    3. Trigger once on the first confirmation bar where either:
-         - `low[i] <= base_high` and `close[i] > base_high` (intraday test & hold), or
-         - a prior bar in `[b + 1, i - 1]` touched `low <= base_high` and bar `i`
-           reclaims `close[i] > base_high` with `close[i - 1] <= base_high`.
+       `base_high`, `base_low`, `base_mid`, breakout-bar `atr14`, and `b_close`).
+    2. Over the next `retest_window` sessions, cancel immediately if any bar closes
+       below `base_mid` (lost upper half of base = failed polarity flip) or if
+       `bar_idx - b > retest_window`.
+    3. Define a volatility-normalized pullback test zone `touch_zone = base_high + 0.25 * b_atr`
+       so near-retests that front-run resistance aren't missed, while requiring an
+       actual pullback (`low <= base_high` or `low <= touch_zone and low < b_close`).
+    4. Trigger once on the first bullish defense bar (`close > base_high` and closing
+       in the upper half of the bar's range, rejecting falling-knife red dumps) where:
+         - the bar itself tested support (intraday test & hold), or
+         - a prior bar dipped `close <= base_high` and this bar reclaims `close > base_high`, or
+         - a prior bar tested support with a weak lower-half close and this bar follows
+           through higher (`close > prev_close`).
     """
     out: dict[int, dict[str, Any]] = {}
     pending: dict[str, Any] | None = None
@@ -749,6 +768,7 @@ def scan_retest_setups(
     last = min(int(end_idx), len(closes) - 1)
     for bar_idx in range(max(1, int(start_idx)), last + 1):
         c_now = float(closes[bar_idx])
+        hi_now = float(highs[bar_idx])
         lo_now = float(lows[bar_idx])
         prev_c = float(closes[bar_idx - 1])
         v_now = float(volumes[bar_idx])
@@ -756,22 +776,27 @@ def scan_retest_setups(
         if pending is not None:
             b_idx = int(pending["b_idx"])
             base_high = float(pending["base_high"])
-            base_low = float(pending["base_low"])
-            if (bar_idx - b_idx) > rw or (math.isfinite(c_now) and c_now < base_low):
+            base_mid = float(pending["base_mid"])
+            b_atr = float(pending["b_atr"])
+            b_close = float(pending["b_close"])
+            touch_zone = base_high + (0.25 * b_atr if b_atr > 0.0 else 0.0)
+            if (bar_idx - b_idx) > rw or (math.isfinite(c_now) and c_now < base_mid):
                 pending = None
             else:
-                touched_now = math.isfinite(lo_now) and lo_now <= base_high
-                confirmed = (
-                    (touched_now and math.isfinite(c_now) and c_now > base_high)
-                    or (
-                        bool(pending["touched"])
-                        and math.isfinite(c_now)
-                        and c_now > base_high
-                        and math.isfinite(prev_c)
-                        and prev_c <= base_high
-                    )
+                touched_support_now = math.isfinite(lo_now) and (
+                    lo_now <= base_high or (lo_now <= touch_zone and lo_now < b_close)
                 )
-                pending["touched"] = bool(pending["touched"]) or touched_now
+                bullish_hold = _is_bullish_rejection(lo_now, hi_now, c_now)
+                above_level = math.isfinite(c_now) and c_now > base_high
+                confirmed = above_level and bullish_hold and (
+                    touched_support_now
+                    or (bool(pending["dipped"]) and math.isfinite(prev_c) and prev_c <= base_high)
+                    or (bool(pending["red_test"]) and math.isfinite(prev_c) and c_now > prev_c)
+                )
+                if math.isfinite(c_now) and c_now <= base_high:
+                    pending["dipped"] = True
+                if touched_support_now and not confirmed and above_level:
+                    pending["red_test"] = True
                 if confirmed:
                     win_start = max(0, bar_idx - 19)
                     if dv_cs is not None:
@@ -853,16 +878,21 @@ def scan_retest_setups(
                 max_stop_dist_pct=max_stop_dist_pct,
             )
             if b_setup is not None:
-                # Freeze exact unrounded base_high/base_low matching evaluate_reversal_setup
+                # Freeze exact unrounded base bounds and breakout ATR matching evaluate_reversal_setup
                 bw_start = bar_idx - int(base_window)
                 raw_bh = max(float(highs[k]) for k in range(bw_start, bar_idx) if math.isfinite(float(highs[k])))
                 raw_bl = min(float(lows[k]) for k in range(bw_start, bar_idx) if math.isfinite(float(lows[k])))
+                raw_atr = float(atr_vals[bar_idx]) if bar_idx < len(atr_vals) else 0.0
                 pending = {
                     "b_idx": bar_idx,
                     "b_date": day_i64_to_str(int(dates_d[bar_idx])),
                     "base_high": raw_bh,
                     "base_low": round(raw_bl, 2),
-                    "touched": False,
+                    "base_mid": 0.5 * (raw_bh + raw_bl),
+                    "b_atr": raw_atr if (math.isfinite(raw_atr) and raw_atr > 0.0) else 0.0,
+                    "b_close": float(b_setup["close"]),
+                    "dipped": False,
+                    "red_test": False,
                     "setup": b_setup,
                 }
     return out

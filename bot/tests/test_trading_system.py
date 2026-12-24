@@ -2324,7 +2324,7 @@ def test_reversal_breakout_retest_entry_toggle(monkeypatch):
         out.attrs = dict(df.attrs)
         return out
 
-    # Case 1: intraday dip to touch base_high & close above triggers once
+    # Case 1: intraday bullish test & hold (upper-half close) triggers once
     df_hold = _extend(df_base, [
         (bh + 3.0, bh + 4.0, bh + 1.5, bh + 3.2, 1_800_000.0),
         (bh + 2.5, bh + 3.5, bh - 0.1, bh + 2.0, 1_600_000.0),
@@ -2342,7 +2342,19 @@ def test_reversal_breakout_retest_entry_toggle(monkeypatch):
     assert sig_live["initial_stop"] == pytest.approx(round(bl, 2))
     assert sig_live["turnaround_lead_score"] == pytest.approx(sig_pre["turnaround_lead_score"])
 
-    # Case 2: multi-day dip below base_high (holding above base_low) then reclaim fires once
+    # Case 2: falling-knife red touch (lower-half close) is rejected, then bullish follow-through fires
+    df_knife = _extend(df_base, [
+        (bh + 3.0, bh + 3.5, bh - 0.1, bh + 0.3, 1_800_000.0),  # bottom ~11% of bar -> skip
+        (bh + 0.5, bh + 2.2, bh + 0.4, bh + 2.0, 1_700_000.0),  # higher close, upper half -> fire
+        (bh + 2.0, bh + 3.0, bh - 0.1, bh + 2.2, 1_600_000.0),
+    ])
+    pre_knife = strat.precompute_history(df_knife, df_knife["Date"].iloc[-1], cfg_ret)
+    assert pre_knife is not None
+    assert (b_idx + 1) not in pre_knife["breakouts"]
+    assert (b_idx + 2) in pre_knife["breakouts"]
+    assert (b_idx + 3) not in pre_knife["breakouts"]
+
+    # Case 3: multi-day dip below base_high (holding >= base_mid) then bullish reclaim fires once
     df_reclaim = _extend(df_base, [
         (bh + 1.0, bh + 1.2, bh - 0.5, bh - 0.3, 1_500_000.0),
         (bh - 0.2, bh + 2.5, bh + 0.1, bh + 2.0, 1_700_000.0),
@@ -2354,15 +2366,23 @@ def test_reversal_breakout_retest_entry_toggle(monkeypatch):
     assert (b_idx + 2) in pre_rec["breakouts"]
     assert (b_idx + 3) not in pre_rec["breakouts"]
 
-    # Case 3: close below base_low invalidates the pending retest
-    df_fail = _extend(df_base, [
-        (bh + 1.0, bh + 1.5, bl - 1.0, bl - 0.5, 1_800_000.0),
-        (bl, bh + 2.0, bl, bh + 1.8, 1_800_000.0),
+    # Case 4: close below base_mid (even while still above base_low) invalidates the pending retest
+    b_mid = 0.5 * (bh + bl)
+    df_mid_fail = _extend(df_base, [
+        (bh + 0.5, bh + 0.8, bl + 0.3, b_mid - 0.2, 1_800_000.0),
+        (b_mid, bh + 2.2, b_mid, bh + 1.8, 1_800_000.0),
     ])
-    pre_fail = strat.precompute_history(df_fail, df_fail["Date"].iloc[-1], cfg_ret)
-    assert pre_fail is not None and (b_idx + 2) not in pre_fail["breakouts"]
+    pre_mid = strat.precompute_history(df_mid_fail, df_mid_fail["Date"].iloc[-1], cfg_ret)
+    assert pre_mid is not None and (b_idx + 2) not in pre_mid["breakouts"]
 
-    # Case 4: pullback after retest_window expires does not trigger
+    # Case 5: near-retest inside base_high + 0.25 * b_atr (pulling back below b_close) fires
+    df_near = _extend(df_base, [
+        (bh + 2.8, bh + 3.5, bh + 0.15, bh + 2.5, 1_700_000.0),
+    ])
+    pre_near = strat.precompute_history(df_near, df_near["Date"].iloc[-1], cfg_ret)
+    assert pre_near is not None and (b_idx + 1) in pre_near["breakouts"]
+
+    # Case 6: pullback after retest_window expires does not trigger
     df_exp = _extend(
         df_base,
         [(bh + 3.0, bh + 4.0, bh + 1.5, bh + 3.0, 1_800_000.0)] * 11
