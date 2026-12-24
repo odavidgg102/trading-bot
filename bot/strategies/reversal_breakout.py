@@ -65,7 +65,7 @@ from time_utils import (
     day_i64_to_str,
     prepare_ohlcv_df,
     series_to_day_i64,
-    str_to_day_i64,
+    to_day_i64,
 )
 
 
@@ -948,9 +948,9 @@ class ReversalBreakoutStrategy(BaseStrategy):
         above `current_stop` and below current `close`.
         """
         as_of_str = as_of_day.strftime("%Y-%m-%d")
-        as_of_i64 = str_to_day_i64(as_of_str)
+        as_of_i64 = to_day_i64(as_of_str)
         entry_str = str(pos.get("entry_date") or "").strip()
-        entry_i64 = str_to_day_i64(entry_str) if entry_str else -1
+        entry_i64 = to_day_i64(entry_str) if entry_str else -1
         current_stop = float(pos.get("current_stop", pos.get("initial_stop", 0.0)))
         trail_mult = float(getattr(cfg, "trail_atr_mult", 4.0))
 
