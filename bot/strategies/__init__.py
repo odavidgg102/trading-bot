@@ -2,8 +2,9 @@
 Strategy Registry (Per-Timeframe, Separate Account)
 ===================================================
 Registers active `BaseStrategy` implementations. Currently includes:
-- `reversal_breakout` (Daily 1D) — Double Bottom & Downtrend Higher Low breakouts
-  above prior swing high with stop below the low and 1% account risk per trade.
+- `reversal_breakout` (Daily 1D) — 52W-High × 6M Risk-Adjusted Momentum
+  rotation (`close > SMA200`, `1%` risk / `4.0× ATR14` stop, `12%` cap,
+  quarterly top-60 buffer, `QQQ` sweep).
 
 Each strategy runs on its fixed native timeframe inside its isolated $100,000
 account (`data/accounts/<account_id>/portfolio_state.json`).

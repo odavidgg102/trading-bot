@@ -25,7 +25,7 @@ This project contains **two completely decoupled components** that communicate *
 └────────────────────────────────────────────────────────────────┘
 ```
 
-- Currently registered strategies: **`reversal_breakout` (Daily `1D`, default)** — 200 DMA Downtrend (smoothed 1-month falling `SMA200`) → Tight Volatility-Contracted 20-bar Shelf (`ATR14 < ATR252`, `range_20 < 0.5×range_252`, sideways) → Breakout above `high_20` & still-falling `SMA200`, stop below `low_20`, ranked tightest base first (tie-broken by higher breakout volume ratio), optional `SPY > SMA200` filter (off by default), `1%` risk/trade (`18%` max weight, up to `20` positions), `QQQ` cash sweep, and `4.0× ATR14` higher-low trailing stop.
+- Currently registered strategies: **`reversal_breakout` (Daily `1D`, default)** — Strictly causal **52-Week High × 6-Month Risk-Adjusted Momentum** rotation (`close > SMA200`), ranked by `(close / high_252) × (ret_126 / (std_126 × sqrt(126)))`, native `1%` risk / `4.0× ATR14` stop (`12%` max weight, up to `20` positions), `QQQ` cash sweep, optional `SPY > SMA200` filter (off by default), and quarterly rank-decay review retaining leaders still above `SMA200` within top `60` (`3 × max_positions`).
 - The local React dashboard persists imported account snapshots in browser `localStorage` (`breakout_ledger_accounts_v2`) and starts empty until JSON account files are imported.
 
 ---
@@ -38,7 +38,7 @@ This project contains **two completely decoupled components** that communicate *
 | `bot/portfolio_bot.py` | Main CLI entrypoint & $100,000 account engine (`run_all_strategies`, `run_single_strategy_session`, `step_portfolio_session`): enforces timeframe locks, handles notional/risk sizing, RTH execution, Israeli tax accounting, and non-liquidation historical replay (`--sim-start`/`--sim-end`, `close_positions_at_end=False`). |
 | `bot/strategies/__init__.py` | Strategy plugin registry (`reversal_breakout` registered as default). |
 | `bot/strategies/base.py` | `BaseStrategy` abstract contract (including `rank_candidates`) & `BaseStrategyConfig`. |
-| `bot/strategies/reversal_breakout.py` | Daily `1D` causal Double Bottom & Downtrend Higher Low breakout strategy (1% risk/trade, stop below pattern low, higher-low trail). |
+| `bot/strategies/reversal_breakout.py` | Daily `1D` causal 52W-High × 6M Risk-Adjusted Momentum rotation (`close > SMA200`, `1%` risk / `4.0× ATR14` stop, `12%` cap, quarterly top-60 buffer, `QQQ` sweep). |
 | `bot/strategies/_common.py` | Shared causal vectorized technical helpers (`rolling_mean`, `rolling_median`, `shifted_ret`, `true_range`, `wilder_rsi`, `spy_sma_regime_ok`, `spy_return_at`, `relative_return_vs_qqq`, `is_above_sma`, `compute_conviction_allocation_pct`, `SINGLE_STOCK_LEVERAGED_ETFS`) and `NON_EQUITY_EXCLUSIONS`. |
 | `bot/strategies/_sec_fundamentals.py` | Keyless, polite rate-limited SEC EDGAR `companyfacts` XBRL engine building causal point-in-time TTM Income/FCF, Gross Profitability, Asset Growth, Operating Cash Accruals, Piotroski F-Score (9 signals), and 5Y FCF snapshots strictly indexed by SEC `filed` date (`filed <= session_date`). |
 | `bot/time_utils.py` | Shared timestamp normalization, Good Friday / holiday schedule checks, and OHLCV cleaning (`prepare_ohlcv_df`). |

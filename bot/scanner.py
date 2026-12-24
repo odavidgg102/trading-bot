@@ -1313,6 +1313,34 @@ def fetch_daily_raw_batch(
         finally:
             _exit_yf_quiet()
 
+        if failed and len(failed) <= total * 0.5:
+            retry_list = sorted(failed.keys())
+            _log(
+                "data",
+                f"Retrying {len(retry_list)} transiently failed {label} with reduced concurrency "
+                f"(workers={min(3, max(1, cfg.yf_max_workers))})...",
+            )
+            time.sleep(2.0)
+            still_failed: dict[str, str] = {}
+            _enter_yf_quiet()
+            try:
+                with ThreadPoolExecutor(max_workers=min(3, max(1, cfg.yf_max_workers))) as retry_pool:
+                    retry_futs = {
+                        retry_pool.submit(_download_one_daily_raw, t, start, end, cfg): t
+                        for t in retry_list
+                    }
+                    for future in as_completed(retry_futs):
+                        tk, sub, err = future.result()
+                        if sub is not None and not sub.empty:
+                            out[tk] = sub
+                        elif err:
+                            still_failed[tk] = err
+            finally:
+                _exit_yf_quiet()
+            recovered = len(retry_list) - len(still_failed)
+            _log("data", f"Retry pass recovered {recovered}/{len(retry_list)} {label} ({len(still_failed)} still failed).")
+            failed = still_failed
+
         elapsed_total = time.monotonic() - t0
         _log(
             "data",
@@ -1326,7 +1354,13 @@ def fetch_daily_raw_batch(
                 f"DATA FETCH FAILURE: {len(failed)}/{total} {label} failed download "
                 f"(sample: {list(failed.items())[:5]})."
             )
-        if cache_enabled and cache_path:
+        if failed:
+            _log(
+                "data",
+                f"WARNING: Skipping disk cache because {len(failed)}/{total} {label} failed download "
+                f"(sample: {list(failed.items())[:5]}). Results may differ between runs.",
+            )
+        elif cache_enabled and cache_path:
             try:
                 tmp_path = f"{cache_path}.{os.getpid()}.{threading.get_ident()}.tmp"
                 with open(tmp_path, "wb") as fh:
