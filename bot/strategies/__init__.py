@@ -2,9 +2,11 @@
 Strategy Registry (Per-Timeframe, Separate Account)
 ===================================================
 Registers active `BaseStrategy` implementations. Currently includes:
-- `reversal_breakout` (Daily 1D) — 52W-High × 6M Risk-Adjusted Momentum
-  rotation (`close > SMA200`, `1%` risk / `4.0× ATR14` stop, `12%` cap,
-  quarterly top-60 buffer, `QQQ` sweep).
+- `reversal_breakout` (Daily 1D) — Downtrend → No-New-Lows Squeeze Base →
+  Breakout (`>=40` death-cross bars & `>=20%` decline, trough age `>=30b`,
+  `BBW20 <= med126` & `ATR14 < ATR252`, `close > 20b high & SMA200`,
+  equal-weight 3-factor composite rank, `1%` risk / `12%` cap, `4.0× ATR14`
+  ZigZag trail, `QQQ` sweep).
 
 Each strategy runs on its fixed native timeframe inside its isolated $100,000
 account (`data/accounts/<account_id>/portfolio_state.json`).

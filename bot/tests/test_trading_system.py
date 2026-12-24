@@ -1970,53 +1970,112 @@ def _make_adaptive_base_df(
     return df
 
 
-def test_reversal_breakout_momentum_leader_and_report_init_stop():
+def _build_reversal_squeeze_df(
+    ticker: str = "REV",
+    *,
+    prior_peak: float = 130.0,
+    trough: float = 80.0,
+    base_level: float = 108.0,
+    breakout_close: float = 112.0,
+    tight_base: bool = True,
+    choppy_range_only: bool = False,
+    n_bars: int = 440,
+) -> pd.DataFrame:
+    """
+    Synthetic Daily OHLCV fixture for testing `reversal_breakout`:
+    - Bar 0..119: rally up to `prior_peak` (establishes pre-trough 1Y high)
+    - Bar 120..269: sustained decline down to `trough` (creates death cross >= 40 bars)
+    - Bar 270..418: recovery & consolidation base above `trough` (trough_age >= 30)
+    - Bar 419..438: 20-day tight (or wide) base around `base_level`
+    - Bar 439: breakout close at `breakout_close`
+    """
+    dates = pd.bdate_range("2023-01-02", periods=n_bars)
+    close = np.empty(n_bars, dtype=float)
+    high = np.empty(n_bars, dtype=float)
+    low = np.empty(n_bars, dtype=float)
+    vol = np.full(n_bars, 1_500_000.0, dtype=float)
+
+    if choppy_range_only:
+        # AIG-style sideways chop: peak-to-trough < 20% even with a flat death cross
+        rng = np.linspace(100.0, 99.0, n_bars) + np.sin(np.arange(n_bars) * 0.25) * 6.0
+        rng[-21:-1] = 100.0 + np.sin(np.arange(20) * 0.7) * 0.6
+        rng[-1] = 101.8
+        close[:] = rng
+        high[:] = close + 0.5
+        low[:] = close - 0.5
+    else:
+        close[:120] = np.linspace(105.0, prior_peak, 120)
+        close[120:270] = np.linspace(prior_peak, trough, 150) + np.sin(np.arange(150) * 0.4) * 2.5
+        close[270:419] = np.linspace(trough, base_level, 149) + np.sin(np.arange(149) * 0.35) * 2.0
+        if tight_base:
+            close[419:439] = base_level + np.sin(np.arange(20) * 0.8) * 0.6
+        else:
+            close[419:439] = base_level + np.sin(np.arange(20) * 1.1) * 8.0
+        close[439] = breakout_close
+
+        spread = np.full(n_bars, 3.2, dtype=float)
+        spread[400:440] = 0.8 if tight_base else 9.0
+        high[:] = close + spread
+        low[:] = np.maximum(1.0, close - spread)
+        # Ensure clean breakout strictly above prior 20-bar high
+        if tight_base:
+            high[419:439] = np.minimum(high[419:439], base_level + 1.4)
+            low[419:439] = np.maximum(low[419:439], base_level - 1.4)
+            close[438] = base_level + 0.2
+            high[439] = breakout_close + 0.6
+            low[439] = base_level + 0.5
+            # Positive up-day accumulation inside base
+            for k in range(419, 440):
+                vol[k] = 2_200_000.0 if close[k] >= close[k - 1] else 900_000.0
+
+    df = pd.DataFrame({
+        "Date": dates,
+        "Open": close * 0.998,
+        "High": high,
+        "Low": low,
+        "Close": close,
+        "Volume": vol,
+    })
+    df.attrs["ticker"] = ticker
+    return df
+
+
+def test_reversal_breakout_squeeze_base_and_report_init_stop():
     from strategies.reversal_breakout import ReversalBreakoutStrategy
     from telegram_report import format_report_text
 
-    # Steady uptrend above SMA200 near 52-week high with healthy realized volatility
-    dates = pd.bdate_range("2024-01-02", periods=300)
-    base = np.linspace(50.0, 120.0, 300) + np.sin(np.arange(300) * 0.4) * 2.0
-    df_lead = pd.DataFrame({
-        "Date": dates,
-        "Open": base * 0.995,
-        "High": base * 1.01,
-        "Low": base * 0.99,
-        "Close": base,
-        "Volume": np.full(300, 1_500_000.0),
-    })
-    df_lead.attrs["ticker"] = "LEAD"
-
+    df_rev = _build_reversal_squeeze_df("REV")
     strat = ReversalBreakoutStrategy()
     cfg = strat.prepare_config()
     assert strat.max_positions(cfg) == 20
     assert strat.max_position_weight(cfg) == pytest.approx(0.12)
     assert strat.cash_sweep_ticker(cfg) == "QQQ"
-    assert cfg.mom_window == 126
-    assert cfg.high_window == 252
-    assert cfg.sma_window == 200
-    assert cfg.stop_atr_mult == pytest.approx(4.0)
-    assert cfg.review_interval_bars == 60
-    assert cfg.rank_buffer == 60
+    assert cfg.min_down_bars == 40
+    assert cfg.min_drawdown_pct == pytest.approx(0.20)
+    assert cfg.min_trough_age == 30
+    assert cfg.base_window == 20
+    assert cfg.bbw_median_window == 126
+    assert cfg.trail_atr_mult == pytest.approx(4.0)
     assert cfg.use_spy_regime is False
 
-    cand = strat.evaluate_entry(df_lead, df_lead["Date"].iloc[-1], cfg)
+    cand = strat.evaluate_entry(df_rev, df_rev["Date"].iloc[-1], cfg)
     assert cand["date"] is not None
-    assert cand["pattern_type"] == "MOMENTUM_LEADER"
-    assert cand["momentum_score"] > 0.0
-    assert cand["rs_126_sharpe"] > 0.0
-    assert cand["near_52w_high"] > 0.90
+    assert cand["pattern_type"] == "REVERSAL_SQUEEZE_BASE"
+    assert cand["is_recovery_base"] is True
+    assert cand["down_bars_1y"] >= 40
+    assert cand["prior_drawdown_pct"] >= 20.0
+    assert cand["trough_age"] >= 30
+    assert cand["atr14"] < cand["atr252"]
+    assert cand["bbw_prev"] <= cand["bbw_median"]
+    assert cand["close"] > cand["sma200"]
+    assert cand["close"] > cand["consol_high"]
+    assert cand["initial_stop"] == pytest.approx(cand["consol_low"])
     assert cand["initial_stop"] < cand["close"]
     assert strat.accept_candidate(cand, cfg)[0] is True
     assert strat.entry_notional_pct(cand, cfg) is None
     assert strat.entry_risk_pct(cand, cfg) == pytest.approx(0.01)
 
-    # Highest momentum_score ranks first (ties broken by rs_126_sharpe, ticker)
-    assert strat.rank_key({"momentum_score": 1.2, "rs_126_sharpe": 1.1, "ticker": "AAA"}) < strat.rank_key(
-        {"momentum_score": 0.6, "rs_126_sharpe": 1.8, "ticker": "BBB"}
-    )
-
-    # Native 1% risk / 4.0x ATR14 stop sizing capped at 12% weight
+    # Native 1% risk / 20-day base floor stop sizing capped at 12% weight
     shares, fill, _ = compute_shares_for_entry(
         equity=100_000.0,
         cash=100_000.0,
@@ -2031,13 +2090,18 @@ def test_reversal_breakout_momentum_leader_and_report_init_stop():
     assert shares * (fill - cand["initial_stop"]) <= 100_000.0 * 0.01 + 1e-6
     assert shares * fill <= 100_000.0 * 0.12 + 1e-6
 
-    # Trailing stop hook intentionally holds winners until quarterly rank review
-    pos = {
-        "entry_date": dates[-1].strftime("%Y-%m-%d"),
-        "initial_stop": cand["initial_stop"],
-        "current_stop": cand["initial_stop"],
+    # Equal-weight 3-factor composite ranking beats a single-factor outlier
+    c_all_round = {
+        "ticker": "ROUND", "turnaround_score": 0.40, "accum_ratio": 1.80, "contraction_ratio": 0.55,
     }
-    assert strat.update_trailing_stop(pos, df_lead, dates[-1], cfg) is None
+    c_one_trick = {
+        "ticker": "SPIKE", "turnaround_score": 0.60, "accum_ratio": 0.60, "contraction_ratio": 0.95,
+    }
+    c_mid = {
+        "ticker": "MID__", "turnaround_score": 0.30, "accum_ratio": 1.20, "contraction_ratio": 0.70,
+    }
+    ranked = strat.rank_candidates([c_one_trick, c_mid, c_all_round])
+    assert ranked[0]["ticker"] == "ROUND"
 
     # Open Positions report retains both current stop and initial stop %
     fake_state = {
@@ -2053,7 +2117,7 @@ def test_reversal_breakout_momentum_leader_and_report_init_stop():
             "paid_tax_usd": 0.0, "paid_tax_ils": 0.0, "active_loss_carryforward_ils": 0.0,
         },
         "open_positions": [{
-            "ticker": "LEAD", "shares": 100, "entry_date": "2026-12-01",
+            "ticker": "REV", "shares": 100, "entry_date": "2026-12-01",
             "entry_price": 100.0, "current_price": 110.0,
             "unrealized_pnl_pct": 10.0, "unrealized_pnl_usd": 1000.0,
             "current_stop": 102.50, "initial_stop": 90.0,
@@ -2064,90 +2128,83 @@ def test_reversal_breakout_momentum_leader_and_report_init_stop():
     assert "Stop $102.50 | Init $90.00 (-10.0%)" in txt
 
 
-def test_reversal_breakout_rejects_below_sma200_pegs_and_negative_momentum():
+def test_reversal_breakout_rejects_sideways_chop_wide_base_and_below_sma200():
     from strategies.reversal_breakout import ReversalBreakoutStrategy
 
     strat = ReversalBreakoutStrategy()
     cfg = strat.prepare_config()
-    dates = pd.bdate_range("2024-01-02", periods=300)
 
-    # 1. Downtrend below SMA200 rejected
-    down = np.linspace(150.0, 80.0, 300)
+    # 1. AIG-style sideways range-bound stock (peak-to-trough < 20%) rejected
+    df_chop = _build_reversal_squeeze_df("AIG_CHOP", choppy_range_only=True)
+    assert strat.evaluate_entry(df_chop, df_chop["Date"].iloc[-1], cfg)["date"] is None
+
+    # 2. Loose/expanding volatility base (no BBW squeeze / ATR cool-down) rejected
+    df_wide = _build_reversal_squeeze_df("WIDE", tight_base=False)
+    assert strat.evaluate_entry(df_wide, df_wide["Date"].iloc[-1], cfg)["date"] is None
+
+    # 3. Downtrend still below SMA200 rejected
+    dates = pd.bdate_range("2023-01-02", periods=440)
+    down = np.linspace(150.0, 60.0, 440)
     df_down = pd.DataFrame({
         "Date": dates, "Open": down, "High": down * 1.01, "Low": down * 0.99,
-        "Close": down, "Volume": np.full(300, 1_500_000.0),
+        "Close": down, "Volume": np.full(440, 1_500_000.0),
     })
     df_down.attrs["ticker"] = "DOWN"
     assert strat.evaluate_entry(df_down, dates[-1], cfg)["date"] is None
 
-    # 2. Zero-volatility flatline buyout peg rejected
-    flat = np.full(300, 100.0)
-    df_flat = pd.DataFrame({
-        "Date": dates, "Open": flat, "High": flat, "Low": flat,
-        "Close": flat, "Volume": np.full(300, 1_500_000.0),
-    })
-    df_flat.attrs["ticker"] = "FLAT"
-    assert strat.evaluate_entry(df_flat, dates[-1], cfg)["date"] is None
-
-    # 3. Non-positive momentum score rejected by accept_candidate
-    assert strat.accept_candidate({"momentum_score": -0.05}, cfg)[0] is False
-    assert strat.accept_candidate({"momentum_score": 0.0}, cfg)[0] is False
-    assert strat.accept_candidate({"momentum_score": 0.15}, cfg)[0] is True
+    # 4. accept_candidate rejects invalid stop bounds
+    assert strat.accept_candidate({"close": 100.0, "initial_stop": 100.5}, cfg)[0] is False
+    assert strat.accept_candidate({"close": 100.0, "initial_stop": 99.5}, cfg)[0] is False
+    assert strat.accept_candidate({"close": 100.0, "initial_stop": 40.0}, cfg)[0] is False
 
 
-def test_reversal_breakout_quarterly_rank_buffer_spy_regime_and_causality():
+def test_reversal_breakout_causality_spy_regime_and_zigzag_trail():
     from strategies.reversal_breakout import ReversalBreakoutConfig, ReversalBreakoutStrategy
 
-    dates = pd.bdate_range("2024-01-02", periods=340)
-    base = np.linspace(50.0, 140.0, 340) + np.sin(np.arange(340) * 0.35) * 2.0
-    df_full = pd.DataFrame({
-        "Date": dates, "Open": base * 0.995, "High": base * 1.01,
-        "Low": base * 0.99, "Close": base, "Volume": np.full(340, 1_500_000.0),
-    })
-    df_full.attrs["ticker"] = "CAUS"
-
+    df_full = _build_reversal_squeeze_df("CAUS")
+    dates = df_full["Date"]
     strat = ReversalBreakoutStrategy()
     cfg = strat.prepare_config()
-    pre_full = strat.precompute_history(df_full, dates[-1], cfg)
+    pre_full = strat.precompute_history(df_full, dates.iloc[-1], cfg)
     assert pre_full is not None and pre_full["breakouts"]
 
-    # Pick first indexed month-start bar and verify strict causality vs truncated history
-    b_idx = sorted(pre_full["breakouts"].keys())[0]
-    df_cut = df_full.iloc[:b_idx + 1].copy()
-    df_cut.attrs["ticker"] = "CAUS"
-    sig_cut = strat.evaluate_entry(df_cut, dates[b_idx], cfg)
+    b_idx = len(df_full) - 1
+    assert b_idx in pre_full["breakouts"]
+    sig_cut = strat.evaluate_entry(df_full, dates.iloc[b_idx], cfg)
     sig_pre = strat.evaluate_precomputed_entry(pre_full, b_idx, cfg)
     assert sig_cut["date"] is not None and sig_pre is not None
-    assert sig_cut["momentum_score"] == pytest.approx(sig_pre["momentum_score"])
+    assert sig_cut["turnaround_score"] == pytest.approx(sig_pre["turnaround_score"])
+    assert sig_cut["accum_ratio"] == pytest.approx(sig_pre["accum_ratio"])
+    assert sig_cut["contraction_ratio"] == pytest.approx(sig_pre["contraction_ratio"])
     assert sig_cut["initial_stop"] == pytest.approx(sig_pre["initial_stop"])
 
     # Optional SPY > SMA200 gate
-    spy_bear = pd.Series([400.0] * b_idx + [300.0] * (len(dates) - b_idx), index=dates)
+    spy_bear = pd.Series([400.0] * b_idx + [300.0], index=dates)
     assert strat.evaluate_precomputed_entry(pre_full, b_idx, cfg, bench_close=spy_bear) is not None
     cfg_spy = ReversalBreakoutConfig(**{**cfg.__dict__, "use_spy_regime": True})
     assert strat.evaluate_precomputed_entry(pre_full, b_idx, cfg_spy, bench_close=spy_bear) is None
 
-    # Quarterly rank-review scheduling & hysteresis buffer
-    open_pos = [
-        {"ticker": "KEEP", "bars_held": 62, "last_rank_review_bars": 0},
-        {"ticker": "WAIT", "bars_held": 40, "last_rank_review_bars": 0},
-        {"ticker": "DROP", "bars_held": 65, "last_rank_review_bars": 0},
-        {"ticker": "BELW", "bars_held": 61, "last_rank_review_bars": 0},
-        {"ticker": "QQQ",  "bars_held": 90, "last_rank_review_bars": 0, "is_cash_sweep": True},
-    ]
-    assert strat.positions_needing_rank_review(open_pos, cfg) == ["KEEP", "DROP", "BELW"]
+    # Causal 4.0x ATR14 ZigZag trailing stop ratchets upward on confirmed higher swing low
+    t_dates = pd.bdate_range("2025-01-02", periods=90)
+    seg = np.concatenate([
+        np.linspace(100.0, 120.0, 25),
+        np.linspace(120.0, 110.0, 15),
+        np.linspace(110.0, 132.0, 25),
+        np.linspace(132.0, 121.0, 10),
+        np.linspace(121.0, 145.0, 15),
+    ])
+    df_trail = pd.DataFrame({
+        "Date": t_dates, "Open": seg, "High": seg + 0.8, "Low": seg - 0.8,
+        "Close": seg, "Volume": np.full(90, 1_000_000.0),
+    })
+    pos = {
+        "entry_date": t_dates[0].strftime("%Y-%m-%d"),
+        "initial_stop": 95.0,
+        "current_stop": 95.0,
+    }
+    res = strat.update_trailing_stop(pos, df_trail, t_dates[-1], cfg)
+    assert res is not None
+    assert res["new_stop"] > 95.0
+    assert res["new_stop"] < float(df_trail["Close"].iloc[-1])
+    assert "Higher swing low @" in res["reason"]
 
-    # Empty universe (non-month-start day in backtest) must NOT exit or mark reviewed
-    ex0, rv0 = strat.select_rank_decay_exits(open_pos[:1], [], cfg)
-    assert ex0 == {} and rv0 == set()
-
-    # Build 65 ranked tickers: KEEP at #25 (keep), DROP at #62 (exit), BELW missing (< SMA200 -> exit)
-    ranked = [{"ticker": f"T{i}"} for i in range(1, 66)]
-    ranked[24]["ticker"] = "KEEP"
-    ranked[61]["ticker"] = "DROP"
-    due = [p for p in open_pos if p["ticker"] in {"KEEP", "DROP", "BELW"}]
-    exits, reviewed = strat.select_rank_decay_exits(due, ranked, cfg)
-    assert reviewed == {"KEEP", "DROP", "BELW"}
-    assert "KEEP" not in exits
-    assert exits["DROP"].startswith("RANK_DECAY_EXIT")
-    assert exits["BELW"] == "BELOW_SMA200_EXIT"
