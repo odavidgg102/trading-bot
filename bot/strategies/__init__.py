@@ -4,8 +4,8 @@ Strategy Registry (Per-Timeframe, Separate Account)
 Registers active `BaseStrategy` implementations. Currently includes:
 - `reversal_breakout` (Daily 1D) — Downtrend → No-New-Lows Squeeze Base →
   Breakout (`>=40` death-cross bars & `>=20%` decline, trough age `>=30b`,
-  `BBW20 <= med126` & `ATR14 < ATR252`, `close > 20b high & SMA200`,
-  equal-weight 3-factor composite rank, `1%` risk / `12%` cap, `4.0× ATR14`
+  `BBW20 <= med126` & `ATR14 < ATR252`, `close > 20b high & SMA200`, `ret_126 > 0`,
+  equal-weight 3-factor composite rank, `1%` risk / `5%` slot cap, `4.0× ATR14`
   ZigZag trail, `QQQ` sweep).
 
 Each strategy runs on its fixed native timeframe inside its isolated $100,000

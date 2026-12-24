@@ -25,6 +25,9 @@ methods (zero tuned magic-box or arbitrary volume-spike cutoffs):
    - First close strictly above the 20-day consolidation ceiling
      (`close[t] > max(high[t - 20 : t])` and `close[t - 1] <= max(high[t - 20 : t])`).
    - Long-term trend reclaim: `close[t] > SMA200[t]`.
+   - Positive 6-month recovery drift (`RB_REQUIRE_POSITIVE_MOM=true`):
+     `close[t] > close[t - 126]` so the stock has actually started recovering
+     out of the downtrend rather than bouncing inside a still-negative 6M drift.
    - Protective initial stop at the 20-day consolidation floor
      (`min(low[t - 20 : t])`), enforcing `1% <= stop_distance_pct <= 45%`.
 4. **Equal-Weight Composite Cross-Sectional Ranking (`rank_candidates`):**
@@ -36,8 +39,10 @@ methods (zero tuned magic-box or arbitrary volume-spike cutoffs):
    - **Volatility Contraction:** `ATR14 / ATR252` ascending (tightest coiled spring first).
 5. **Risk Sizing & Trailing Exit:**
    - Native `1%` account risk per trade (`RB_RISK_PER_TRADE=0.01`), capped at
-     `12%` max weight (`RB_MAX_POSITION_WEIGHT=0.12`) across up to `20`
-     concurrent positions (`RB_MAX_POSITIONS=20`).
+     slot-balanced weight `1 / max_positions` (`5%` for `20` slots via
+     `RB_MAX_POSITION_WEIGHT`, preventing tight buyout-pin bases from soaking up
+     `12%` while giving volatile turnaround winners full fair-share slots and
+     still capping extreme `>20%` stop-distance trades at `1%` equity risk).
    - Idle cash sweeps into `QQQ` (`CASH_SWEEP_TICKER=QQQ`).
    - Causal `4.0× ATR14` ZigZag higher-swing-low trailing stop
      (`RB_TRAIL_ATR_MULT=4.0`), ratcheting upward only when a confirmed swing low
@@ -85,13 +90,12 @@ class ReversalBreakoutConfig(BaseStrategyConfig):
     min_down_bars: int = 40
     min_drawdown_pct: float = 0.20
     min_trough_age: int = 30
+    require_positive_mom: bool = True
     min_stop_dist_pct: float = 0.01
     max_stop_dist_pct: float = 0.45
-    min_atr_pct: float = 0.01
-    min_contraction_ratio: float = 0.25
     trail_atr_mult: float = 4.0
     risk_per_trade: float = 0.01
-    max_pos_weight: float = 0.12
+    max_pos_weight: float = 0.05
     max_open_positions: int = 20
     cash_sweep_symbol: str | None = "QQQ"
     use_spy_regime: bool = False
@@ -107,6 +111,8 @@ class ReversalBreakoutConfig(BaseStrategyConfig):
     @classmethod
     def from_env(cls, timeframe: str | None = None) -> "ReversalBreakoutConfig":
         base = BaseStrategyConfig.from_env(timeframe="daily")
+        max_pos = max(1, int(os.environ.get("RB_MAX_POSITIONS", 20)))
+        default_max_weight = round(1.0 / float(max_pos), 6)
         return cls(
             timeframe="daily",
             min_dollar_vol=base.min_dollar_vol,
@@ -136,14 +142,13 @@ class ReversalBreakoutConfig(BaseStrategyConfig):
             min_down_bars=max(10, int(os.environ.get("RB_MIN_DOWN_BARS", 40))),
             min_drawdown_pct=max(0.05, float(os.environ.get("RB_MIN_DRAWDOWN_PCT", 0.20))),
             min_trough_age=max(5, int(os.environ.get("RB_MIN_TROUGH_AGE", 30))),
+            require_positive_mom=resolve_bool_override("RB_REQUIRE_POSITIVE_MOM", True),
             min_stop_dist_pct=max(0.005, float(os.environ.get("RB_MIN_STOP_DIST_PCT", 0.01))),
             max_stop_dist_pct=min(0.80, float(os.environ.get("RB_MAX_STOP_DIST_PCT", 0.45))),
-            min_atr_pct=max(0.0, float(os.environ.get("RB_MIN_ATR_PCT", 0.01))),
-            min_contraction_ratio=max(0.0, float(os.environ.get("RB_MIN_CONTRACTION_RATIO", 0.25))),
             trail_atr_mult=max(1.0, float(os.environ.get("RB_TRAIL_ATR_MULT", 4.0))),
             risk_per_trade=max(0.001, float(os.environ.get("RB_RISK_PER_TRADE", 0.01))),
-            max_pos_weight=max(0.01, float(os.environ.get("RB_MAX_POSITION_WEIGHT", 0.12))),
-            max_open_positions=max(1, int(os.environ.get("RB_MAX_POSITIONS", 20))),
+            max_pos_weight=max(0.01, float(os.environ.get("RB_MAX_POSITION_WEIGHT", default_max_weight))),
+            max_open_positions=max_pos,
             cash_sweep_symbol=resolve_cash_sweep_ticker(default="QQQ"),
             use_spy_regime=resolve_bool_override("RB_USE_SPY_REGIME", False),
         )
@@ -353,10 +358,9 @@ def evaluate_reversal_setup(
     min_down_bars: int = 40,
     min_drawdown_pct: float = 0.20,
     min_trough_age: int = 30,
+    require_positive_mom: bool = True,
     min_stop_dist_pct: float = 0.01,
     max_stop_dist_pct: float = 0.45,
-    min_atr_pct: float = 0.01,
-    min_contraction_ratio: float = 0.25,
 ) -> dict[str, Any] | None:
     """
     Strictly causal Downtrend → Volatility-Contraction No-New-Lows Base → Breakout
@@ -387,13 +391,8 @@ def evaluate_reversal_setup(
     atr252 = float(atr_avg_vals[bar_idx]) if bar_idx < len(atr_avg_vals) else float("nan")
     if not (math.isfinite(atr14) and atr14 > 0.0 and math.isfinite(atr252) and atr252 > 0.0):
         return None
-    # Macro volatility cool-down: current volatility strictly below its 1Y average,
-    # while excluding dead cash-merger / buyout arbitrage pins (collapsed ATR% or ATR ratio).
+    # Macro volatility cool-down: current volatility strictly below its 1Y average
     if atr14 >= atr252:
-        return None
-    if (atr14 / close_now) < float(min_atr_pct):
-        return None
-    if (atr14 / atr252) < float(min_contraction_ratio):
         return None
 
     # 1. Sustained prior downtrend: >= min_down_bars in death cross over trailing year
@@ -468,6 +467,8 @@ def evaluate_reversal_setup(
     if not (math.isfinite(c_mom) and c_mom > 0.0):
         return None
     ret_mom = (close_now / c_mom) - 1.0
+    if require_positive_mom and ret_mom <= 0.0:
+        return None
     r_start = bar_idx - int(mom_window) + 1
     mu = (float(r_cs[bar_idx + 1]) - float(r_cs[r_start])) / float(mom_window)
     var = max(0.0, (float(r2_cs[bar_idx + 1]) - float(r2_cs[r_start])) / float(mom_window) - mu * mu)
@@ -556,10 +557,11 @@ class ReversalBreakoutStrategy(BaseStrategy):
     sustained prior downtrend (`>= 40` death-cross bars & `>= 20%` peak→trough
     decline), no new 1Y low for `>= 30` bars, two-scale volatility squeeze
     (`BBW20 <= 126d median` and `ATR14 < ATR252`), breakout above the 20-day
-    base ceiling and `SMA200`, equal-weight 3-factor composite ranking
-    (`near_52w × 6M risk-adjusted momentum`, base up/down volume accumulation,
-    and volatility contraction), `1%` risk / `12%` weight cap, `4.0× ATR14`
-    causal ZigZag swing-low trailing stop, and `QQQ` cash sweep.
+    base ceiling and `SMA200` with positive 6M recovery drift (`ret_126 > 0`),
+    equal-weight 3-factor composite ranking (`near_52w × 6M risk-adjusted
+    momentum`, base up/down volume accumulation, and volatility contraction),
+    `1%` risk capped at slot-balanced weight (`1 / max_positions = 5%` for `20`
+    slots), `4.0× ATR14` causal ZigZag swing-low trailing stop, and `QQQ` sweep.
     """
 
     name = "reversal_breakout"
@@ -568,7 +570,7 @@ class ReversalBreakoutStrategy(BaseStrategy):
     description = (
         "Downtrend -> No-New-Lows Squeeze Base -> Breakout (death-cross + >=20% drop, "
         "trough age >=30b, BBW20 <= med126 & ATR14 < ATR252, close > 20b high & SMA200, "
-        "equal-weight composite rank, 1% risk / 12% cap, 4x ATR14 ZigZag trail, QQQ sweep)."
+        "ret126 > 0, equal-weight composite rank, 1% risk / 5% slot cap, 4x ATR14 ZigZag trail, QQQ sweep)."
     )
 
     def prepare_config(
@@ -589,7 +591,7 @@ class ReversalBreakoutStrategy(BaseStrategy):
         return int(getattr(cfg, "max_open_positions", 20))
 
     def max_position_weight(self, cfg: Any) -> float:
-        return float(getattr(cfg, "max_pos_weight", 0.12))
+        return float(getattr(cfg, "max_pos_weight", 0.05))
 
     def entry_risk_pct(self, cand: dict[str, Any], cfg: Any) -> float:
         return float(getattr(cfg, "risk_per_trade", 0.01))
@@ -610,14 +612,6 @@ class ReversalBreakoutStrategy(BaseStrategy):
         hi_d = float(getattr(cfg, "max_stop_dist_pct", 0.45))
         if dist < lo_d or dist > hi_d:
             return False, f"stop distance out of bounds ({dist * 100.0:.1f}%)"
-        atr14 = float(cand.get("atr14", 0.0))
-        min_ap = float(getattr(cfg, "min_atr_pct", 0.01))
-        if atr14 > 0.0 and min_ap > 0.0 and (atr14 / close_px) < min_ap:
-            return False, f"buyout-pin volatility floor ({atr14 / close_px * 100.0:.2f}% < {min_ap * 100.0:.2f}%)"
-        cr = float(cand.get("contraction_ratio", 0.0))
-        min_cr = float(getattr(cfg, "min_contraction_ratio", 0.25))
-        if cr > 0.0 and min_cr > 0.0 and cr < min_cr:
-            return False, f"buyout-pin ATR collapse ({cr:.2f} < {min_cr:.2f})"
         return True, ""
 
     def rank_key(self, cand: dict[str, Any]) -> tuple[Any, ...]:
@@ -803,10 +797,9 @@ class ReversalBreakoutStrategy(BaseStrategy):
                 min_down_bars=int(getattr(cfg, "min_down_bars", 40)),
                 min_drawdown_pct=float(getattr(cfg, "min_drawdown_pct", 0.20)),
                 min_trough_age=int(getattr(cfg, "min_trough_age", 30)),
+                require_positive_mom=bool(getattr(cfg, "require_positive_mom", True)),
                 min_stop_dist_pct=float(getattr(cfg, "min_stop_dist_pct", 0.01)),
                 max_stop_dist_pct=float(getattr(cfg, "max_stop_dist_pct", 0.45)),
-                min_atr_pct=float(getattr(cfg, "min_atr_pct", 0.01)),
-                min_contraction_ratio=float(getattr(cfg, "min_contraction_ratio", 0.25)),
             )
             if setup is not None:
                 setup["dollar_volume"] = dv20
@@ -923,10 +916,9 @@ class ReversalBreakoutStrategy(BaseStrategy):
             min_down_bars=int(getattr(cfg, "min_down_bars", 40)),
             min_drawdown_pct=float(getattr(cfg, "min_drawdown_pct", 0.20)),
             min_trough_age=int(getattr(cfg, "min_trough_age", 30)),
+            require_positive_mom=bool(getattr(cfg, "require_positive_mom", True)),
             min_stop_dist_pct=float(getattr(cfg, "min_stop_dist_pct", 0.01)),
             max_stop_dist_pct=float(getattr(cfg, "max_stop_dist_pct", 0.45)),
-            min_atr_pct=float(getattr(cfg, "min_atr_pct", 0.01)),
-            min_contraction_ratio=float(getattr(cfg, "min_contraction_ratio", 0.25)),
         )
         if setup is None:
             return {"date": None}

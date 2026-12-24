@@ -2048,11 +2048,12 @@ def test_reversal_breakout_squeeze_base_and_report_init_stop():
     strat = ReversalBreakoutStrategy()
     cfg = strat.prepare_config()
     assert strat.max_positions(cfg) == 20
-    assert strat.max_position_weight(cfg) == pytest.approx(0.12)
+    assert strat.max_position_weight(cfg) == pytest.approx(0.05)
     assert strat.cash_sweep_ticker(cfg) == "QQQ"
     assert cfg.min_down_bars == 40
     assert cfg.min_drawdown_pct == pytest.approx(0.20)
     assert cfg.min_trough_age == 30
+    assert cfg.require_positive_mom is True
     assert cfg.base_window == 20
     assert cfg.bbw_median_window == 126
     assert cfg.trail_atr_mult == pytest.approx(4.0)
@@ -2065,6 +2066,7 @@ def test_reversal_breakout_squeeze_base_and_report_init_stop():
     assert cand["down_bars_1y"] >= 40
     assert cand["prior_drawdown_pct"] >= 20.0
     assert cand["trough_age"] >= 30
+    assert cand["ret_126_pct"] > 0.0
     assert cand["atr14"] < cand["atr252"]
     assert cand["bbw_prev"] <= cand["bbw_median"]
     assert cand["close"] > cand["sma200"]
@@ -2075,7 +2077,7 @@ def test_reversal_breakout_squeeze_base_and_report_init_stop():
     assert strat.entry_notional_pct(cand, cfg) is None
     assert strat.entry_risk_pct(cand, cfg) == pytest.approx(0.01)
 
-    # Native 1% risk / 20-day base floor stop sizing capped at 12% weight
+    # Native 1% risk / 20-day base floor stop sizing capped at slot-balanced 5% weight (1/20)
     shares, fill, _ = compute_shares_for_entry(
         equity=100_000.0,
         cash=100_000.0,
@@ -2088,7 +2090,7 @@ def test_reversal_breakout_squeeze_base_and_report_init_stop():
     )
     assert shares > 0
     assert shares * (fill - cand["initial_stop"]) <= 100_000.0 * 0.01 + 1e-6
-    assert shares * fill <= 100_000.0 * 0.12 + 1e-6
+    assert shares * fill <= 100_000.0 * 0.05 + 1e-6
 
     # Equal-weight 3-factor composite ranking beats a single-factor outlier
     c_all_round = {
@@ -2152,26 +2154,18 @@ def test_reversal_breakout_rejects_sideways_chop_wide_base_and_below_sma200():
     df_down.attrs["ticker"] = "DOWN"
     assert strat.evaluate_entry(df_down, dates[-1], cfg)["date"] is None
 
-    # 4. Dead cash-merger / buyout arbitrage pin (collapsed ATR% and ATR ratio) rejected
-    df_pin = _build_reversal_squeeze_df("PIN", tight_base=True)
-    pin_close = df_pin["Close"].to_numpy(copy=True)
-    pin_high = df_pin["High"].to_numpy(copy=True)
-    pin_low = df_pin["Low"].to_numpy(copy=True)
-    pin_close[419:439] = 108.0 + np.sin(np.arange(20) * 0.8) * 0.1
-    pin_close[439] = 108.5
-    pin_high[419:440] = pin_close[419:440] + 0.15
-    pin_low[419:440] = pin_close[419:440] - 0.15
-    df_pin["Close"] = pin_close
-    df_pin["High"] = pin_high
-    df_pin["Low"] = pin_low
-    assert strat.evaluate_entry(df_pin, df_pin["Date"].iloc[-1], cfg)["date"] is None
-
-    # 5. accept_candidate rejects invalid stop bounds and buyout-pin volatility collapse
+    # 4. accept_candidate rejects invalid stop bounds
     assert strat.accept_candidate({"close": 100.0, "initial_stop": 100.5}, cfg)[0] is False
     assert strat.accept_candidate({"close": 100.0, "initial_stop": 99.5}, cfg)[0] is False
     assert strat.accept_candidate({"close": 100.0, "initial_stop": 40.0}, cfg)[0] is False
-    assert strat.accept_candidate({"close": 100.0, "initial_stop": 96.0, "atr14": 0.45, "contraction_ratio": 0.15}, cfg)[0] is False
-    assert strat.accept_candidate({"close": 100.0, "initial_stop": 92.0, "atr14": 2.0, "contraction_ratio": 0.20}, cfg)[0] is False
+
+    # 5. Negative 6-month recovery drift rejected by require_positive_mom
+    from strategies.reversal_breakout import ReversalBreakoutConfig
+    df_neg_mom = _build_reversal_squeeze_df("NEG6M")
+    df_neg_mom.loc[df_neg_mom.index[-127], "Close"] = df_neg_mom["Close"].iloc[-1] + 5.0
+    assert strat.evaluate_entry(df_neg_mom, df_neg_mom["Date"].iloc[-1], cfg)["date"] is None
+    cfg_allow_neg = ReversalBreakoutConfig(**{**cfg.__dict__, "require_positive_mom": False})
+    assert strat.evaluate_entry(df_neg_mom, df_neg_mom["Date"].iloc[-1], cfg_allow_neg)["date"] is not None
 
 
 def test_reversal_breakout_causality_spy_regime_and_zigzag_trail():
