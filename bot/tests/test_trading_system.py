@@ -2280,3 +2280,94 @@ def test_reversal_breakout_causality_spy_regime_and_zigzag_trail():
     res_zz_wins = strat.update_trailing_stop(pos_be_vs_zz, df_trail, t_dates[-1], cfg)
     assert res_zz_wins is not None and res_zz_wins["new_stop"] > 100.0
     assert "Higher swing low @" in res_zz_wins["reason"]
+
+
+def test_reversal_breakout_retest_entry_toggle(monkeypatch):
+    from strategies.reversal_breakout import ReversalBreakoutStrategy
+
+    strat = ReversalBreakoutStrategy()
+    monkeypatch.setenv("RB_ENTRY_MODE", "")
+    monkeypatch.setenv("RB_RETEST_WINDOW", "")
+    cfg_def = strat.prepare_config()
+    assert cfg_def.entry_mode == "breakout"
+    assert cfg_def.retest_window == 15
+
+    monkeypatch.setenv("RB_ENTRY_MODE", "bogus")
+    with pytest.raises(ValueError, match="RB_ENTRY_MODE"):
+        strat.prepare_config()
+
+    monkeypatch.setenv("RB_ENTRY_MODE", "retest")
+    monkeypatch.setenv("RB_RETEST_WINDOW", "10")
+    cfg_ret = strat.prepare_config()
+    assert cfg_ret.entry_mode == "retest"
+    assert cfg_ret.retest_window == 10
+
+    df_base = _build_reversal_squeeze_df("RET")
+    b_idx = len(df_base) - 1
+    bh = float(df_base["High"].iloc[b_idx - 20 : b_idx].max())
+    bl = float(df_base["Low"].iloc[b_idx - 20 : b_idx].min())
+
+    # Breakout bar itself must NOT trigger in retest mode
+    assert strat.evaluate_entry(df_base, df_base["Date"].iloc[b_idx], cfg_ret)["date"] is None
+
+    def _extend(df, rows):
+        last_dt = df["Date"].iloc[-1]
+        extra = pd.DataFrame({
+            "Date": pd.bdate_range(last_dt + pd.Timedelta(days=1), periods=len(rows)),
+            "Open": [r[0] for r in rows],
+            "High": [r[1] for r in rows],
+            "Low": [r[2] for r in rows],
+            "Close": [r[3] for r in rows],
+            "Volume": [r[4] for r in rows],
+        })
+        out = pd.concat([df, extra], ignore_index=True)
+        out.attrs = dict(df.attrs)
+        return out
+
+    # Case 1: intraday dip to touch base_high & close above triggers once
+    df_hold = _extend(df_base, [
+        (bh + 3.0, bh + 4.0, bh + 1.5, bh + 3.2, 1_800_000.0),
+        (bh + 2.5, bh + 3.5, bh - 0.1, bh + 2.0, 1_600_000.0),
+        (bh + 2.0, bh + 3.0, bh - 0.1, bh + 2.2, 1_600_000.0),
+    ])
+    pre_hold = strat.precompute_history(df_hold, df_hold["Date"].iloc[-1], cfg_ret)
+    assert pre_hold is not None
+    assert (b_idx + 2) in pre_hold["breakouts"]
+    assert (b_idx + 3) not in pre_hold["breakouts"]  # one-shot per breakout
+    sig_live = strat.evaluate_entry(df_hold, df_hold["Date"].iloc[b_idx + 2], cfg_ret)
+    sig_pre = strat.evaluate_precomputed_entry(pre_hold, b_idx + 2, cfg_ret)
+    assert sig_live["date"] is not None and sig_pre is not None
+    assert sig_live["pattern_type"] == "REVERSAL_SQUEEZE_RETEST"
+    assert sig_live["retest_bars"] == 2
+    assert sig_live["initial_stop"] == pytest.approx(round(bl, 2))
+    assert sig_live["turnaround_lead_score"] == pytest.approx(sig_pre["turnaround_lead_score"])
+
+    # Case 2: multi-day dip below base_high (holding above base_low) then reclaim fires once
+    df_reclaim = _extend(df_base, [
+        (bh + 1.0, bh + 1.2, bh - 0.5, bh - 0.3, 1_500_000.0),
+        (bh - 0.2, bh + 2.5, bh + 0.1, bh + 2.0, 1_700_000.0),
+        (bh + 2.0, bh + 3.0, bh - 0.1, bh + 2.2, 1_600_000.0),
+    ])
+    pre_rec = strat.precompute_history(df_reclaim, df_reclaim["Date"].iloc[-1], cfg_ret)
+    assert pre_rec is not None
+    assert (b_idx + 1) not in pre_rec["breakouts"]
+    assert (b_idx + 2) in pre_rec["breakouts"]
+    assert (b_idx + 3) not in pre_rec["breakouts"]
+
+    # Case 3: close below base_low invalidates the pending retest
+    df_fail = _extend(df_base, [
+        (bh + 1.0, bh + 1.5, bl - 1.0, bl - 0.5, 1_800_000.0),
+        (bl, bh + 2.0, bl, bh + 1.8, 1_800_000.0),
+    ])
+    pre_fail = strat.precompute_history(df_fail, df_fail["Date"].iloc[-1], cfg_ret)
+    assert pre_fail is not None and (b_idx + 2) not in pre_fail["breakouts"]
+
+    # Case 4: pullback after retest_window expires does not trigger
+    df_exp = _extend(
+        df_base,
+        [(bh + 3.0, bh + 4.0, bh + 1.5, bh + 3.0, 1_800_000.0)] * 11
+        + [(bh + 2.0, bh + 3.0, bh - 0.1, bh + 2.0, 1_600_000.0)],
+    )
+    pre_exp = strat.precompute_history(df_exp, df_exp["Date"].iloc[-1], cfg_ret)
+    assert pre_exp is not None and (b_idx + 12) not in pre_exp["breakouts"]
+
