@@ -87,6 +87,8 @@ class ReversalBreakoutConfig(BaseStrategyConfig):
     min_trough_age: int = 30
     min_stop_dist_pct: float = 0.01
     max_stop_dist_pct: float = 0.45
+    min_atr_pct: float = 0.01
+    min_contraction_ratio: float = 0.25
     trail_atr_mult: float = 4.0
     risk_per_trade: float = 0.01
     max_pos_weight: float = 0.12
@@ -136,6 +138,8 @@ class ReversalBreakoutConfig(BaseStrategyConfig):
             min_trough_age=max(5, int(os.environ.get("RB_MIN_TROUGH_AGE", 30))),
             min_stop_dist_pct=max(0.005, float(os.environ.get("RB_MIN_STOP_DIST_PCT", 0.01))),
             max_stop_dist_pct=min(0.80, float(os.environ.get("RB_MAX_STOP_DIST_PCT", 0.45))),
+            min_atr_pct=max(0.0, float(os.environ.get("RB_MIN_ATR_PCT", 0.01))),
+            min_contraction_ratio=max(0.0, float(os.environ.get("RB_MIN_CONTRACTION_RATIO", 0.25))),
             trail_atr_mult=max(1.0, float(os.environ.get("RB_TRAIL_ATR_MULT", 4.0))),
             risk_per_trade=max(0.001, float(os.environ.get("RB_RISK_PER_TRADE", 0.01))),
             max_pos_weight=max(0.01, float(os.environ.get("RB_MAX_POSITION_WEIGHT", 0.12))),
@@ -351,6 +355,8 @@ def evaluate_reversal_setup(
     min_trough_age: int = 30,
     min_stop_dist_pct: float = 0.01,
     max_stop_dist_pct: float = 0.45,
+    min_atr_pct: float = 0.01,
+    min_contraction_ratio: float = 0.25,
 ) -> dict[str, Any] | None:
     """
     Strictly causal Downtrend → Volatility-Contraction No-New-Lows Base → Breakout
@@ -381,8 +387,13 @@ def evaluate_reversal_setup(
     atr252 = float(atr_avg_vals[bar_idx]) if bar_idx < len(atr_avg_vals) else float("nan")
     if not (math.isfinite(atr14) and atr14 > 0.0 and math.isfinite(atr252) and atr252 > 0.0):
         return None
-    # Macro volatility cool-down: current volatility strictly below its 1Y average
+    # Macro volatility cool-down: current volatility strictly below its 1Y average,
+    # while excluding dead cash-merger / buyout arbitrage pins (collapsed ATR% or ATR ratio).
     if atr14 >= atr252:
+        return None
+    if (atr14 / close_now) < float(min_atr_pct):
+        return None
+    if (atr14 / atr252) < float(min_contraction_ratio):
         return None
 
     # 1. Sustained prior downtrend: >= min_down_bars in death cross over trailing year
@@ -599,6 +610,14 @@ class ReversalBreakoutStrategy(BaseStrategy):
         hi_d = float(getattr(cfg, "max_stop_dist_pct", 0.45))
         if dist < lo_d or dist > hi_d:
             return False, f"stop distance out of bounds ({dist * 100.0:.1f}%)"
+        atr14 = float(cand.get("atr14", 0.0))
+        min_ap = float(getattr(cfg, "min_atr_pct", 0.01))
+        if atr14 > 0.0 and min_ap > 0.0 and (atr14 / close_px) < min_ap:
+            return False, f"buyout-pin volatility floor ({atr14 / close_px * 100.0:.2f}% < {min_ap * 100.0:.2f}%)"
+        cr = float(cand.get("contraction_ratio", 0.0))
+        min_cr = float(getattr(cfg, "min_contraction_ratio", 0.25))
+        if cr > 0.0 and min_cr > 0.0 and cr < min_cr:
+            return False, f"buyout-pin ATR collapse ({cr:.2f} < {min_cr:.2f})"
         return True, ""
 
     def rank_key(self, cand: dict[str, Any]) -> tuple[Any, ...]:
@@ -786,6 +805,8 @@ class ReversalBreakoutStrategy(BaseStrategy):
                 min_trough_age=int(getattr(cfg, "min_trough_age", 30)),
                 min_stop_dist_pct=float(getattr(cfg, "min_stop_dist_pct", 0.01)),
                 max_stop_dist_pct=float(getattr(cfg, "max_stop_dist_pct", 0.45)),
+                min_atr_pct=float(getattr(cfg, "min_atr_pct", 0.01)),
+                min_contraction_ratio=float(getattr(cfg, "min_contraction_ratio", 0.25)),
             )
             if setup is not None:
                 setup["dollar_volume"] = dv20
@@ -904,6 +925,8 @@ class ReversalBreakoutStrategy(BaseStrategy):
             min_trough_age=int(getattr(cfg, "min_trough_age", 30)),
             min_stop_dist_pct=float(getattr(cfg, "min_stop_dist_pct", 0.01)),
             max_stop_dist_pct=float(getattr(cfg, "max_stop_dist_pct", 0.45)),
+            min_atr_pct=float(getattr(cfg, "min_atr_pct", 0.01)),
+            min_contraction_ratio=float(getattr(cfg, "min_contraction_ratio", 0.25)),
         )
         if setup is None:
             return {"date": None}

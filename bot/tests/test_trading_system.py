@@ -2152,10 +2152,26 @@ def test_reversal_breakout_rejects_sideways_chop_wide_base_and_below_sma200():
     df_down.attrs["ticker"] = "DOWN"
     assert strat.evaluate_entry(df_down, dates[-1], cfg)["date"] is None
 
-    # 4. accept_candidate rejects invalid stop bounds
+    # 4. Dead cash-merger / buyout arbitrage pin (collapsed ATR% and ATR ratio) rejected
+    df_pin = _build_reversal_squeeze_df("PIN", tight_base=True)
+    pin_close = df_pin["Close"].to_numpy(copy=True)
+    pin_high = df_pin["High"].to_numpy(copy=True)
+    pin_low = df_pin["Low"].to_numpy(copy=True)
+    pin_close[419:439] = 108.0 + np.sin(np.arange(20) * 0.8) * 0.1
+    pin_close[439] = 108.5
+    pin_high[419:440] = pin_close[419:440] + 0.15
+    pin_low[419:440] = pin_close[419:440] - 0.15
+    df_pin["Close"] = pin_close
+    df_pin["High"] = pin_high
+    df_pin["Low"] = pin_low
+    assert strat.evaluate_entry(df_pin, df_pin["Date"].iloc[-1], cfg)["date"] is None
+
+    # 5. accept_candidate rejects invalid stop bounds and buyout-pin volatility collapse
     assert strat.accept_candidate({"close": 100.0, "initial_stop": 100.5}, cfg)[0] is False
     assert strat.accept_candidate({"close": 100.0, "initial_stop": 99.5}, cfg)[0] is False
     assert strat.accept_candidate({"close": 100.0, "initial_stop": 40.0}, cfg)[0] is False
+    assert strat.accept_candidate({"close": 100.0, "initial_stop": 96.0, "atr14": 0.45, "contraction_ratio": 0.15}, cfg)[0] is False
+    assert strat.accept_candidate({"close": 100.0, "initial_stop": 92.0, "atr14": 2.0, "contraction_ratio": 0.20}, cfg)[0] is False
 
 
 def test_reversal_breakout_causality_spy_regime_and_zigzag_trail():
