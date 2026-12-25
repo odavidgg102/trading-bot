@@ -24,7 +24,11 @@ methods (zero tuned magic-box or arbitrary volume-spike cutoffs):
 3. **Breakout Entry & Initial Protective Stop:**
    - First close strictly above the 20-day consolidation ceiling
      (`close[t] > max(high[t - 20 : t])` and `close[t - 1] <= max(high[t - 20 : t])`).
-   - Long-term trend reclaim: `close[t] > SMA200[t]`.
+   - Long-term & intermediate trend reclaim: `close[t] > SMA200[t]`, and when
+     `RB_REQUIRE_SMA50_RECLAIM=true`, `close[t] > SMA50[t]` with a rising 50-day
+     average (`SMA50[t] > SMA50[t - 20]`).
+   - Causal reverse-split trap filter (`RB_MIN_CUM_SPLIT_FACTOR=0.05`): skips
+     adjusted penny-stock zombies with cumulative reverse split `>= 20:1`.
    - Positive 6-month recovery drift (`RB_REQUIRE_POSITIVE_MOM=true`):
      `close[t] > close[t - 126]` so the stock has actually started recovering
      out of the downtrend rather than bouncing inside a still-negative 6M drift.
@@ -33,32 +37,34 @@ methods (zero tuned magic-box or arbitrary volume-spike cutoffs):
 4. **Turnaround Leadership Ranking (`rank_candidates`):**
    Qualifying breakouts on a session are ranked by **`excess_ret_126 × (close / high_252)`**
    descending when benchmark `SPY` data is supplied (`RB_USE_EXCESS_RS=true`),
-   subtracting market beta so genuine stock-specific recovery leaders outrank
-   index-beta drift (falls back to `ret_126 × (close / high_252)` when no
-   benchmark is passed; ties broken by `accum_ratio` desc, then `ticker`).
-5. **Thrust Regime, Anti-Clustering & 3-Stage Structural Exit Lifecycle:**
+   and require **`excess_ret_126 > 0`** (`RB_REQUIRE_EXCESS_RS_POSITIVE=true`)
+   so benchmark laggards are rejected rather than bought.
+5. **Dual Regime, Anti-Churn & 3-Stage Structural Exit Lifecycle:**
    - Top **`10` concurrent positions** (`RB_MAX_POSITIONS=10`), `2.0%` risk per
      trade (`RB_RISK_PER_TRADE=0.02`, capped at `10%` slot weight), ATR-floored
      initial stop (`RB_MIN_STOP_ATR_MULT=1.5`), breakout upper-half close &
      volume expansion (`RB_REQUIRE_BREAKOUT_QUALITY=true`,
-     `RB_MIN_BREAKOUT_VOL_RATIO=1.1`), idle cash swept into `QQQ`.
-   - **Market thrust regime (`RB_SPY_REGIME_MODE=sma50`):** allows entries when
-     `SPY > SMA50` (capturing early bear-bottom turnarounds while avoiding
-     intermediate downtrends). Supports `off`, `sma50`, `sma200`, `sma50_200`.
-   - **Portfolio anti-clustering:** max `2` new entries/session
-     (`RB_MAX_ENTRIES_PER_DAY=2`), max `2` open positions per sector
-     (`RB_MAX_PER_SECTOR=2`), and `20`-bar cooldown after stop-out/failed
-     breakout exits (`RB_STOPOUT_COOLDOWN_BARS=20`).
-   - **Stage 1 — Failed-breakout exit (`RB_STRUCTURE_STOP_MODE=true`):** cuts
-     broken bases when `close < consol_low` or after `2` consecutive closes
-     below `base_mid` while underwater.
-   - **Stage 2 — ATR-normalized net breakeven lock (`RB_BREAKEVEN_LOCK_R=2.0`):**
+     `RB_MIN_BREAKOUT_VOL_RATIO=1.1`), idle cash swept into `QQQ` only when
+     `>= $10,000` (`RB_MIN_CASH_SWEEP_USD=10000`) to avoid micro-lot churn.
+   - **Market regime (`RB_SPY_REGIME_MODE=sma50_200`):** requires `SPY > SMA50`
+     AND `SPY > SMA200` to avoid buying bear-market rallies. Supports `off`,
+     `sma50`, `sma200`, `sma50_200`.
+   - **Portfolio anti-clustering & churn reduction:** max `1` new entry/session
+     (`RB_MAX_ENTRIES_PER_DAY=1`), max `2` open positions per sector
+     (`RB_MAX_PER_SECTOR=2`), and `40`-bar cooldown after stop-out exits
+     (`RB_STOPOUT_COOLDOWN_BARS=40`).
+   - **Stage 1 — Base-floor initial stop (`RB_STRUCTURE_STOP_MODE=false`):**
+     optional failed-breakout exit disabled by default to avoid premature
+     mid-base shakeouts; relies on the ATR-floored base stop.
+   - **Stage 2 — ATR-normalized net breakeven lock (`RB_BREAKEVEN_LOCK_R=2.5`):**
      caps effective `R` at `2.5× entry ATR14` and locks
      `entry × (1 + 0.0025)` to cover commissions and slippage.
-   - **Stage 3 — Hybrid Chandelier + ZigZag trail:** once BE is armed, trails
-     `max(peak_close - 3.5× ATR14, causal 4.0× ATR14 ZigZag swing low)`.
-   - **Stage 4 — Dead-money time stop (`RB_DEAD_MONEY_BARS=60`):** frees slots
-     held `>= 60` bars with `close <= entry_price`.
+   - **Stage 3 — Post-BE ZigZag swing-low trail (`RB_CHANDELIER_ATR_MULT=0.0`):**
+     once BE is armed, trails confirmed causal `4.0× ATR14` ZigZag higher swing
+     lows at or above the net breakeven floor (never locks in negative-R losses).
+     Optional Chandelier trail remains configurable via `RB_CHANDELIER_ATR_MULT`.
+   - **Stage 4 — Dead-money time stop (`RB_DEAD_MONEY_BARS=90`):** frees slots
+     held `>= 90` bars with `close <= entry_price`.
 """
 
 from __future__ import annotations
@@ -104,29 +110,33 @@ class ReversalBreakoutConfig(BaseStrategyConfig):
     min_drawdown_pct: float = 0.20
     min_trough_age: int = 30
     require_positive_mom: bool = True
+    require_excess_rs_positive: bool = True
+    require_sma50_reclaim: bool = True
+    min_cum_split_factor: float = 0.05
     require_breakout_quality: bool = True
     min_breakout_vol_ratio: float = 1.1
     min_stop_dist_pct: float = 0.01
     max_stop_dist_pct: float = 0.45
     min_stop_atr_mult: float = 1.5
     trail_atr_mult: float = 4.0
-    chandelier_atr_mult: float = 3.5
-    be_lock_r: float = 2.0
+    chandelier_atr_mult: float = 0.0
+    be_lock_r: float = 2.5
     be_lock_buffer_pct: float = 0.0025
     be_risk_atr_cap: float = 2.5
-    structure_stop_mode: bool = True
+    structure_stop_mode: bool = False
     structure_stop_confirm_bars: int = 2
-    dead_money_bars: int = 60
+    dead_money_bars: int = 90
     use_excess_rs: bool = True
     risk_per_trade: float = 0.02
     max_pos_weight: float = 0.10
     max_open_positions: int = 10
-    max_entries_per_day: int = 2
+    max_entries_per_day: int = 1
     max_per_sector: int = 2
-    stopout_cooldown: int = 20
+    stopout_cooldown: int = 40
     cash_sweep_symbol: str | None = "QQQ"
+    min_cash_sweep_usd: float = 10_000.0
     use_spy_regime: bool = False
-    spy_regime_mode: str = "sma50"
+    spy_regime_mode: str = "sma50_200"
     entry_mode: str = "breakout"
     retest_window: int = 15
 
@@ -157,7 +167,7 @@ class ReversalBreakoutConfig(BaseStrategyConfig):
                 )
             spy_regime_mode = raw_regime
         else:
-            spy_regime_mode = "sma200" if legacy_spy_200 else "sma50"
+            spy_regime_mode = "sma200" if legacy_spy_200 else "sma50_200"
         raw_rw = os.environ.get("RB_RETEST_WINDOW", "").strip()
         retest_window = max(2, int(raw_rw)) if raw_rw else 15
         return cls(
@@ -190,27 +200,31 @@ class ReversalBreakoutConfig(BaseStrategyConfig):
             min_drawdown_pct=max(0.05, float(os.environ.get("RB_MIN_DRAWDOWN_PCT", 0.20))),
             min_trough_age=max(5, int(os.environ.get("RB_MIN_TROUGH_AGE", 30))),
             require_positive_mom=resolve_bool_override("RB_REQUIRE_POSITIVE_MOM", True),
+            require_excess_rs_positive=resolve_bool_override("RB_REQUIRE_EXCESS_RS_POSITIVE", True),
+            require_sma50_reclaim=resolve_bool_override("RB_REQUIRE_SMA50_RECLAIM", True),
+            min_cum_split_factor=max(0.0, float(os.environ.get("RB_MIN_CUM_SPLIT_FACTOR", 0.05))),
             require_breakout_quality=resolve_bool_override("RB_REQUIRE_BREAKOUT_QUALITY", True),
             min_breakout_vol_ratio=max(0.0, float(os.environ.get("RB_MIN_BREAKOUT_VOL_RATIO", 1.1))),
             min_stop_dist_pct=max(0.005, float(os.environ.get("RB_MIN_STOP_DIST_PCT", 0.01))),
             max_stop_dist_pct=min(0.80, float(os.environ.get("RB_MAX_STOP_DIST_PCT", 0.45))),
             min_stop_atr_mult=max(0.0, float(os.environ.get("RB_MIN_STOP_ATR_MULT", 1.5))),
             trail_atr_mult=max(1.0, float(os.environ.get("RB_TRAIL_ATR_MULT", 4.0))),
-            chandelier_atr_mult=max(0.0, float(os.environ.get("RB_CHANDELIER_ATR_MULT", 3.5))),
-            be_lock_r=max(0.0, float(os.environ.get("RB_BREAKEVEN_LOCK_R", 2.0))),
+            chandelier_atr_mult=max(0.0, float(os.environ.get("RB_CHANDELIER_ATR_MULT", 0.0))),
+            be_lock_r=max(0.0, float(os.environ.get("RB_BREAKEVEN_LOCK_R", 2.5))),
             be_lock_buffer_pct=max(0.0, float(os.environ.get("RB_BE_LOCK_BUFFER_PCT", 0.0025))),
             be_risk_atr_cap=max(0.0, float(os.environ.get("RB_BE_RISK_ATR_CAP", 2.5))),
-            structure_stop_mode=resolve_bool_override("RB_STRUCTURE_STOP_MODE", True),
+            structure_stop_mode=resolve_bool_override("RB_STRUCTURE_STOP_MODE", False),
             structure_stop_confirm_bars=max(1, int(os.environ.get("RB_STRUCTURE_STOP_CONFIRM_BARS", 2))),
-            dead_money_bars=max(0, int(os.environ.get("RB_DEAD_MONEY_BARS", 60))),
+            dead_money_bars=max(0, int(os.environ.get("RB_DEAD_MONEY_BARS", 90))),
             use_excess_rs=resolve_bool_override("RB_USE_EXCESS_RS", True),
             risk_per_trade=max(0.001, float(os.environ.get("RB_RISK_PER_TRADE", 0.02))),
             max_pos_weight=max(0.01, float(os.environ.get("RB_MAX_POSITION_WEIGHT", default_max_weight))),
             max_open_positions=max_pos,
-            max_entries_per_day=max(0, int(os.environ.get("RB_MAX_ENTRIES_PER_DAY", 2))),
+            max_entries_per_day=max(0, int(os.environ.get("RB_MAX_ENTRIES_PER_DAY", 1))),
             max_per_sector=max(0, int(os.environ.get("RB_MAX_PER_SECTOR", 2))),
-            stopout_cooldown=max(0, int(os.environ.get("RB_STOPOUT_COOLDOWN_BARS", 20))),
+            stopout_cooldown=max(0, int(os.environ.get("RB_STOPOUT_COOLDOWN_BARS", 40))),
             cash_sweep_symbol=resolve_cash_sweep_ticker(default="QQQ"),
+            min_cash_sweep_usd=max(0.0, float(os.environ.get("RB_MIN_CASH_SWEEP_USD", 10_000.0))),
             use_spy_regime=legacy_spy_200,
             spy_regime_mode=spy_regime_mode,
             entry_mode=raw_mode,
@@ -398,6 +412,28 @@ def _build_prefix_arrays(
     return r_cs, r2_cs, upv_cs, dnv_cs, below_cs
 
 
+def _has_extreme_reverse_split(
+    splits_vals: Sequence[float] | None,
+    bar_idx: int,
+    min_cum_factor: float = 0.05,
+) -> bool:
+    """
+    Causal guard rejecting reverse-split zombies whose cumulative split factor
+    through `bar_idx` is `<= min_cum_factor` (default `0.05` = >= 20:1 reverse split).
+    """
+    if splits_vals is None or float(min_cum_factor) <= 0.0:
+        return False
+    end = min(len(splits_vals), int(bar_idx) + 1)
+    cum = 1.0
+    for k in range(end):
+        r = float(splits_vals[k])
+        if math.isfinite(r) and r > 0.0:
+            cum *= r
+            if cum <= float(min_cum_factor):
+                return True
+    return False
+
+
 def evaluate_reversal_setup(
     bar_idx: int,
     highs: Sequence[float],
@@ -423,6 +459,9 @@ def evaluate_reversal_setup(
     min_drawdown_pct: float = 0.20,
     min_trough_age: int = 30,
     require_positive_mom: bool = True,
+    require_sma50_reclaim: bool = True,
+    splits_vals: Sequence[float] | None = None,
+    min_cum_split_factor: float = 0.05,
     require_breakout_quality: bool = True,
     min_breakout_vol_ratio: float = 1.1,
     min_stop_dist_pct: float = 0.01,
@@ -435,6 +474,9 @@ def evaluate_reversal_setup(
     """
     need = max(int(lookback_window), int(mom_window), int(base_window), int(bbw_median_window))
     if bar_idx < need or bar_idx >= len(closes) or bar_idx < 1:
+        return None
+
+    if _has_extreme_reverse_split(splits_vals, bar_idx, min_cum_factor=min_cum_split_factor):
         return None
 
     close_now = float(closes[bar_idx])
@@ -453,6 +495,12 @@ def evaluate_reversal_setup(
     sma50 = float(sma_fast_vals[bar_idx]) if bar_idx < len(sma_fast_vals) else float("nan")
     if not (math.isfinite(sma200) and math.isfinite(sma50) and close_now > sma200):
         return None
+    if require_sma50_reclaim:
+        if close_now <= sma50 or bar_idx < 20:
+            return None
+        sma50_prev = float(sma_fast_vals[bar_idx - 20])
+        if not (math.isfinite(sma50_prev) and sma50 > sma50_prev):
+            return None
 
     atr14 = float(atr_vals[bar_idx]) if bar_idx < len(atr_vals) else float("nan")
     atr252 = float(atr_avg_vals[bar_idx]) if bar_idx < len(atr_avg_vals) else float("nan")
@@ -658,6 +706,7 @@ def _build_retest_confirmation(
     mom_window: int = 126,
     base_window: int = 20,
     require_positive_mom: bool = True,
+    require_sma50_reclaim: bool = True,
     min_stop_dist_pct: float = 0.01,
     max_stop_dist_pct: float = 0.45,
     min_stop_atr_mult: float = 1.5,
@@ -674,6 +723,12 @@ def _build_retest_confirmation(
     sma50 = float(sma_fast_vals[bar_idx]) if bar_idx < len(sma_fast_vals) else float("nan")
     if not (math.isfinite(sma200) and math.isfinite(sma50) and close_now > sma200):
         return None
+    if require_sma50_reclaim:
+        if close_now <= sma50 or bar_idx < 20:
+            return None
+        sma50_prev = float(sma_fast_vals[bar_idx - 20])
+        if not (math.isfinite(sma50_prev) and sma50 > sma50_prev):
+            return None
     atr14 = float(atr_vals[bar_idx]) if bar_idx < len(atr_vals) else float("nan")
     atr252 = float(atr_avg_vals[bar_idx]) if bar_idx < len(atr_avg_vals) else float("nan")
     if not (math.isfinite(atr14) and atr14 > 0.0 and math.isfinite(atr252) and atr252 > 0.0):
@@ -813,6 +868,9 @@ def scan_retest_setups(
     min_drawdown_pct: float = 0.20,
     min_trough_age: int = 30,
     require_positive_mom: bool = True,
+    require_sma50_reclaim: bool = True,
+    splits_vals: Sequence[float] | None = None,
+    min_cum_split_factor: float = 0.05,
     require_breakout_quality: bool = True,
     min_breakout_vol_ratio: float = 1.1,
     min_stop_dist_pct: float = 0.01,
@@ -901,6 +959,7 @@ def scan_retest_setups(
                             mom_window=mom_window,
                             base_window=base_window,
                             require_positive_mom=require_positive_mom,
+                            require_sma50_reclaim=require_sma50_reclaim,
                             min_stop_dist_pct=min_stop_dist_pct,
                             max_stop_dist_pct=max_stop_dist_pct,
                             min_stop_atr_mult=min_stop_atr_mult,
@@ -949,6 +1008,9 @@ def scan_retest_setups(
                 min_drawdown_pct=min_drawdown_pct,
                 min_trough_age=min_trough_age,
                 require_positive_mom=require_positive_mom,
+                require_sma50_reclaim=require_sma50_reclaim,
+                splits_vals=splits_vals,
+                min_cum_split_factor=min_cum_split_factor,
                 require_breakout_quality=require_breakout_quality,
                 min_breakout_vol_ratio=min_breakout_vol_ratio,
                 min_stop_dist_pct=min_stop_dist_pct,
@@ -1002,21 +1064,22 @@ class ReversalBreakoutStrategy(BaseStrategy):
     sustained prior downtrend (`>= 40` death-cross bars & `>= 20%` peak→trough
     decline), no new 1Y low for `>= 30` bars, two-scale volatility squeeze
     (`BBW20 <= 126d median` and `ATR14 < ATR252`), breakout above the 20-day
-    base ceiling and `SMA200` with positive 6M recovery drift (`ret_126 > 0`),
-    ranked by **`excess_ret_126 × (close / high_252)`** descending, ATR-floored
-    stops, `SPY > SMA50` thrust regime, anti-clustering guards (2 entries/day,
-    2/sector, 20-bar stopout cooldown), failed-breakout exit, net `+2.0R`
-    breakeven lock, hybrid Chandelier + ZigZag trailing stop, `60`-bar
-    dead-money time stop, and `QQQ` sweep.
+    base ceiling, `SMA200`, and rising `SMA50` with positive 6M recovery drift
+    and positive excess RS vs `SPY`, ranked by **`excess_ret_126 × (close / high_252)`**
+    descending, causal reverse-split zombie filter, ATR-floored stops,
+    `SPY > SMA50 & SMA200` dual regime, anti-churn guards (1 entry/day, 2/sector,
+    40-bar stopout cooldown), net `+2.5R` breakeven lock, post-BE `4.0× ATR14`
+    ZigZag swing-low trail, `90`-bar dead-money time stop, and `QQQ` sweep
+    (`>= $10,000` minimum).
     """
 
     name = "reversal_breakout"
     timeframe = "daily"
     universe_scope = "all"
     description = (
-        "Downtrend -> No-New-Lows Squeeze Base -> Quality Breakout (upper-half close, "
-        "vol >=1.1x, ATR-floor stop >=1.5x, excess-RS rank vs SPY, SMA50 thrust regime, "
-        "2 entries/day, 2/sector, 20b cooldown, failed-breakout + net BE@+2R + 3.5x Chandelier/4x ZigZag + 60b dead-money stop)."
+        "Downtrend -> No-New-Lows Squeeze Base -> Quality Breakout (rising SMA50 & SMA200 reclaim, "
+        "upper-half close, vol >=1.1x, ATR-floor stop >=1.5x, positive excess-RS vs SPY, reverse-split guard, "
+        "SMA50+200 regime, 1 entry/day, 2/sector, 40b cooldown, net BE@+2.5R + post-BE 4x ZigZag + 90b dead-money stop, $10k QQQ sweep)."
     )
 
     def prepare_config(
@@ -1040,7 +1103,7 @@ class ReversalBreakoutStrategy(BaseStrategy):
         return float(getattr(cfg, "max_pos_weight", 0.10))
 
     def max_entries_per_session(self, cfg: Any) -> int | None:
-        v = int(getattr(cfg, "max_entries_per_day", 2))
+        v = int(getattr(cfg, "max_entries_per_day", 1))
         return v if v > 0 else None
 
     def max_positions_per_sector(self, cfg: Any) -> int | None:
@@ -1048,7 +1111,7 @@ class ReversalBreakoutStrategy(BaseStrategy):
         return v if v > 0 else None
 
     def stopout_cooldown_bars(self, cfg: Any) -> int:
-        return max(0, int(getattr(cfg, "stopout_cooldown", 20)))
+        return max(0, int(getattr(cfg, "stopout_cooldown", 40)))
 
     def entry_risk_pct(self, cand: dict[str, Any], cfg: Any) -> float:
         return float(getattr(cfg, "risk_per_trade", 0.02))
@@ -1058,6 +1121,9 @@ class ReversalBreakoutStrategy(BaseStrategy):
 
     def cash_sweep_ticker(self, cfg: Any) -> str | None:
         return getattr(cfg, "cash_sweep_symbol", None)
+
+    def min_cash_sweep_usd(self, cfg: Any) -> float:
+        return max(0.0, float(getattr(cfg, "min_cash_sweep_usd", 10_000.0)))
 
     def accept_candidate(self, cand: dict[str, Any], cfg: Any) -> tuple[bool, str]:
         stop_px = float(cand.get("initial_stop", 0.0))
@@ -1265,6 +1331,9 @@ class ReversalBreakoutStrategy(BaseStrategy):
                 min_drawdown_pct=float(getattr(cfg, "min_drawdown_pct", 0.20)),
                 min_trough_age=int(getattr(cfg, "min_trough_age", 30)),
                 require_positive_mom=bool(getattr(cfg, "require_positive_mom", True)),
+                require_sma50_reclaim=bool(getattr(cfg, "require_sma50_reclaim", True)),
+                splits_vals=arrays.get("splits"),
+                min_cum_split_factor=float(getattr(cfg, "min_cum_split_factor", 0.05)),
                 require_breakout_quality=bool(getattr(cfg, "require_breakout_quality", True)),
                 min_breakout_vol_ratio=float(getattr(cfg, "min_breakout_vol_ratio", 1.1)),
                 min_stop_dist_pct=float(getattr(cfg, "min_stop_dist_pct", 0.01)),
@@ -1304,6 +1373,9 @@ class ReversalBreakoutStrategy(BaseStrategy):
                     min_drawdown_pct=float(getattr(cfg, "min_drawdown_pct", 0.20)),
                     min_trough_age=int(getattr(cfg, "min_trough_age", 30)),
                     require_positive_mom=bool(getattr(cfg, "require_positive_mom", True)),
+                    require_sma50_reclaim=bool(getattr(cfg, "require_sma50_reclaim", True)),
+                    splits_vals=arrays.get("splits"),
+                    min_cum_split_factor=float(getattr(cfg, "min_cum_split_factor", 0.05)),
                     require_breakout_quality=bool(getattr(cfg, "require_breakout_quality", True)),
                     min_breakout_vol_ratio=float(getattr(cfg, "min_breakout_vol_ratio", 1.1)),
                     min_stop_dist_pct=float(getattr(cfg, "min_stop_dist_pct", 0.01)),
@@ -1348,6 +1420,12 @@ class ReversalBreakoutStrategy(BaseStrategy):
         if not _spy_regime_allows(bench_close, target_d, cfg):
             return None
         setup = self._apply_excess_rs(setup, target_d, bench_close, cfg)
+        if (
+            bool(getattr(cfg, "require_excess_rs_positive", True))
+            and "excess_ret_126_pct" in setup
+            and float(setup["excess_ret_126_pct"]) <= 0.0
+        ):
+            return None
         return self._build_candidate(
             setup=setup,
             dates_d=dates_d,
@@ -1441,6 +1519,9 @@ class ReversalBreakoutStrategy(BaseStrategy):
                 min_drawdown_pct=float(getattr(cfg, "min_drawdown_pct", 0.20)),
                 min_trough_age=int(getattr(cfg, "min_trough_age", 30)),
                 require_positive_mom=bool(getattr(cfg, "require_positive_mom", True)),
+                require_sma50_reclaim=bool(getattr(cfg, "require_sma50_reclaim", True)),
+                splits_vals=arrays.get("splits"),
+                min_cum_split_factor=float(getattr(cfg, "min_cum_split_factor", 0.05)),
                 require_breakout_quality=bool(getattr(cfg, "require_breakout_quality", True)),
                 min_breakout_vol_ratio=float(getattr(cfg, "min_breakout_vol_ratio", 1.1)),
                 min_stop_dist_pct=float(getattr(cfg, "min_stop_dist_pct", 0.01)),
@@ -1473,6 +1554,9 @@ class ReversalBreakoutStrategy(BaseStrategy):
                 min_drawdown_pct=float(getattr(cfg, "min_drawdown_pct", 0.20)),
                 min_trough_age=int(getattr(cfg, "min_trough_age", 30)),
                 require_positive_mom=bool(getattr(cfg, "require_positive_mom", True)),
+                require_sma50_reclaim=bool(getattr(cfg, "require_sma50_reclaim", True)),
+                splits_vals=arrays.get("splits"),
+                min_cum_split_factor=float(getattr(cfg, "min_cum_split_factor", 0.05)),
                 require_breakout_quality=bool(getattr(cfg, "require_breakout_quality", True)),
                 min_breakout_vol_ratio=float(getattr(cfg, "min_breakout_vol_ratio", 1.1)),
                 min_stop_dist_pct=float(getattr(cfg, "min_stop_dist_pct", 0.01)),
@@ -1483,6 +1567,12 @@ class ReversalBreakoutStrategy(BaseStrategy):
             return {"date": None}
 
         setup = self._apply_excess_rs(setup, int(dates_d[bar_idx]), bench_close, cfg)
+        if (
+            bool(getattr(cfg, "require_excess_rs_positive", True))
+            and "excess_ret_126_pct" in setup
+            and float(setup["excess_ret_126_pct"]) <= 0.0
+        ):
+            return {"date": None}
         return self._build_candidate(
             setup=setup,
             dates_d=dates_d,
@@ -1553,13 +1643,13 @@ class ReversalBreakoutStrategy(BaseStrategy):
         consol_high = float(pos.get("consol_high", 0.0) or 0.0)
         consol_low = float(pos.get("consol_low", init_stop) or init_stop)
         trail_mult = float(getattr(cfg, "trail_atr_mult", 4.0))
-        chan_mult = max(0.0, float(getattr(cfg, "chandelier_atr_mult", 3.5)))
-        be_lock_r = max(0.0, float(getattr(cfg, "be_lock_r", 2.0)))
+        chan_mult = max(0.0, float(getattr(cfg, "chandelier_atr_mult", 0.0)))
+        be_lock_r = max(0.0, float(getattr(cfg, "be_lock_r", 2.5)))
         be_buffer_pct = max(0.0, float(getattr(cfg, "be_lock_buffer_pct", 0.0025)))
         be_risk_atr_cap = max(0.0, float(getattr(cfg, "be_risk_atr_cap", 2.5)))
-        struct_stop_on = bool(getattr(cfg, "structure_stop_mode", True))
+        struct_stop_on = bool(getattr(cfg, "structure_stop_mode", False))
         struct_confirm_bars = max(1, int(getattr(cfg, "structure_stop_confirm_bars", 2)))
-        dead_money_bars = max(0, int(getattr(cfg, "dead_money_bars", 60)))
+        dead_money_bars = max(0, int(getattr(cfg, "dead_money_bars", 90)))
 
         cur_close = float("nan")
         cur_atr14 = entry_atr14
@@ -1686,18 +1776,26 @@ class ReversalBreakoutStrategy(BaseStrategy):
                     best_stop = chan_stop
                     best_reason = f"Chandelier {chan_mult:.1f}x ATR @ ${chan_stop:.2f} (peak ${peak_close:.2f})"
 
-        # Stage 3b: Causal ZigZag higher swing low (wins when strictly higher than BE / Chandelier)
-        for _, conf_d, piv_px, piv_d in (pivots or ()):
-            if conf_d > as_of_i64:
-                break
-            if entry_i64 >= 0 and conf_d <= entry_i64:
-                continue
-            cand_stop = round(float(piv_px), 2)
-            if cand_stop > current_stop and cand_stop < cur_close:
-                if best_stop is None or cand_stop > best_stop:
-                    best_stop = cand_stop
-                    piv_date_str = day_i64_to_str(piv_d)
-                    best_reason = f"Higher swing low @ ${best_stop:.2f} ({piv_date_str})"
+        # Stage 3b: Causal ZigZag higher swing low (gated on net breakeven when entry_price > 0
+        # so pre-BE swing noise never locks in a negative-R "trailing" loss)
+        min_trail_floor = (
+            round(entry_px * (1.0 + be_buffer_pct), 2)
+            if (math.isfinite(entry_px) and entry_px > 0.0)
+            else 0.0
+        )
+        allow_zz_trail = (not (math.isfinite(entry_px) and entry_px > 0.0)) or be_armed
+        if allow_zz_trail:
+            for _, conf_d, piv_px, piv_d in (pivots or ()):
+                if conf_d > as_of_i64:
+                    break
+                if entry_i64 >= 0 and conf_d <= entry_i64:
+                    continue
+                cand_stop = round(float(piv_px), 2)
+                if cand_stop >= min_trail_floor and cand_stop > current_stop and cand_stop < cur_close:
+                    if best_stop is None or cand_stop > best_stop:
+                        best_stop = cand_stop
+                        piv_date_str = day_i64_to_str(piv_d)
+                        best_reason = f"Higher swing low @ ${best_stop:.2f} ({piv_date_str})"
 
         if best_stop is None:
             return {"update_fields": update_fields} if update_fields else None

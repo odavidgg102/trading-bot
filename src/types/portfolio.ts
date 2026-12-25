@@ -267,7 +267,31 @@ export function normalizePortfolioState(raw: unknown): PortfolioState {
   if (!obj.tax_ledger || typeof obj.tax_ledger !== 'object') {
     throw new Error('Missing "tax_ledger" block in JSON.');
   }
-  if (!Array.isArray(obj.open_positions) || !Array.isArray(obj.closed_trades) || !Array.isArray(obj.equity_curve)) {
+  let rawEquityCurve: unknown[];
+  if (Array.isArray(obj.equity_curve)) {
+    rawEquityCurve = obj.equity_curve;
+  } else if (
+    obj.equity_curve &&
+    typeof obj.equity_curve === 'object' &&
+    Array.isArray((obj.equity_curve as Record<string, unknown>).c) &&
+    Array.isArray((obj.equity_curve as Record<string, unknown>).r)
+  ) {
+    const colObj = obj.equity_curve as { c: unknown[]; r: unknown[] };
+    const cols = colObj.c.map((k) => String(k));
+    rawEquityCurve = colObj.r.map((row) => {
+      if (!Array.isArray(row)) return {};
+      const rec: Record<string, unknown> = {};
+      for (let i = 0; i < cols.length && i < row.length; i++) {
+        if (row[i] !== null && row[i] !== undefined) {
+          rec[cols[i]] = row[i];
+        }
+      }
+      return rec;
+    });
+  } else {
+    throw new Error('JSON must include open_positions, closed_trades, and equity_curve arrays.');
+  }
+  if (!Array.isArray(obj.open_positions) || !Array.isArray(obj.closed_trades)) {
     throw new Error('JSON must include open_positions, closed_trades, and equity_curve arrays.');
   }
 
@@ -392,7 +416,7 @@ export function normalizePortfolioState(raw: unknown): PortfolioState {
         ? (tlRaw.yearly_history as TaxLedgerSnapshot['yearly_history'])
         : [],
     },
-    equity_curve: obj.equity_curve.map((item) => {
+    equity_curve: rawEquityCurve.map((item) => {
       const pt = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
       const eqAfterTax = optionalFiniteNum(pt.equity_after_exit_tax);
       const spyAfterTax = optionalFiniteNum(pt.benchmark_spy_after_tax);

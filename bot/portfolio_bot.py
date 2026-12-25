@@ -571,6 +571,195 @@ def create_empty_portfolio_state(
     }
 
 
+_EQUITY_CURVE_COLS: tuple[str, ...] = (
+    "date",
+    "equity",
+    "equity_after_exit_tax",
+    "cash",
+    "invested",
+    "drawdown_pct",
+    "cumulative_tax_usd",
+    "benchmark_spy_norm",
+    "benchmark_spy_after_tax",
+    "benchmark_qqq_norm",
+    "benchmark_qqq_after_tax",
+)
+
+_OMIT_ZERO_TRADE_FIELDS: frozenset[str] = frozenset({
+    "loss_offset_applied_ils",
+    "real_gain_ils",
+    "deductible_loss_ils",
+    "tax_delta_ils",
+    "tax_delta_usd",
+    "carryforward_before_ils",
+    "carryforward_after_ils",
+    "fx_component_ils",
+    "initial_stop",
+    "final_stop",
+})
+
+_FOUR_DP_KEYS: frozenset[str] = frozenset({
+    "entry_price",
+    "exit_price",
+    "current_price",
+    "entry_fx",
+    "exit_fx",
+    "fx_entry",
+    "fx_exit",
+    "entry_underlying_price",
+    "rs_126_sharpe",
+    "near_52w_high",
+    "accum_ratio",
+    "contraction_ratio",
+    "atr14",
+    "cleanliness_score",
+})
+
+_SIX_DP_KEYS: frozenset[str] = frozenset({
+    "turnaround_score",
+    "turnaround_lead_score",
+})
+
+
+def _round_compact_value(key: str, val: Any) -> Any:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return val
+    if isinstance(val, int):
+        return val
+    if not math.isfinite(val):
+        return None
+    if key in _SIX_DP_KEYS:
+        return round(val, 6)
+    if key in _FOUR_DP_KEYS or key.endswith("_price") or key.endswith("_fx"):
+        return round(val, 4)
+    return round(val, 2)
+
+
+def _encode_equity_curve_columnar(curve: Any) -> dict[str, Any]:
+    """Encode list-of-dicts equity curve into compact v2.0 columnar `{c, r}` format."""
+    if isinstance(curve, dict) and isinstance(curve.get("c"), list) and isinstance(curve.get("r"), list):
+        return curve
+    if not isinstance(curve, list):
+        return {"c": list(_EQUITY_CURVE_COLS), "r": []}
+    rows: list[list[Any]] = []
+    for pt in curve:
+        if not isinstance(pt, dict):
+            continue
+        row: list[Any] = []
+        for col in _EQUITY_CURVE_COLS:
+            val = pt.get(col)
+            if val is None:
+                row.append(None)
+            elif col == "date":
+                row.append(str(val))
+            elif isinstance(val, (int, float)) and not isinstance(val, bool):
+                row.append(round(float(val), 2) if math.isfinite(float(val)) else None)
+            else:
+                row.append(val)
+        rows.append(row)
+    return {"c": list(_EQUITY_CURVE_COLS), "r": rows}
+
+
+def _decode_equity_curve_columnar(raw: Any) -> list[dict[str, Any]]:
+    """Decode either legacy v1.0 array or compact v2.0 columnar `{c, r}` equity curve."""
+    if isinstance(raw, list):
+        return list(raw)
+    if isinstance(raw, dict) and isinstance(raw.get("c"), list) and isinstance(raw.get("r"), list):
+        cols = [str(k) for k in raw["c"]]
+        out: list[dict[str, Any]] = []
+        for row in raw["r"]:
+            if not isinstance(row, list):
+                continue
+            rec: dict[str, Any] = {}
+            for i, col in enumerate(cols):
+                if i < len(row) and row[i] is not None:
+                    rec[col] = row[i]
+            out.append(rec)
+        return out
+    return []
+
+
+def _slim_stop_history(hist: Any) -> list[dict[str, Any]]:
+    if not isinstance(hist, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for ev in hist:
+        if not isinstance(ev, dict):
+            continue
+        slim_ev = {
+            k: _round_compact_value(k, v)
+            for k, v in ev.items()
+            if k != "ticker"
+        }
+        out.append(slim_ev)
+    return out
+
+
+def _slim_trade_for_disk(
+    rec: dict[str, Any],
+    *,
+    include_stop_history: bool = True,
+    omit_zero_fields: bool = True,
+) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in rec.items():
+        if k == "stop_history":
+            if not include_stop_history:
+                continue
+            slim_h = _slim_stop_history(v)
+            if slim_h:
+                out["stop_history"] = slim_h
+            continue
+        if k == "is_cash_sweep" and not v:
+            continue
+        if omit_zero_fields and k in _OMIT_ZERO_TRADE_FIELDS:
+            if v is None or (isinstance(v, (int, float)) and not isinstance(v, bool) and float(v) == 0.0):
+                continue
+        out[k] = _round_compact_value(k, v)
+    return out
+
+
+def _prepare_state_for_save(state: dict[str, Any]) -> dict[str, Any]:
+    """Build a non-mutating compact v2.0 representation for disk serialization."""
+    out = dict(state)
+    out["schema_version"] = "2.0"
+    out["equity_curve"] = _encode_equity_curve_columnar(state.get("equity_curve", []))
+    out["open_positions"] = [
+        _slim_trade_for_disk(p, include_stop_history=True, omit_zero_fields=False)
+        for p in (state.get("open_positions") or [])
+        if isinstance(p, dict)
+    ]
+    out["closed_trades"] = [
+        _slim_trade_for_disk(t, include_stop_history=True, omit_zero_fields=True)
+        for t in (state.get("closed_trades") or [])
+        if isinstance(t, dict)
+    ]
+    last_rep = state.get("last_run_report")
+    if isinstance(last_rep, dict):
+        rep_copy = dict(last_rep)
+        if isinstance(last_rep.get("new_exits"), list):
+            rep_copy["new_exits"] = [
+                _slim_trade_for_disk(t, include_stop_history=False, omit_zero_fields=True)
+                for t in last_rep["new_exits"]
+                if isinstance(t, dict)
+            ]
+        out["last_run_report"] = rep_copy
+    return out
+
+
+def _stop_reason_category(reason: Any) -> str:
+    txt = str(reason or "").strip().lower()
+    if "breakeven" in txt:
+        return "breakeven"
+    if "chandelier" in txt:
+        return "chandelier"
+    if "higher swing low" in txt or "zigzag" in txt:
+        return "swing_low"
+    if "base" in txt:
+        return "base"
+    return txt.split("@", 1)[0].strip()
+
+
 def load_portfolio_state(
     path: str,
     timeframe: str,
@@ -603,15 +792,30 @@ def load_portfolio_state(
     if (account_id or strategy_name) and not meta.get("account_id"):
         meta["account_id"] = account_id or strategy_name
     state["metadata"] = meta
+    state["equity_curve"] = _decode_equity_curve_columnar(state.get("equity_curve", []))
+    for pos in state.get("open_positions") or []:
+        if isinstance(pos, dict):
+            pos.setdefault("stop_history", [])
     return state
 
 
-def save_portfolio_state(path: str, state: dict[str, Any]) -> None:
+def save_portfolio_state(
+    path: str,
+    state: dict[str, Any],
+    *,
+    compact: bool | None = None,
+) -> None:
     parent = os.path.dirname(path)
     if parent:
         os.makedirs(parent, exist_ok=True)
+    if compact is None:
+        compact = str(os.environ.get("BOT_PRETTY_JSON", "")).strip().lower() not in {"1", "true", "yes"}
     with open(path, "w", encoding="utf-8") as f:
-        json.dump(state, f, indent=2, default=str, allow_nan=False)
+        if compact:
+            payload = _prepare_state_for_save(state)
+            json.dump(payload, f, separators=(",", ":"), default=str, allow_nan=False)
+        else:
+            json.dump(state, f, indent=2, default=str, allow_nan=False)
 
 
 def _compute_sector_rs_map(
@@ -1391,14 +1595,28 @@ def step_portfolio_session(
                             "avg_dollar_volume", "update_fields",
                         }
                     }
+                    old_stop_val = float(pos["current_stop"])
                     ratchet = {
                         "ticker": tk,
                         "date": session_str,
-                        "old_stop": pos["current_stop"],
+                        "old_stop": old_stop_val,
                         "new_stop": new_stop,
                         **extra,
                     }
-                    pos["stop_history"].append(ratchet)
+                    hist = pos.setdefault("stop_history", [])
+                    entry_px_val = float(pos.get("entry_price", 0.0) or 0.0)
+                    crossed_entry = bool(entry_px_val > 0.0 and old_stop_val < entry_px_val <= new_stop)
+                    new_cat = _stop_reason_category(trail_res.get("reason", ""))
+                    if not hist:
+                        should_log_hist = True
+                    else:
+                        last_ev = hist[-1]
+                        last_logged_stop = float(last_ev.get("new_stop", old_stop_val) or old_stop_val)
+                        last_cat = _stop_reason_category(last_ev.get("reason", ""))
+                        step_pct = (new_stop - last_logged_stop) / last_logged_stop if last_logged_stop > 0.0 else 1.0
+                        should_log_hist = crossed_entry or (new_cat != last_cat) or (step_pct >= 0.01)
+                    if should_log_hist:
+                        hist.append({k: v for k, v in ratchet.items() if k != "ticker"})
                     pos["current_stop"] = new_stop
                     pos["last_range_end_date"] = str(trail_res.get("last_range_end_date") or session_str)
                     stop_ratchets.append(ratchet)
@@ -3072,7 +3290,15 @@ def main() -> int:
     )
     parser.add_argument("--max-workers", type=int, default=4, help="Parallel accounts to run when using --all.")
     parser.add_argument("--enforce-israel-schedule", action="store_true")
+    parser.add_argument(
+        "--pretty",
+        action="store_true",
+        help="Write indented legacy JSON instead of compact v2.0 columnar output.",
+    )
     args = parser.parse_args()
+
+    if args.pretty:
+        os.environ["BOT_PRETTY_JSON"] = "1"
 
     _configure_unbuffered_output()
 

@@ -41,6 +41,9 @@ NON_EQUITY_EXCLUSIONS = frozenset({
     "PHK", "CAF", "NVG", "NEA", "NAD", "PDI", "PTY", "GOF", "UTG", "UTF", "DNP",
     "BST", "EOS", "EOI", "ETO", "ETV", "ETG", "ETJ", "EXG", "ETW", "RQI", "RNP",
     "EVT", "THQ", "THW", "HQH", "HQL", "CRF", "CLM", "OXLC", "ECC",
+    # Additional ETFs/ETNs/CEFs/inverse/leveraged/preferreds caught leaking from Reg SHO archives
+    "BBN", "DGP", "EZA", "FDL", "FXN", "FXP", "GGN", "GXC", "IDX", "ITM",
+    "PEY", "SCHH", "SGOL", "SLMBP", "TBF", "URE",
 })
 
 

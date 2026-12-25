@@ -2050,37 +2050,44 @@ def test_reversal_breakout_squeeze_base_and_report_init_stop():
     cfg = strat.prepare_config()
     assert strat.max_positions(cfg) == 10
     assert strat.max_position_weight(cfg) == pytest.approx(0.10)
-    assert strat.max_entries_per_session(cfg) == 2
+    assert strat.max_entries_per_session(cfg) == 1
     assert strat.max_positions_per_sector(cfg) == 2
-    assert strat.stopout_cooldown_bars(cfg) == 20
+    assert strat.stopout_cooldown_bars(cfg) == 40
     assert strat.cash_sweep_ticker(cfg) == "QQQ"
+    assert strat.min_cash_sweep_usd(cfg) == pytest.approx(10_000.0)
     assert cfg.min_down_bars == 40
     assert cfg.min_drawdown_pct == pytest.approx(0.20)
     assert cfg.min_trough_age == 30
     assert cfg.require_positive_mom is True
+    assert cfg.require_excess_rs_positive is True
+    assert cfg.require_sma50_reclaim is True
+    assert cfg.min_cum_split_factor == pytest.approx(0.05)
     assert cfg.require_breakout_quality is True
     assert cfg.min_breakout_vol_ratio == pytest.approx(1.1)
     assert cfg.min_stop_atr_mult == pytest.approx(1.5)
     assert cfg.base_window == 20
     assert cfg.bbw_median_window == 126
     assert cfg.trail_atr_mult == pytest.approx(4.0)
-    assert cfg.chandelier_atr_mult == pytest.approx(3.5)
-    assert cfg.be_lock_r == pytest.approx(2.0)
+    assert cfg.chandelier_atr_mult == pytest.approx(0.0)
+    assert cfg.be_lock_r == pytest.approx(2.5)
     assert cfg.be_lock_buffer_pct == pytest.approx(0.0025)
     assert cfg.be_risk_atr_cap == pytest.approx(2.5)
-    assert cfg.structure_stop_mode is True
+    assert cfg.structure_stop_mode is False
     assert cfg.structure_stop_confirm_bars == 2
-    assert cfg.dead_money_bars == 60
+    assert cfg.dead_money_bars == 90
     assert cfg.use_excess_rs is True
-    assert cfg.spy_regime_mode == "sma50"
-    assert cfg.max_entries_per_day == 2
+    assert cfg.spy_regime_mode == "sma50_200"
+    assert cfg.max_entries_per_day == 1
     assert cfg.max_per_sector == 2
-    assert cfg.stopout_cooldown == 20
+    assert cfg.stopout_cooldown == 40
+    assert cfg.min_cash_sweep_usd == pytest.approx(10_000.0)
 
-    # Asset-class purity: leaked ETFs, inverse/leveraged funds, FX/bond funds, and CEFs excluded
+    # Asset-class purity: leaked ETFs, inverse/leveraged funds, FX/bond funds, preferreds, and CEFs excluded
     for non_eq in (
         "SCO", "DUG", "YANG", "BIS", "EUO", "EDC", "INDL", "BRZU", "CURE",
         "ZROZ", "PHK", "CAF", "FXE", "EIDO", "THD", "EWQ", "HDV",
+        "BBN", "DGP", "EZA", "FDL", "FXN", "FXP", "GGN", "GXC",
+        "IDX", "ITM", "PEY", "SCHH", "SGOL", "SLMBP", "TBF", "URE",
     ):
         assert non_eq in NON_EQUITY_EXCLUSIONS
     for real_stock in ("MSTR", "NVDA", "ECPG"):
@@ -2235,19 +2242,21 @@ def test_reversal_breakout_causality_spy_regime_and_zigzag_trail():
     assert sig_cut["contraction_ratio"] == pytest.approx(sig_pre["contraction_ratio"])
     assert sig_cut["initial_stop"] == pytest.approx(sig_pre["initial_stop"])
 
-    # Default SPY > SMA50 thrust regime vs legacy SMA200 gate
+    # Default SPY > SMA50 & SMA200 dual regime vs optional sma50/sma200/off modes
     spy_bear = pd.Series([400.0] * b_idx + [300.0], index=dates)
     assert strat.evaluate_precomputed_entry(pre_full, b_idx, cfg, bench_close=spy_bear) is None
     cfg_off = ReversalBreakoutConfig(**{**cfg.__dict__, "spy_regime_mode": "off"})
     assert strat.evaluate_precomputed_entry(pre_full, b_idx, cfg_off, bench_close=spy_bear) is not None
 
-    # Early bear-bottom thrust (SPY < SMA200, SPY > SMA50) allowed in sma50 mode, blocked in sma200 mode
+    # Early bear-bottom thrust (SPY < SMA200, SPY > SMA50): blocked in default sma50_200 & sma200 modes, allowed in sma50 mode
     spy_vals = np.concatenate([
         np.full(len(dates) - 60, 500.0),
         np.linspace(350.0, 410.0, 60),
     ])
     spy_thrust = pd.Series(spy_vals, index=dates)
-    cand_rs = strat.evaluate_precomputed_entry(pre_full, b_idx, cfg, bench_close=spy_thrust)
+    assert strat.evaluate_precomputed_entry(pre_full, b_idx, cfg, bench_close=spy_thrust) is None
+    cfg_sma50 = ReversalBreakoutConfig(**{**cfg.__dict__, "spy_regime_mode": "sma50"})
+    cand_rs = strat.evaluate_precomputed_entry(pre_full, b_idx, cfg_sma50, bench_close=spy_thrust)
     assert cand_rs is not None
     assert "spy_ret_126_pct" in cand_rs and "excess_ret_126_pct" in cand_rs
     expected_excess = (cand_rs["ret_126_pct"] - cand_rs["spy_ret_126_pct"]) / 100.0
@@ -2257,7 +2266,27 @@ def test_reversal_breakout_causality_spy_regime_and_zigzag_trail():
     cfg_spy200 = ReversalBreakoutConfig(**{**cfg.__dict__, "spy_regime_mode": "sma200"})
     assert strat.evaluate_precomputed_entry(pre_full, b_idx, cfg_spy200, bench_close=spy_thrust) is None
 
-    # Causal 4.0x ATR14 ZigZag trailing stop ratchets upward on confirmed higher swing low
+    # Benchmark laggard (excess_ret_126 <= 0) rejected by default
+    spy_hot = pd.Series(np.linspace(200.0, 400.0, len(dates)), index=dates)
+    assert strat.evaluate_precomputed_entry(pre_full, b_idx, cfg, bench_close=spy_hot) is None
+    cfg_allow_lag = ReversalBreakoutConfig(**{**cfg.__dict__, "require_excess_rs_positive": False})
+    assert strat.evaluate_precomputed_entry(pre_full, b_idx, cfg_allow_lag, bench_close=spy_hot) is not None
+
+    # Causal reverse-split zombie filter (>= 20:1 cumulative reverse split)
+    df_rsplit = df_full.copy()
+    splits_col = np.zeros(len(df_rsplit), dtype=float)
+    splits_col[150] = 0.04  # 1-for-25 reverse split
+    df_rsplit["Stock Splits"] = splits_col
+    assert strat.evaluate_entry(df_rsplit, dates.iloc[-1], cfg)["date"] is None
+    cfg_no_split_guard = ReversalBreakoutConfig(**{**cfg.__dict__, "min_cum_split_factor": 0.0})
+    assert strat.evaluate_entry(df_rsplit, dates.iloc[-1], cfg_no_split_guard)["date"] is not None
+
+    # Rising SMA50 reclaim filter rejects setups with close <= SMA50 or non-rising SMA50
+    df_below_sma50 = df_full.copy()
+    df_below_sma50.loc[df_below_sma50.index[-40:-21], "Close"] = df_below_sma50["Close"].iloc[-40:-21] + 25.0
+    assert strat.evaluate_entry(df_below_sma50, dates.iloc[-1], cfg)["date"] is None
+
+    # Causal 4.0x ATR14 ZigZag trailing stop: gated on net breakeven when entry_price > 0
     t_dates = pd.bdate_range("2025-01-02", periods=90)
     seg = np.concatenate([
         np.linspace(100.0, 120.0, 25),
@@ -2270,18 +2299,39 @@ def test_reversal_breakout_causality_spy_regime_and_zigzag_trail():
         "Date": t_dates, "Open": seg, "High": seg + 0.8, "Low": seg - 0.8,
         "Close": seg, "Volume": np.full(90, 1_000_000.0),
     })
-    pos = {
+    # Pre-BE position must NOT lock in a negative-R loss from swing lows
+    pos_pre_be = {
         "entry_date": t_dates[0].strftime("%Y-%m-%d"),
+        "entry_price": 130.0,
         "initial_stop": 95.0,
         "current_stop": 95.0,
     }
+    res_pre_be = strat.update_trailing_stop(pos_pre_be, df_trail, t_dates[-1], cfg)
+    assert res_pre_be is None or "new_stop" not in res_pre_be
+
+    # Post-BE position ratchets upward on confirmed higher swing low >= net BE floor
+    pos = {
+        "entry_date": t_dates[0].strftime("%Y-%m-%d"),
+        "entry_price": 100.0,
+        "initial_stop": 95.0,
+        "current_stop": 100.25,
+    }
     res = strat.update_trailing_stop(pos, df_trail, t_dates[-1], cfg)
     assert res is not None
-    assert res["new_stop"] > 95.0
+    assert res["new_stop"] > 100.25
     assert res["new_stop"] < float(df_trail["Close"].iloc[-1])
     assert "Higher swing low @" in res["reason"]
 
-    # Stage 1: Failed-breakout exit (close < consol_low, or 2 consecutive closes < base_mid)
+    # Optional legacy Stage 1: Failed-breakout exit (off by default, tested when enabled)
+    cfg_legacy_exit = ReversalBreakoutConfig(
+        **{
+            **cfg.__dict__,
+            "structure_stop_mode": True,
+            "chandelier_atr_mult": 3.5,
+            "be_lock_r": 2.0,
+            "dead_money_bars": 60,
+        }
+    )
     lin_dates = pd.bdate_range("2025-01-02", periods=45)
     lin_close = np.linspace(100.0, 130.0, 45)
     df_lin = pd.DataFrame({
@@ -2296,7 +2346,11 @@ def test_reversal_breakout_causality_spy_regime_and_zigzag_trail():
         "consol_high": 138.0,
         "consol_low": 132.0,
     }
-    res_fail_low = strat.update_trailing_stop(pos_fail_low, df_lin, lin_dates[-1], cfg)
+    # Default config keeps stop at initial_stop (no premature mid-base shakeout)
+    res_no_fail = strat.update_trailing_stop(pos_fail_low, df_lin, lin_dates[-1], cfg)
+    assert res_no_fail is None or not res_no_fail.get("exit")
+
+    res_fail_low = strat.update_trailing_stop(pos_fail_low, df_lin, lin_dates[-1], cfg_legacy_exit)
     assert res_fail_low is not None and res_fail_low["exit"] is True
     assert res_fail_low["exit_reason"] == "FAILED_BREAKOUT_EXIT"
 
@@ -2309,33 +2363,33 @@ def test_reversal_breakout_causality_spy_regime_and_zigzag_trail():
         "consol_low": 125.0,  # base_mid = 131.5; close=130 is below base_mid but above consol_low
         "below_base_mid_streak": 0,
     }
-    res_mid_1 = strat.update_trailing_stop(pos_fail_mid_1, df_lin, lin_dates[-1], cfg)
+    res_mid_1 = strat.update_trailing_stop(pos_fail_mid_1, df_lin, lin_dates[-1], cfg_legacy_exit)
     assert res_mid_1 is not None and not res_mid_1.get("exit")
     assert res_mid_1["update_fields"]["below_base_mid_streak"] == 1
     pos_fail_mid_2 = {**pos_fail_mid_1, "below_base_mid_streak": 1}
-    res_mid_2 = strat.update_trailing_stop(pos_fail_mid_2, df_lin, lin_dates[-1], cfg)
+    res_mid_2 = strat.update_trailing_stop(pos_fail_mid_2, df_lin, lin_dates[-1], cfg_legacy_exit)
     assert res_mid_2 is not None and res_mid_2["exit"] is True
     assert res_mid_2["exit_reason"] == "FAILED_BREAKOUT_EXIT"
 
-    # Stage 4: Dead-money time stop exits flat/underwater positions held >= 60 bars
+    # Stage 4: Default dead-money time stop exits flat/underwater positions held >= 90 bars
     pos_dead = {
         "entry_date": t_dates[0].strftime("%Y-%m-%d"),
         "entry_price": 150.0,
         "initial_stop": 95.0,
         "current_stop": 95.0,
-        "bars_held": 60,
+        "bars_held": 90,
     }
     res_dead = strat.update_trailing_stop(pos_dead, df_trail, t_dates[-1], cfg)
     assert res_dead is not None and res_dead["exit"] is True
-    assert res_dead["exit_reason"] == "DEAD_MONEY_60B"
+    assert res_dead["exit_reason"] == "DEAD_MONEY_90B"
 
-    # Profitable positions held >= 60 bars stay open and continue trailing
+    # Profitable positions held >= 90 bars stay open and continue trailing
     pos_win = {**pos_dead, "entry_price": 100.0}
     res_win = strat.update_trailing_stop(pos_win, df_trail, t_dates[-1], cfg)
     assert res_win is not None and not res_win.get("exit")
     assert res_win["new_stop"] > 95.0
 
-    # Stage 2: Net breakeven profit-lock @ +2.0R with +0.25% commission/slippage buffer
+    # Stage 2: Net breakeven profit-lock @ +2.5R default (or +2.0R when configured)
     # +1.5R (entry=100, init=80 -> 1R=20 -> +2R=140; close=130 is +1.5R): must NOT trigger BE lock
     pos_below_be = {
         "entry_date": lin_dates[0].strftime("%Y-%m-%d"),
@@ -2347,7 +2401,7 @@ def test_reversal_breakout_causality_spy_regime_and_zigzag_trail():
     }
     assert strat.update_trailing_stop(pos_below_be, df_lin, lin_dates[-1], cfg) is None
 
-    # +2.0R (entry=100, init=85 -> 1R=15 -> +2R=130; close=130 is +2.0R): locks net BE at $100.25 (or higher Chandelier)
+    # +2.0R (entry=100, init=85 -> 1R=15 -> close=130 is +2.0R): below default +2.5R BE lock, triggers at legacy 2.0R
     pos_at_be = {
         "entry_date": lin_dates[0].strftime("%Y-%m-%d"),
         "entry_price": 100.0,
@@ -2356,17 +2410,18 @@ def test_reversal_breakout_causality_spy_regime_and_zigzag_trail():
         "peak_close": 130.0,
         "bars_held": 44,
     }
-    cfg_be_only = ReversalBreakoutConfig(**{**cfg.__dict__, "chandelier_atr_mult": 0.0})
+    assert strat.update_trailing_stop(pos_at_be, df_lin, lin_dates[-1], cfg) is None
+    cfg_be_only = ReversalBreakoutConfig(**{**cfg_legacy_exit.__dict__, "chandelier_atr_mult": 0.0})
     res_be = strat.update_trailing_stop(pos_at_be, df_lin, lin_dates[-1], cfg_be_only)
     assert res_be is not None and res_be["new_stop"] == pytest.approx(100.25)
     assert "Net breakeven lock @ $100.25" in res_be["reason"]
 
-    # Stage 3a: Hybrid Chandelier trail kicks in once BE is armed
-    res_chan = strat.update_trailing_stop(pos_at_be, df_lin, lin_dates[-1], cfg)
+    # Optional Stage 3a: Hybrid Chandelier trail kicks in when explicitly enabled
+    res_chan = strat.update_trailing_stop(pos_at_be, df_lin, lin_dates[-1], cfg_legacy_exit)
     assert res_chan is not None and res_chan["new_stop"] > 100.25
     assert "Chandelier" in res_chan["reason"]
 
-    # Stage 3b: Higher ZigZag swing low / Chandelier beats BE lock when trade is well past +2.0R
+    # Stage 3b: Higher ZigZag swing low beats BE lock once trade is well past +2.5R
     pos_be_vs_zz = {
         "entry_date": t_dates[0].strftime("%Y-%m-%d"),
         "entry_price": 100.0,
@@ -2376,7 +2431,63 @@ def test_reversal_breakout_causality_spy_regime_and_zigzag_trail():
     }
     res_zz_wins = strat.update_trailing_stop(pos_be_vs_zz, df_trail, t_dates[-1], cfg)
     assert res_zz_wins is not None and res_zz_wins["new_stop"] > 100.25
-    assert ("Higher swing low @" in res_zz_wins["reason"]) or ("Chandelier" in res_zz_wins["reason"])
+    assert "Higher swing low @" in res_zz_wins["reason"]
+
+
+def test_compact_v2_portfolio_state_round_trip(tmp_path):
+    from portfolio_bot import create_empty_portfolio_state, load_portfolio_state, save_portfolio_state
+
+    state = create_empty_portfolio_state("daily", strategy_name="reversal_breakout", account_id="reversal_breakout")
+    state["equity_curve"] = [
+        {
+            "date": f"2025-01-{d:02d}",
+            "equity": 100_000.0 + d * 123.4567,
+            "equity_after_exit_tax": 100_000.0 + d * 95.1234,
+            "cash": 50_000.0,
+            "invested": 50_000.0 + d * 123.4567,
+            "drawdown_pct": 0.0,
+            "cumulative_tax_usd": 0.0,
+            "benchmark_spy_norm": 100_000.0 + d * 50.0,
+            "benchmark_spy_after_tax": 100_000.0 + d * 40.0,
+            "benchmark_qqq_norm": None,
+            "benchmark_qqq_after_tax": None,
+        }
+        for d in range(1, 21)
+    ]
+    state["closed_trades"] = [
+        {
+            "ticker": "ABC",
+            "entry_price": 100.12345,
+            "exit_price": 120.54321,
+            "net_usd_gain": 200.123,
+            "tax_delta_usd": 0.0,
+            "loss_offset_applied_ils": 0.0,
+            "is_cash_sweep": False,
+            "stop_history": [{"ticker": "ABC", "date": "2025-01-05", "old_stop": 90.0, "new_stop": 100.25}],
+        }
+    ]
+    compact_path = tmp_path / "compact.json"
+    pretty_path = tmp_path / "pretty.json"
+    save_portfolio_state(str(compact_path), state, compact=True)
+    save_portfolio_state(str(pretty_path), state, compact=False)
+
+    assert compact_path.stat().st_size < pretty_path.stat().st_size
+    raw_disk = json.loads(compact_path.read_text(encoding="utf-8"))
+    assert raw_disk["schema_version"] == "2.0"
+    assert isinstance(raw_disk["equity_curve"], dict)
+    assert "c" in raw_disk["equity_curve"] and "r" in raw_disk["equity_curve"]
+    assert "tax_delta_usd" not in raw_disk["closed_trades"][0]
+    assert "is_cash_sweep" not in raw_disk["closed_trades"][0]
+    assert "ticker" not in raw_disk["closed_trades"][0]["stop_history"][0]
+    # Original in-memory state must not be mutated
+    assert isinstance(state["equity_curve"], list)
+
+    loaded = load_portfolio_state(str(compact_path), "daily", strategy_name="reversal_breakout")
+    assert isinstance(loaded["equity_curve"], list)
+    assert len(loaded["equity_curve"]) == 20
+    assert loaded["equity_curve"][0]["date"] == "2025-01-01"
+    assert loaded["equity_curve"][0]["equity"] == pytest.approx(100_123.46)
+    assert "benchmark_qqq_norm" not in loaded["equity_curve"][0]
 
 
 def test_reversal_breakout_retest_entry_toggle(monkeypatch):

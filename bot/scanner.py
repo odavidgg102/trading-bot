@@ -90,7 +90,8 @@ _NON_COMMON_NAME_PATTERN = re.compile(
     r"\b(?:ultrashort|ultrapro|daily\s+bull|daily\s+bear|inverse|leveraged|2x|3x|-2x|-3x)\b|"
     r"\b(?:acquisition\s+corp(?:oration)?|blank\s+check|merger\s+corp(?:oration)?)\b|"
     r"\b(?:closed[- ]end\s+fund|municipal\s+(?:bond|income|fund)|treasury\s+(?:bond|bill|note)|"
-    r"bond\s+fund|income\s+fund|income\s+trust|china\s+fund|india\s+fund|tax[- ]free)\b"
+    r"bond\s+fund|income\s+fund|income\s+trust|royalty\s+trust|mortgage\s+trust|"
+    r"preferred\s+stock|exchange[- ]traded\s+notes?|china\s+fund|india\s+fund|tax[- ]free)\b"
     r")",
     re.IGNORECASE,
 )
