@@ -17,10 +17,12 @@ from __future__ import annotations
 import os
 
 from strategies.base import VALID_TIMEFRAMES, BaseStrategy, BaseStrategyConfig
+from strategies.fundamental_turnaround import FundamentalTurnaroundStrategy
 from strategies.reversal_breakout import ReversalBreakoutStrategy
 
 STRATEGIES: dict[str, type[BaseStrategy]] = {
     ReversalBreakoutStrategy.name: ReversalBreakoutStrategy,
+    FundamentalTurnaroundStrategy.name: FundamentalTurnaroundStrategy,
 }
 
 DEFAULT_STRATEGY: str | None = ReversalBreakoutStrategy.name

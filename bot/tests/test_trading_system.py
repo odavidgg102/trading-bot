@@ -463,8 +463,8 @@ def test_close_all_positions_at_test_period_end():
 
 def test_built_in_strategies_registry_and_single_timeframe_enforcement():
     assert DEFAULT_STRATEGY == "reversal_breakout"
-    assert list_strategies() == ["reversal_breakout"]
-    assert [s.name for s in get_all_strategies("daily")] == ["reversal_breakout"]
+    assert list_strategies() == ["fundamental_turnaround", "reversal_breakout"]
+    assert [s.name for s in get_all_strategies("daily")] == ["fundamental_turnaround", "reversal_breakout"]
     assert get_all_strategies("weekly") == []
 
     strat = get_strategy()
@@ -2871,5 +2871,105 @@ def test_canonical_sector_key_merges_aliases():
     assert _canonical_sector_key("Unknown") == ""
     assert _canonical_sector_key("") == ""
     assert _canonical_sector_key(None) == ""
+
+
+def test_fundamental_turnaround_gates_and_ranking():
+    from strategies.fundamental_turnaround import (
+        FundamentalTurnaroundConfig,
+        FundamentalTurnaroundStrategy,
+        evaluate_fundamental_snapshot,
+    )
+    from strategies._sec_fundamentals import FundamentalTimeline
+    from time_utils import to_day_i64
+
+    cfg = FundamentalTurnaroundConfig.from_env()
+    sig_d = to_day_i64("2024-06-15")
+
+    tl = FundamentalTimeline.from_synthetic_records([
+        {
+            "filed": "2024-05-01",
+            "piotroski_score": 7,
+            "piotroski_available": 9,
+            "rev_growth": 0.12,
+            "ttm_ocf": 50_000_000.0,
+            "ttm_op_income": 30_000_000.0,
+            "ttm_fcf": 25_000_000.0,
+            "prev_ttm_fcf": 10_000_000.0,
+            "share_dilution_yoy": 0.01,
+        },
+        # Future filing must NEVER leak into 2024-06-15
+        {
+            "filed": "2024-08-15",
+            "piotroski_score": 2,
+            "piotroski_available": 9,
+            "rev_growth": -0.25,
+            "ttm_ocf": -20_000_000.0,
+            "ttm_op_income": -15_000_000.0,
+            "ttm_fcf": -30_000_000.0,
+            "prev_ttm_fcf": 10_000_000.0,
+            "share_dilution_yoy": 0.40,
+        },
+    ])
+    snap_causal = tl.as_of(sig_d)
+    ok, reason, fields = evaluate_fundamental_snapshot(snap_causal, sig_d, cfg)
+    assert ok is True, reason
+    assert fields["f_score"] == 7
+    assert fields["fund_filed_date"] == "2024-05-01"
+
+    # Deteriorating value trap rejected by Piotroski / revenue / dilution
+    snap_bad = tl.as_of(to_day_i64("2024-09-01"))
+    ok_bad, _, _ = evaluate_fundamental_snapshot(snap_bad, to_day_i64("2024-09-01"), cfg)
+    assert ok_bad is False
+
+    # Stale filing rejected (>450d)
+    ok_stale, reason_stale, _ = evaluate_fundamental_snapshot(snap_causal, to_day_i64("2026-01-01"), cfg)
+    assert ok_stale is False
+    assert "stale" in reason_stale
+
+    # Early turnaround with negative OCF/OpInc allowed IF FCF is inflecting upward + F>=5 + rev>=0
+    tl_turn = FundamentalTimeline.from_synthetic_records([
+        {
+            "filed": "2024-05-01",
+            "piotroski_score": 5,
+            "piotroski_available": 9,
+            "rev_growth": 0.02,
+            "ttm_ocf": -5_000_000.0,
+            "ttm_op_income": -2_000_000.0,
+            "ttm_fcf": -10_000_000.0,
+            "prev_ttm_fcf": -40_000_000.0,
+            "share_dilution_yoy": 0.04,
+        },
+    ])
+    ok_turn, reason_turn, _ = evaluate_fundamental_snapshot(tl_turn.as_of(sig_d), sig_d, cfg)
+    assert ok_turn is True, reason_turn
+
+    # Serial diluter (>15% YoY) rejected
+    tl_dil = FundamentalTimeline.from_synthetic_records([
+        {
+            "filed": "2024-05-01",
+            "piotroski_score": 6,
+            "piotroski_available": 9,
+            "rev_growth": 0.05,
+            "ttm_ocf": 10_000_000.0,
+            "share_dilution_yoy": 0.25,
+        },
+    ])
+    ok_dil, reason_dil, _ = evaluate_fundamental_snapshot(tl_dil.as_of(sig_d), sig_d, cfg)
+    assert ok_dil is False
+    assert "dilution" in reason_dil
+
+    # Missing filing rejected when require_fundamentals=True
+    ok_miss, reason_miss, _ = evaluate_fundamental_snapshot(None, sig_d, cfg)
+    assert ok_miss is False
+    assert "missing" in reason_miss
+
+    # Orthogonal ranking: higher F-Score strictly beats borderline F-Score at equal lead score
+    strat = FundamentalTurnaroundStrategy()
+    ranked = strat.rank_candidates([
+        {"ticker": "LOWF", "turnaround_lead_score": 0.20, "f_score_norm": 5.0 / 9.0, "accum_ratio": 1.0},
+        {"ticker": "HIGHF", "turnaround_lead_score": 0.20, "f_score_norm": 8.0 / 9.0, "accum_ratio": 1.0},
+    ])
+    assert [c["ticker"] for c in ranked] == ["HIGHF", "LOWF"]
+
 
 
