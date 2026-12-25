@@ -322,6 +322,18 @@ class BaseStrategy(ABC):
         """Maximum portfolio weight (fraction of equity) allowed in a single position."""
         return 0.25
 
+    def max_entries_per_session(self, cfg: Any) -> int | None:
+        """Optional cap on new stock entries opened in a single session (None = unlimited)."""
+        return None
+
+    def max_positions_per_sector(self, cfg: Any) -> int | None:
+        """Optional cap on concurrent open stock positions per sector (None = unlimited)."""
+        return None
+
+    def stopout_cooldown_bars(self, cfg: Any) -> int:
+        """Optional cooldown in calendar/trading days after an initial/gap stop before re-entering the same ticker."""
+        return 0
+
     def custom_universe(self, cfg: Any) -> tuple[list[str], dict[str, str]] | None:
         """
         Optional curated universe `(tickers, sector_map)`.

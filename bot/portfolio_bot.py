@@ -1824,13 +1824,65 @@ def step_portfolio_session(
     max_exposure_cap = max_exposure_ratio * current_equity
     stock_open_count = sum(1 for p in open_positions if not _is_cash_sweep_pos(p))
 
+    max_entries_today = strategy.max_entries_per_session(cfg)
+    max_per_sector = strategy.max_positions_per_sector(cfg)
+    cooldown_days = max(0, int(strategy.stopout_cooldown_bars(cfg)))
+    entries_opened_today = 0
+    sector_counts: dict[str, int] = {}
+    if max_per_sector is not None and max_per_sector > 0:
+        for p in open_positions:
+            if _is_cash_sweep_pos(p):
+                continue
+            sec_k = str(p.get("sector") or "").strip().lower()
+            if sec_k and sec_k != "unknown":
+                sector_counts[sec_k] = sector_counts.get(sec_k, 0) + 1
+    stopped_recent: set[str] = set()
+    if cooldown_days > 0 and closed_trades:
+        cur_ord = session_date.toordinal()
+        # Convert trading-bar cooldown approximately to calendar days (~1.42x) so weekends don't shorten cooldown
+        cal_cooldown = int(math.ceil(cooldown_days * 1.42))
+        for ct in reversed(closed_trades):
+            if ct.get("is_cash_sweep"):
+                continue
+            ex_d_str = str(ct.get("exit_date") or "").strip()
+            if not ex_d_str:
+                continue
+            try:
+                ex_ord = pd.Timestamp(ex_d_str).toordinal()
+            except Exception:
+                continue
+            if cur_ord - ex_ord > cal_cooldown:
+                break
+            reason_ct = str(ct.get("exit_reason") or "").upper()
+            if reason_ct in {"INITIAL_STOP", "GAP_DOWN_STOP", "FAILED_BREAKOUT_EXIT"}:
+                stopped_recent.add(str(ct.get("ticker") or "").upper().strip())
+
     for cand in (candidates if allow_new_entries else []):
         if stock_open_count >= max_positions:
             if log_verbose:
                 _log("entry", f"Reached max_positions ({max_positions}); skipping remaining candidates.")
             break
+        if max_entries_today is not None and max_entries_today > 0 and entries_opened_today >= max_entries_today:
+            if log_verbose:
+                _log("entry", f"Reached max_entries_per_session ({max_entries_today}); skipping remaining candidates.")
+            break
         cand_tk = str(cand["ticker"]).upper().strip()
         if cand_tk in held_tickers or (sweep_ticker and cand_tk == sweep_ticker):
+            continue
+        if cand_tk in stopped_recent:
+            if log_verbose:
+                _log("entry", f"SKIP {cand_tk}: post-stopout cooldown ({cooldown_days}b active)")
+            continue
+        cand_sec = str(cand.get("sector") or "").strip().lower()
+        if (
+            max_per_sector is not None
+            and max_per_sector > 0
+            and cand_sec
+            and cand_sec != "unknown"
+            and sector_counts.get(cand_sec, 0) >= max_per_sector
+        ):
+            if log_verbose:
+                _log("entry", f"SKIP {cand_tk}: sector cap reached ({cand.get('sector')}, max {max_per_sector})")
             continue
         accepted, skip_reason = strategy.accept_candidate(cand, cfg)
         if not accepted:
@@ -1969,6 +2021,9 @@ def step_portfolio_session(
             pos_rec["allocated_weight_pct"] = round(((shares * fill_price) / current_equity) * 100.0, 2)
         open_positions.append(pos_rec)
         stock_open_count += 1
+        entries_opened_today += 1
+        if cand_sec and cand_sec != "unknown":
+            sector_counts[cand_sec] = sector_counts.get(cand_sec, 0) + 1
         held_tickers.add(exec_tk)
         held_tickers.add(cand_tk)
 

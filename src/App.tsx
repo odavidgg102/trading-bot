@@ -17,7 +17,7 @@ import {
 const STORAGE_ACCOUNTS_KEY = 'breakout_ledger_accounts_v2';
 const LEGACY_DAILY_KEY = 'breakout_ledger_daily_v1';
 const LEGACY_WEEKLY_KEY = 'breakout_ledger_weekly_v1';
-const BUNDLED_BACKTEST_URL = '/assets/aistudio/test_sim_2014-01-01_to_2026-12-14_716e4b60.json';
+const BUNDLED_BACKTEST_URL = '/assets/aistudio/test_sim_2014-01-01_to_2026-12-12_eaa30638.json';
 
 interface StoredAccounts {
   accounts: Record<string, PortfolioState>;

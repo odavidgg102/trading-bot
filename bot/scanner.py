@@ -84,34 +84,20 @@ _NON_COMMON_NAME_PATTERN = re.compile(
     r"\bwarrants?\b|\brights?\b|\bunits?\b|\bpreferred\b|\bdepositary\b|"
     r"\bnextshares\b|\bnotes\s+due\b|\bdebentures?\b|\bsenior\s+notes\b|\bsubordinated\s+notes\b|"
     r"\betfs?\b|\betns?\b|\bexchange[- ]traded\b|"
-    r"\b(?:proshares|direxion|ishares|spdr|wisdomtree|vaneck|kraneshares|yieldmax|graniteshares|global\s+x)\b|"
-    r"\b(?:ultrashort|ultrapro|daily\s+bull|daily\s+bear|2x|3x|-2x|-3x)\b|"
+    r"\b(?:proshares|direxion|ishares|spdr|wisdomtree|vaneck|kraneshares|yieldmax|graniteshares|global\s+x|"
+    r"currencyshares|powershares|invesco|pimco|nuveen|eaton\s+vance|john\s+hancock|cohen\s*&\s*steers|"
+    r"aberdeen|templeton|blackrock\s+(?:mun|income|credit|corporate|enhanced|float|debt|capital|energy|health|science|multi|util))\b|"
+    r"\b(?:ultrashort|ultrapro|daily\s+bull|daily\s+bear|inverse|leveraged|2x|3x|-2x|-3x)\b|"
     r"\b(?:acquisition\s+corp(?:oration)?|blank\s+check|merger\s+corp(?:oration)?)\b|"
     r"\b(?:closed[- ]end\s+fund|municipal\s+(?:bond|income|fund)|treasury\s+(?:bond|bill|note)|"
-    r"bond\s+fund|income\s+fund|income\s+trust|tax[- ]free)\b"
+    r"bond\s+fund|income\s+fund|income\s+trust|china\s+fund|india\s+fund|tax[- ]free)\b"
     r")",
     re.IGNORECASE,
 )
 
-# Major ETFs/ETNs/leveraged-inverse/bond/commodity funds traded in 2019-2021 FINRA Reg SHO
+# Shared ETFs/ETNs/leveraged-inverse/bond/commodity/CEF exclusions for FINRA Reg SHO
 # archives (which omit Security Name / ETF flags).
-_FINRA_NON_EQUITY_EXCLUSIONS = frozenset({
-    "BIL", "SHY", "SGOV", "SHV", "VGSH", "IEI", "IEF", "TLT", "TLH", "EDV",
-    "TMF", "TMV", "TBT", "AGG", "BND", "BNDX", "LQD", "HYG", "JNK", "EMB",
-    "TIP", "SCHP", "MINT", "JPST", "NEAR", "MUB", "SUB",
-    "SPY", "IVV", "VOO", "SPLG", "QQQ", "QQQM", "ONEQ", "DIA", "IWM", "VTWO",
-    "IWB", "IWF", "IWD", "IJH", "MDY", "IJR", "VTI", "VXUS", "VEA", "VWO",
-    "EFA", "EEM", "IEFA", "IEMG", "FXI", "KWEB", "EWJ", "EWZ", "EWG", "EWU",
-    "XLE", "XLF", "XLK", "XLV", "XLI", "XLP", "XLY", "XLU", "XLB", "XLRE", "XLC",
-    "SMH", "SOXX", "XBI", "IBB", "XOP", "OIH", "XHB", "ITB", "XRT", "KRE", "KBE",
-    "ARKK", "ARKW", "ARKG", "ARKF", "ARKQ",
-    "TQQQ", "SQQQ", "QLD", "QID", "PSQ", "UPRO", "SPXL", "SPXU", "SPXS",
-    "SSO", "SDS", "SH", "UDOW", "SDOW", "DOG", "DXD", "TNA", "TZA", "UWM",
-    "TWM", "RWM", "SOXL", "SOXS", "LABU", "LABD", "FAS", "FAZ", "ERX", "ERY",
-    "NUGT", "DUST", "JNUG", "JDST", "UVXY", "SVXY", "VXX", "VIXY", "VIXM",
-    "GLD", "IAU", "SLV", "GDX", "GDXJ", "USO", "UNG", "BOIL", "KOLD", "DBA",
-    "DBC", "PDBC", "UUP", "GBTC", "ETHE",
-})
+from strategies._common import NON_EQUITY_EXCLUSIONS as _FINRA_NON_EQUITY_EXCLUSIONS
 
 
 def _is_likely_common_stock(symbol: str, security_name: str = "") -> bool:

@@ -1,4 +1,5 @@
 import { formatAccountLabel, getAccountKey, type PortfolioState } from '../types/portfolio';
+import { DiagnosticsPanel } from './DiagnosticsPanel';
 import { EquityChart } from './EquityChart';
 
 interface OverviewTabProps {
@@ -446,6 +447,9 @@ export function OverviewTab({ accounts, activeState, isCompare }: OverviewTabPro
           </div>
         </div>
       </div>
+
+      {/* Strategy Attribution & Diagnostics */}
+      <DiagnosticsPanel state={activeState} />
     </div>
   );
 }
