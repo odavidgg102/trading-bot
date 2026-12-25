@@ -93,17 +93,23 @@ class FxRateProvider:
                 and os.environ.get("BOT_DISABLE_CACHE", "").strip() != "1"
             )
             fx_cache_path = ""
+            stale_csv_text = ""
+            stale_age_hours = 0.0
             if use_fx_disk_cache:
                 fx_cache_dir = os.path.join(tempfile.gettempdir(), "breakout_ledger_cache", "boi_fx_v1")
                 os.makedirs(fx_cache_dir, exist_ok=True)
                 fx_cache_path = os.path.join(fx_cache_dir, "boi_sdmx_usd.csv")
                 if os.path.exists(fx_cache_path):
                     try:
-                        if (time.time() - os.path.getmtime(fx_cache_path)) < 6.0 * 3600.0:
-                            with open(fx_cache_path, "r", encoding="utf-8") as fh:
-                                cached_csv = fh.read()
-                            if cached_csv.strip():
+                        age_s = max(0.0, time.time() - os.path.getmtime(fx_cache_path))
+                        with open(fx_cache_path, "r", encoding="utf-8") as fh:
+                            cached_csv = fh.read()
+                        if cached_csv.strip():
+                            if age_s < 6.0 * 3600.0:
                                 sdmx_csv_text = cached_csv
+                            else:
+                                stale_csv_text = cached_csv
+                                stale_age_hours = age_s / 3600.0
                     except Exception:
                         pass
 
@@ -127,6 +133,14 @@ class FxRateProvider:
                         _log("fx", f"BOI SDMX attempt {attempt}/3 warning: {type(exc).__name__}: {exc}")
                         if attempt < 3:
                             time.sleep(1.5 * attempt)
+
+            if not sdmx_csv_text.strip() and stale_csv_text.strip():
+                sdmx_csv_text = stale_csv_text
+                _log(
+                    "fx",
+                    f"WARNING: edge.boi.gov.il unreachable; reusing stale official BOI SDMX cache "
+                    f"(age={stale_age_hours:.1f}h).",
+                )
 
             sdmx_count = 0
             if sdmx_csv_text.strip():

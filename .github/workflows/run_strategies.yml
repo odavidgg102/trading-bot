@@ -39,6 +39,11 @@ on:
         description: 'Optional retest window in trading bars (only used when entry_mode=retest; default 15)'
         required: false
         default: ''
+      allow_fx_yf_fallback:
+        description: 'Allow yfinance ILS=X fallback if Bank of Israel SDMX times out (explicit opt-in)'
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: write
@@ -65,7 +70,7 @@ jobs:
           pip install -r bot/requirements.txt
 
       - name: Restore historical market & universe cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: /tmp/breakout_ledger_cache
           key: breakout-ledger-data-v1-${{ github.event.inputs.sim_start || 'live' }}-${{ github.event.inputs.sim_end || 'live' }}-${{ github.run_id }}
@@ -78,6 +83,7 @@ jobs:
           CASH_SWEEP_TICKER: QQQ
           BOT_STRICT_DOWNLOADS: '1'
           YF_MAX_WORKERS: '5'
+          ALLOW_FX_YF_FALLBACK: ${{ (github.event.inputs.allow_fx_yf_fallback == true || github.event.inputs.allow_fx_yf_fallback == 'true') && '1' || '0' }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
@@ -101,6 +107,13 @@ jobs:
             args+=(--dry-run)
           fi
           python bot/portfolio_bot.py "${args[@]}"
+
+      - name: Save historical market & universe cache
+        if: "${{ !cancelled() }}"
+        uses: actions/cache/save@v4
+        with:
+          path: /tmp/breakout_ledger_cache
+          key: breakout-ledger-data-v1-${{ github.event.inputs.sim_start || 'live' }}-${{ github.event.inputs.sim_end || 'live' }}-${{ github.run_id }}
 
       - name: Upload test output artifacts
         if: "${{ !cancelled() }}"
