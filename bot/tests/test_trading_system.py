@@ -2481,6 +2481,29 @@ def test_yfinance_throttled_empty_frame_is_retried_and_strict_batch_fails_loudly
     assert df is not None and len(df) == 1
     assert calls["n"] == 2
 
+    # Delisted tickers whose symbols contain "SSL" (OFSSL, SSLJ, SSLT, SSLY) must NOT be treated as SSL errors
+    ssl_calls = {"n": 0}
+
+    def fake_delisted_ssl_ticker(symbol, start, end, auto_adjust):
+        ssl_calls["n"] += 1
+        logging.getLogger("yfinance").error(f"${symbol}: possibly delisted; no timezone found")
+        return pd.DataFrame()
+
+    monkeypatch.setattr("scanner._history_daily", fake_delisted_ssl_ticker)
+    _enter_yf_quiet()
+    try:
+        for sym in ("OFSSL", "SSLJ", "SSLT", "SSLY"):
+            tk_d, df_d, err_d = _download_one_daily_raw(sym, "2024-01-01", "2024-01-05", cfg)
+            assert tk_d == sym and df_d is None and err_d is None
+    finally:
+        _exit_yf_quiet()
+    assert ssl_calls["n"] == 4
+
+    from scanner import _is_transient_yf_message
+    assert _is_transient_yf_message("SSLError: EOF occurred in violation of protocol") is True
+    assert _is_transient_yf_message("$SSLY: possibly delisted; no timezone found") is False
+    assert _is_transient_yf_message("Failed download: ['OFSSL']: possibly delisted; no timezone found") is False
+
     # Unresolved failure in backtest (use_cache=True) must fail loudly rather than silently dropping a ticker
     def fake_dl_one(tk, start, end, c):
         if tk == "BAD":

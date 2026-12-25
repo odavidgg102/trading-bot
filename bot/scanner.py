@@ -1241,32 +1241,32 @@ def finalize_bars(sub: pd.DataFrame, cfg: ScannerConfig, is_backtest: bool) -> p
     return drop_unfinished_bar(sub, is_backtest=is_backtest)
 
 
-_TRANSIENT_YF_PATTERNS = (
-    "rate limit",
-    "too many requests",
-    "yfratelimiterror",
-    "429",
-    "timed out",
-    "timeout",
-    "connection",
-    "temporarily",
-    "502",
-    "503",
-    "504",
-    "jsondecodeerror",
-    "expecting value",
-    "invalid cookie",
-    "crumb",
-    "unauthorized",
-    "401",
-    "reset by peer",
-    "ssl",
+_YF_TICKER_PREFIX_RE = re.compile(r"\$[A-Za-z0-9.\-^]+=?\s*:\s*")
+_TRANSIENT_YF_RE = re.compile(
+    r"(?:"
+    r"rate\s*limit|"
+    r"too\s+many\s+requests|"
+    r"yfratelimiterror|"
+    r"\b(?:429|401|502|503|504)\b|"
+    r"timed?\s*out|"
+    r"timeout|"
+    r"connection(?:error|reset|aborted|refused|\s+pool|\s+closed|\s+lost|\s+error|\s+reset|\s+timed)|"
+    r"temporarily\s+unavailable|"
+    r"jsondecodeerror|"
+    r"expecting\s+value|"
+    r"invalid\s+cookie|"
+    r"\bcrumb\b|"
+    r"\bunauthorized\b|"
+    r"reset\s+by\s+peer|"
+    r"\bssl(?:error|_error|eofexception|eof|[:\s]+(?:error|cert|handshake|timeout|connection|protocol|module|version))|\bsslexception\b"
+    r")",
+    re.IGNORECASE,
 )
 
 
 def _is_transient_yf_message(msg: str) -> bool:
-    low = str(msg or "").lower()
-    return any(p in low for p in _TRANSIENT_YF_PATTERNS)
+    cleaned = _YF_TICKER_PREFIX_RE.sub("", str(msg or ""))
+    return bool(_TRANSIENT_YF_RE.search(cleaned))
 
 
 def _is_definitive_unavailable_yf_message(msg: str) -> bool:
