@@ -22,6 +22,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, time as dtime, timedelta
 import hashlib
 import io
+import json
 import logging
 import os
 import pickle
@@ -429,7 +430,7 @@ def _fetch_alphavantage_lifecycle(api_key: str) -> list[tuple[str, pd.Timestamp 
 
 
 _GH_GIT_LOCK = threading.Lock()
-_RAW_GH_SEM = threading.Semaphore(3)
+_RAW_GH_SEM = threading.Semaphore(2)
 _GH_TRANSIENT_STATUSES = frozenset({429, 500, 502, 503, 504})
 
 
@@ -607,6 +608,96 @@ def _fetch_github_commits_via_git(
     return out
 
 
+def _is_transient_github_error(exc: Exception) -> bool:
+    resp_obj = getattr(exc, "response", None)
+    resp_status = getattr(resp_obj, "status_code", None)
+    if resp_status is not None and int(resp_status) in _GH_TRANSIENT_STATUSES:
+        return True
+    msg = str(exc).lower()
+    return (
+        _is_github_rate_limit_error(exc)
+        or "backend.max_conn" in msg
+        or "503" in msg
+        or "502" in msg
+        or "504" in msg
+        or "500" in msg
+        or "timed out" in msg
+        or "timeout" in msg
+        or "connection" in msg
+    )
+
+
+def _read_github_file_via_git(commit_sha: str, rel_path: str) -> Any:
+    """
+    Read the exact immutable JSON file for `(commit_sha, rel_path)` directly via
+    Git Smart HTTP (`github.com`), bypassing Fastly `raw.githubusercontent.com`
+    `503 Backend.max_conn reached` limits while returning identical bytes.
+    """
+    sha = str(commit_sha).strip()
+    if not re.fullmatch(r"[0-9a-fA-F]{7,40}", sha):
+        raise ValueError(f"Invalid commit SHA: {commit_sha!r}")
+    repo_url = f"https://github.com/{US_STOCK_SYMBOLS_REPO}.git"
+    repo_dir = os.path.join(_github_cache_dir(), "us_stock_symbols_meta.git")
+    git_env = dict(os.environ)
+    git_env["GIT_TERMINAL_PROMPT"] = "0"
+
+    with _GH_GIT_LOCK:
+        if not os.path.isdir(os.path.join(repo_dir, "objects")):
+            os.makedirs(os.path.dirname(repo_dir), exist_ok=True)
+            subprocess.run(
+                [
+                    "git",
+                    "clone",
+                    "--bare",
+                    "--quiet",
+                    "--filter=blob:none",
+                    "--no-tags",
+                    repo_url,
+                    repo_dir,
+                ],
+                check=True,
+                env=git_env,
+                timeout=90,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+        proc = subprocess.run(
+            ["git", "-C", repo_dir, "show", f"{sha}:{rel_path}"],
+            capture_output=True,
+            text=True,
+            env=git_env,
+            timeout=60,
+        )
+        if proc.returncode != 0:
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    repo_dir,
+                    "fetch",
+                    "--quiet",
+                    "--filter=blob:none",
+                    "--no-tags",
+                    "origin",
+                    "+refs/heads/*:refs/heads/*",
+                ],
+                check=True,
+                env=git_env,
+                timeout=90,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+            proc = subprocess.run(
+                ["git", "-C", repo_dir, "show", f"{sha}:{rel_path}"],
+                check=True,
+                capture_output=True,
+                text=True,
+                env=git_env,
+                timeout=60,
+            )
+    return json.loads(proc.stdout)
+
+
 def _fetch_github_exchange_snapshot(commit_sha: str, as_of_day: pd.Timestamp) -> tuple[list[str], dict[str, str]]:
     target_year = int(to_naive_market_ts(as_of_day).year)
     use_disk_cache = "PYTEST_CURRENT_TEST" not in os.environ
@@ -624,7 +715,17 @@ def _fetch_github_exchange_snapshot(commit_sha: str, as_of_day: pd.Timestamp) ->
     sector_map: dict[str, str] = {}
     for rel_path in US_STOCK_SYMBOLS_EXCHANGE_PATHS:
         raw_url = f"https://raw.githubusercontent.com/{US_STOCK_SYMBOLS_REPO}/{commit_sha}/{rel_path}"
-        entries = _github_get_json(raw_url, timeout=30)
+        try:
+            entries = _github_get_json(raw_url, timeout=30)
+        except Exception as exc:
+            if not _is_transient_github_error(exc):
+                raise
+            _log(
+                "universe",
+                f"raw.githubusercontent.com transiently failed for {commit_sha[:8]}:{rel_path} "
+                f"({type(exc).__name__}: {exc}); reading exact commit blob via git...",
+            )
+            entries = _read_github_file_via_git(commit_sha, rel_path)
         if not isinstance(entries, list):
             raise RuntimeError(f"Unexpected payload from {raw_url}")
         for entry in entries:
@@ -1066,7 +1167,7 @@ def get_historical_window_snapshots_with_sectors(
                     s_i, sec_i = _fetch_github_exchange_snapshot(sha_i, cdt_i)
                     return cdt_i, sha_i, s_i, sec_i
 
-                with ThreadPoolExecutor(max_workers=3) as pool:
+                with ThreadPoolExecutor(max_workers=2) as pool:
                     fetched_snaps = list(pool.map(_load_one, monthly_commits))
             else:
                 for cdt, sha in monthly_commits:

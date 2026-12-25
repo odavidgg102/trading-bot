@@ -2598,3 +2598,48 @@ def test_fx_sdmx_failure_raises_without_silent_yahoo_substitution(monkeypatch):
     fx = FxRateProvider(preload_history=False)
     with pytest.raises(RuntimeError, match="Bank of Israel SDMX returned 0"):
         fx.load_rates(start_date="2024-01-01", end_date="2024-01-10")
+
+
+def test_github_exchange_snapshot_falls_back_to_exact_git_blob_on_503(monkeypatch):
+    import requests
+    from scanner import _fetch_github_exchange_snapshot
+
+    class _FakeErrResp:
+        def __init__(self, status_code: int):
+            self.status_code = status_code
+
+    def fake_503(url, timeout=30):
+        err = requests.HTTPError(f"{503} Server Error: Backend.max_conn reached for url: {url}")
+        err.response = _FakeErrResp(503)
+        raise err
+
+    git_calls = []
+
+    def fake_git_show(sha, rel_path):
+        git_calls.append((sha, rel_path))
+        if "nasdaq" in rel_path:
+            return [{"symbol": "AAPL", "name": "Apple Inc.", "ipoyear": "1980", "sector": "Technology"}]
+        if "nyse" in rel_path:
+            return [{"symbol": "IBM", "name": "IBM Corp.", "ipoyear": "1911", "sector": "Technology"}]
+        return []
+
+    monkeypatch.setattr("scanner._github_get_json", fake_503)
+    monkeypatch.setattr("scanner._read_github_file_via_git", fake_git_show)
+    sha = "89569ab3289ad61e098143bfecf73b6aa2f8b240"
+    stocks, sectors = _fetch_github_exchange_snapshot(sha, pd.Timestamp("2024-06-01"))
+    assert stocks == ["AAPL", "IBM"]
+    assert sectors == {"AAPL": "Technology", "IBM": "Technology"}
+    assert len(git_calls) == 3
+
+    # Non-transient 404 must NOT fall back to git
+    def fake_404(url, timeout=30):
+        err = requests.HTTPError(f"404 Client Error: Not Found for url: {url}")
+        err.response = _FakeErrResp(404)
+        raise err
+
+    git_calls.clear()
+    monkeypatch.setattr("scanner._github_get_json", fake_404)
+    with pytest.raises(requests.HTTPError, match="404"):
+        _fetch_github_exchange_snapshot(sha, pd.Timestamp("2024-06-01"))
+    assert git_calls == []
+
