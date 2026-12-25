@@ -92,7 +92,7 @@ jobs:
           python bot/portfolio_bot.py "${args[@]}"
 
       - name: Upload test output artifacts
-        if: github.event.inputs.as_of_date != '' || github.event.inputs.sim_start != ''
+        if: "${{ !cancelled() }}"
         uses: actions/upload-artifact@v4
         with:
           name: strategy-test-portfolio-states
