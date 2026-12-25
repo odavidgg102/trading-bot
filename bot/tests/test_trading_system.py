@@ -2852,3 +2852,24 @@ def test_github_exchange_snapshot_falls_back_to_exact_git_blob_on_503(monkeypatc
     assert git_calls == []
 
 
+def test_canonical_sector_key_merges_aliases():
+    from portfolio_bot import _canonical_sector_key
+
+    assert _canonical_sector_key("Consumer Services") == "XLY"
+    assert _canonical_sector_key("Consumer Discretionary") == "XLY"
+    assert _canonical_sector_key("Consumer Durables") == "XLY"
+    assert _canonical_sector_key("Consumer Cyclical") == "XLY"
+    assert _canonical_sector_key("Public Utilities") == "XLU"
+    assert _canonical_sector_key("Utilities") == "XLU"
+    assert _canonical_sector_key("Capital Goods") == "XLI"
+    assert _canonical_sector_key("Transportation") == "XLI"
+    assert _canonical_sector_key("Industrials") == "XLI"
+    assert _canonical_sector_key("  Health Care  ") == "XLV"
+    assert _canonical_sector_key("Healthcare") == "XLV"
+    assert _canonical_sector_key("Basic Industries") == "XLB"
+    assert _canonical_sector_key("Custom Unmapped") == "custom unmapped"
+    assert _canonical_sector_key("Unknown") == ""
+    assert _canonical_sector_key("") == ""
+    assert _canonical_sector_key(None) == ""
+
+

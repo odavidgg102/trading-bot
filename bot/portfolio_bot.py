@@ -941,6 +941,14 @@ def _close_position_record(
     return trade_rec, cash_delta
 
 
+def _canonical_sector_key(sector: Any) -> str:
+    """Normalize raw Nasdaq/Finviz sector aliases into canonical SPDR ETF keys."""
+    sec = str(sector or "").strip().lower()
+    if not sec or sec == "unknown":
+        return ""
+    return SECTOR_TO_ETF.get(sec, sec)
+
+
 def _is_cash_sweep_pos(pos: dict[str, Any]) -> bool:
     return bool(pos.get("is_cash_sweep", False))
 
@@ -2051,8 +2059,8 @@ def step_portfolio_session(
         for p in open_positions:
             if _is_cash_sweep_pos(p):
                 continue
-            sec_k = str(p.get("sector") or "").strip().lower()
-            if sec_k and sec_k != "unknown":
+            sec_k = _canonical_sector_key(p.get("sector"))
+            if sec_k:
                 sector_counts[sec_k] = sector_counts.get(sec_k, 0) + 1
     stopped_recent: set[str] = set()
     if cooldown_days > 0 and closed_trades:
@@ -2091,9 +2099,7 @@ def step_portfolio_session(
             if log_verbose:
                 _log("entry", f"SKIP {cand_tk}: post-stopout cooldown ({cooldown_days}b active)")
             continue
-        cand_sec = str(cand.get("sector") or "").strip().lower()
-        if cand_sec == "unknown":
-            cand_sec = ""
+        cand_sec = _canonical_sector_key(cand.get("sector"))
         if (
             max_per_sector is not None
             and max_per_sector > 0
@@ -2101,7 +2107,7 @@ def step_portfolio_session(
             and sector_counts.get(cand_sec, 0) >= max_per_sector
         ):
             if log_verbose:
-                _log("entry", f"SKIP {cand_tk}: sector cap reached ({cand.get('sector')}, max {max_per_sector})")
+                _log("entry", f"SKIP {cand_tk}: sector cap reached ({cand.get('sector')} -> {cand_sec}, max {max_per_sector})")
             continue
         accepted, skip_reason = strategy.accept_candidate(cand, cfg)
         if not accepted:
