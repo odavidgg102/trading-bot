@@ -25,7 +25,6 @@ import io
 import logging
 import os
 import pickle
-import random
 import re
 import subprocess
 import tempfile
@@ -379,8 +378,6 @@ def _fetch_alphavantage_lifecycle(api_key: str) -> list[tuple[str, pd.Timestamp 
 
 
 _GH_GIT_LOCK = threading.Lock()
-_RAW_GH_SEM = threading.Semaphore(3)
-_GH_TRANSIENT_STATUSES = frozenset({429, 500, 502, 503, 504})
 
 
 def _github_cache_dir() -> str:
@@ -406,36 +403,14 @@ def _github_headers(url: str = "") -> dict[str, str]:
     return headers
 
 
-def _github_retry_delay(attempt: int, resp: Any = None) -> float:
-    if resp is not None:
-        hdrs = getattr(resp, "headers", {}) or {}
-        ra = str(hdrs.get("Retry-After", "")).strip()
-        if ra:
-            try:
-                return min(30.0, max(0.5, float(ra)))
-            except ValueError:
-                pass
-    base = min(15.0, 1.0 * (2 ** (attempt - 1)))
-    return base + random.uniform(0.0, 0.5)
-
-
 def _github_get_json(url: str, params: dict[str, Any] | None = None, timeout: int = 30) -> Any:
     last_exc: Exception | None = None
-    max_attempts = 6
-    is_raw = "raw.githubusercontent.com" in str(url)
-    for attempt in range(1, max_attempts + 1):
+    for attempt in range(1, 4):
         try:
-            if is_raw:
-                with _RAW_GH_SEM:
-                    try:
-                        resp = requests.get(url, params=params, headers=_github_headers(url), timeout=timeout)
-                    except TypeError:
-                        resp = requests.get(url, params=params, timeout=timeout)
-            else:
-                try:
-                    resp = requests.get(url, params=params, headers=_github_headers(url), timeout=timeout)
-                except TypeError:
-                    resp = requests.get(url, params=params, timeout=timeout)
+            try:
+                resp = requests.get(url, params=params, headers=_github_headers(url), timeout=timeout)
+            except TypeError:
+                resp = requests.get(url, params=params, timeout=timeout)
             status = int(getattr(resp, "status_code", 200))
             if status == 403:
                 hdrs = getattr(resp, "headers", {}) or {}
@@ -443,23 +418,16 @@ def _github_get_json(url: str, params: dict[str, Any] | None = None, timeout: in
                 txt = str(getattr(resp, "text", "") or "").lower()
                 if rem == "0" or "rate limit" in txt:
                     resp.raise_for_status()
-            if status in _GH_TRANSIENT_STATUSES and attempt < max_attempts:
-                time.sleep(_github_retry_delay(attempt, resp))
+            if status in {429, 500, 502, 503, 504} and attempt < 3:
+                time.sleep(1.0 * attempt)
                 continue
             resp.raise_for_status()
             return resp.json()
         except requests.RequestException as exc:
             last_exc = exc
-            resp_obj = getattr(exc, "response", None)
-            resp_status = getattr(resp_obj, "status_code", None)
-            is_non_transient_4xx = (
-                resp_status is not None
-                and 400 <= int(resp_status) < 500
-                and int(resp_status) != 429
-            )
-            if _is_github_rate_limit_error(exc) or is_non_transient_4xx or attempt >= max_attempts:
+            if _is_github_rate_limit_error(exc) or attempt >= 3:
                 raise
-            time.sleep(_github_retry_delay(attempt, resp_obj))
+            time.sleep(1.0 * attempt)
     assert last_exc is not None
     raise last_exc
 
@@ -951,7 +919,7 @@ def get_historical_window_snapshots_with_sectors(
                     s_i, sec_i = _fetch_github_exchange_snapshot(sha_i, cdt_i)
                     return cdt_i, sha_i, s_i, sec_i
 
-                with ThreadPoolExecutor(max_workers=3) as pool:
+                with ThreadPoolExecutor(max_workers=8) as pool:
                     fetched_snaps = list(pool.map(_load_one, monthly_commits))
             else:
                 for cdt, sha in monthly_commits:

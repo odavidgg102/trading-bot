@@ -27,18 +27,6 @@ on:
         type: boolean
         required: false
         default: false
-      entry_mode:
-        description: 'reversal_breakout entry mode (breakout default, or retest for A/B testing)'
-        type: choice
-        options:
-          - breakout
-          - retest
-        required: false
-        default: breakout
-      retest_window:
-        description: 'Optional retest window in trading bars (only used when entry_mode=retest; default 15)'
-        required: false
-        default: ''
 
 permissions:
   contents: write
@@ -74,8 +62,6 @@ jobs:
           AS_OF_DATE: ${{ github.event.inputs.as_of_date }}
           SIM_START: ${{ github.event.inputs.sim_start }}
           SIM_END: ${{ github.event.inputs.sim_end }}
-          RB_ENTRY_MODE: ${{ github.event.inputs.entry_mode || 'breakout' }}
-          RB_RETEST_WINDOW: ${{ github.event.inputs.retest_window || '' }}
         run: |
           args=()
           if [ -n "${BOT_STRATEGY}" ]; then
@@ -92,7 +78,7 @@ jobs:
           python bot/portfolio_bot.py "${args[@]}"
 
       - name: Upload test output artifacts
-        if: "${{ !cancelled() }}"
+        if: github.event.inputs.as_of_date != '' || github.event.inputs.sim_start != ''
         uses: actions/upload-artifact@v4
         with:
           name: strategy-test-portfolio-states

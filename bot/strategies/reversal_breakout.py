@@ -106,8 +106,6 @@ class ReversalBreakoutConfig(BaseStrategyConfig):
     max_open_positions: int = 10
     cash_sweep_symbol: str | None = "QQQ"
     use_spy_regime: bool = False
-    entry_mode: str = "breakout"
-    retest_window: int = 15
 
     @property
     def min_strategy_bars(self) -> int:
@@ -122,13 +120,6 @@ class ReversalBreakoutConfig(BaseStrategyConfig):
         base = BaseStrategyConfig.from_env(timeframe="daily")
         max_pos = max(1, int(os.environ.get("RB_MAX_POSITIONS", 10)))
         default_max_weight = round(1.0 / float(max_pos), 6)
-        raw_mode = (os.environ.get("RB_ENTRY_MODE", "") or "breakout").strip().lower()
-        if raw_mode not in {"breakout", "retest"}:
-            raise ValueError(
-                f"Unsupported RB_ENTRY_MODE '{raw_mode}'. Expected 'breakout' or 'retest'."
-            )
-        raw_rw = os.environ.get("RB_RETEST_WINDOW", "").strip()
-        retest_window = max(2, int(raw_rw)) if raw_rw else 15
         return cls(
             timeframe="daily",
             min_dollar_vol=base.min_dollar_vol,
@@ -169,8 +160,6 @@ class ReversalBreakoutConfig(BaseStrategyConfig):
             max_open_positions=max_pos,
             cash_sweep_symbol=resolve_cash_sweep_ticker(default="QQQ"),
             use_spy_regime=resolve_bool_override("RB_USE_SPY_REGIME", False),
-            entry_mode=raw_mode,
-            retest_window=retest_window,
         )
 
 
@@ -563,341 +552,6 @@ def evaluate_reversal_setup(
     }
 
 
-def _is_bullish_rejection(low_px: float, high_px: float, close_px: float) -> bool:
-    """True when `close_px` finishes in the upper half of the bar's range (filters falling knives)."""
-    if not (math.isfinite(low_px) and math.isfinite(high_px) and math.isfinite(close_px)):
-        return False
-    span = high_px - low_px
-    if span <= 0.0:
-        return True
-    return (close_px - low_px) >= 0.5 * span
-
-
-def _build_retest_confirmation(
-    bar_idx: int,
-    pending: dict[str, Any],
-    lows: Sequence[float],
-    closes: Sequence[float],
-    volumes: Sequence[float],
-    highs: Sequence[float],
-    atr_vals: Sequence[float],
-    atr_avg_vals: Sequence[float],
-    sma_fast_vals: Sequence[float],
-    sma_slow_vals: Sequence[float],
-    r_cs: Sequence[float],
-    r2_cs: Sequence[float],
-    upv_cs: Sequence[float],
-    dnv_cs: Sequence[float],
-    *,
-    lookback_window: int = 252,
-    mom_window: int = 126,
-    base_window: int = 20,
-    require_positive_mom: bool = True,
-    min_stop_dist_pct: float = 0.01,
-    max_stop_dist_pct: float = 0.45,
-) -> dict[str, Any] | None:
-    """
-    Build a strictly causal retest entry candidate at confirmation bar `bar_idx`
-    for a prior breakout stored in `pending` (using frozen `base_high`/`base_low`).
-    """
-    close_now = float(closes[bar_idx])
-    vol_now = float(volumes[bar_idx])
-    if not (math.isfinite(close_now) and close_now > 0.0 and math.isfinite(vol_now) and vol_now > 0.0):
-        return None
-    sma200 = float(sma_slow_vals[bar_idx]) if bar_idx < len(sma_slow_vals) else float("nan")
-    sma50 = float(sma_fast_vals[bar_idx]) if bar_idx < len(sma_fast_vals) else float("nan")
-    if not (math.isfinite(sma200) and math.isfinite(sma50) and close_now > sma200):
-        return None
-    atr14 = float(atr_vals[bar_idx]) if bar_idx < len(atr_vals) else float("nan")
-    atr252 = float(atr_avg_vals[bar_idx]) if bar_idx < len(atr_avg_vals) else float("nan")
-    if not (math.isfinite(atr14) and atr14 > 0.0 and math.isfinite(atr252) and atr252 > 0.0):
-        return None
-    # Match breakout macro volatility cool-down guard so post-breakout blowups cannot enter
-    if atr14 >= atr252:
-        return None
-
-    initial_stop = float(pending["base_low"])
-    base_high = float(pending["base_high"])
-    if initial_stop <= 0.0 or initial_stop >= close_now:
-        return None
-    stop_dist_frac = (close_now - initial_stop) / close_now
-    if stop_dist_frac < float(min_stop_dist_pct) or stop_dist_frac > float(max_stop_dist_pct):
-        return None
-
-    if bar_idx < int(mom_window):
-        return None
-    c_mom = float(closes[bar_idx - int(mom_window)])
-    if not (math.isfinite(c_mom) and c_mom > 0.0):
-        return None
-    ret_mom = (close_now / c_mom) - 1.0
-    if require_positive_mom and ret_mom <= 0.0:
-        return None
-
-    r_start = bar_idx - int(mom_window) + 1
-    mu = (float(r_cs[bar_idx + 1]) - float(r_cs[r_start])) / float(mom_window)
-    var = max(0.0, (float(r2_cs[bar_idx + 1]) - float(r2_cs[r_start])) / float(mom_window) - mu * mu)
-    sd = math.sqrt(var)
-    rs_sharpe = (ret_mom / (sd * math.sqrt(float(mom_window)))) if (math.isfinite(sd) and sd > 1e-6) else 0.0
-
-    lb_start = max(0, bar_idx - int(lookback_window))
-    high_252 = float(highs[lb_start])
-    for k in range(lb_start + 1, bar_idx):
-        hk = float(highs[k])
-        if math.isfinite(hk) and hk > high_252:
-            high_252 = hk
-    near_52w = (close_now / high_252) if (math.isfinite(high_252) and high_252 > 0.0) else 0.0
-    turnaround_score = near_52w * rs_sharpe
-    turnaround_lead_score = ret_mom * near_52w
-
-    bw_start = max(0, bar_idx - int(base_window))
-    up_vol = float(upv_cs[bar_idx + 1]) - float(upv_cs[bw_start])
-    dn_vol = float(dnv_cs[bar_idx + 1]) - float(dnv_cs[bw_start])
-    if dn_vol > 0.0:
-        accum_ratio = up_vol / dn_vol
-    elif up_vol > 0.0:
-        accum_ratio = 5.0
-    else:
-        accum_ratio = 1.0
-
-    contraction_ratio = atr14 / atr252
-    v_start = max(0, bar_idx - 19)
-    v_slice = [float(volumes[k]) for k in range(v_start, bar_idx + 1) if math.isfinite(float(volumes[k]))]
-    vol_ma20 = (sum(v_slice) / float(len(v_slice))) if v_slice else vol_now
-    vol_ratio = (vol_now / vol_ma20) if vol_ma20 > 0.0 else 1.0
-    cleanliness = min(1.0, max(0.0, 1.0 - contraction_ratio))
-    headroom_r = (
-        max(0.0, (high_252 - close_now) / (close_now - initial_stop))
-        if (high_252 > close_now and close_now > initial_stop)
-        else 0.0
-    )
-
-    b_setup = pending["setup"]
-    return {
-        "bar_idx": bar_idx,
-        "pattern_type": "REVERSAL_SQUEEZE_RETEST",
-        "breakout_bar_idx": int(pending["b_idx"]),
-        "breakout_date": str(pending["b_date"]),
-        "retest_bars": int(bar_idx - int(pending["b_idx"])),
-        "close": close_now,
-        "volume": vol_now,
-        "initial_stop": round(initial_stop, 2),
-        "consol_low": round(initial_stop, 2),
-        "consol_high": round(base_high, 2),
-        "signal_high": round(base_high, 2),
-        "sma50": round(sma50, 2),
-        "sma200": round(sma200, 2),
-        "atr14": round(atr14, 4),
-        "atr252": round(atr252, 4),
-        "contraction_ratio": round(contraction_ratio, 4),
-        "bbw_prev": float(b_setup["bbw_prev"]),
-        "bbw_median": float(b_setup["bbw_median"]),
-        "down_bars_1y": int(b_setup["down_bars_1y"]),
-        "prior_drawdown_pct": float(b_setup["prior_drawdown_pct"]),
-        "trough_age": int(b_setup["trough_age"]),
-        "trough_low": float(b_setup["trough_low"]),
-        "ret_126_pct": round(ret_mom * 100.0, 2),
-        "rs_126_sharpe": round(rs_sharpe, 4),
-        "near_52w_high": round(near_52w, 4),
-        "turnaround_score": round(turnaround_score, 6),
-        "turnaround_lead_score": round(turnaround_lead_score, 6),
-        "accum_ratio": round(accum_ratio, 4),
-        "stop_distance_pct": round(stop_dist_frac * 100.0, 2),
-        "vol_ratio": round(vol_ratio, 2),
-        "potential": round(ret_mom * 100.0, 2),
-        "conviction": round(turnaround_lead_score * 100.0, 2),
-        "headroom_r": round(headroom_r, 2),
-        "cleanliness_score": round(cleanliness, 3),
-        "is_recovery_base": True,
-    }
-
-
-def scan_retest_setups(
-    start_idx: int,
-    end_idx: int,
-    dates_d: Sequence[int],
-    highs: Sequence[float],
-    lows: Sequence[float],
-    closes: Sequence[float],
-    volumes: Sequence[float],
-    atr_vals: Sequence[float],
-    atr_avg_vals: Sequence[float],
-    sma_fast_vals: Sequence[float],
-    sma_slow_vals: Sequence[float],
-    bbw_vals: Sequence[float],
-    r_cs: Sequence[float],
-    r2_cs: Sequence[float],
-    upv_cs: Sequence[float],
-    dnv_cs: Sequence[float],
-    below_cs: Sequence[int],
-    *,
-    dv_cs: Sequence[float] | None = None,
-    min_price: float = 5.0,
-    min_dv: float = 3_000_000.0,
-    retest_window: int = 15,
-    lookback_window: int = 252,
-    mom_window: int = 126,
-    base_window: int = 20,
-    bbw_median_window: int = 126,
-    min_down_bars: int = 40,
-    min_drawdown_pct: float = 0.20,
-    min_trough_age: int = 30,
-    require_positive_mom: bool = True,
-    min_stop_dist_pct: float = 0.01,
-    max_stop_dist_pct: float = 0.45,
-) -> dict[int, dict[str, Any]]:
-    """
-    Strictly causal forward scan for breakout-retest entries over `[start_idx, end_idx]`.
-    1. Detect a qualifying `evaluate_reversal_setup` breakout on bar `b` (freezes
-       `base_high`, `base_low`, `base_mid`, breakout-bar `atr14`, and `b_close`).
-    2. Over the next `retest_window` sessions, cancel immediately if any bar closes
-       below `base_mid` (lost upper half of base = failed polarity flip) or if
-       `bar_idx - b > retest_window`.
-    3. Define a volatility-normalized pullback test zone `touch_zone = base_high + 0.25 * b_atr`
-       so near-retests that front-run resistance aren't missed, while requiring an
-       actual pullback (`low <= base_high` or `low <= touch_zone and low < b_close`).
-    4. Trigger once on the first bullish defense bar (`close > base_high` and closing
-       in the upper half of the bar's range, rejecting falling-knife red dumps) where:
-         - the bar itself tested support (intraday test & hold), or
-         - a prior bar dipped `close <= base_high` and this bar reclaims `close > base_high`, or
-         - a prior bar tested support with a weak lower-half close and this bar follows
-           through higher (`close > prev_close`).
-    """
-    out: dict[int, dict[str, Any]] = {}
-    pending: dict[str, Any] | None = None
-    rw = max(2, int(retest_window))
-    last = min(int(end_idx), len(closes) - 1)
-    for bar_idx in range(max(1, int(start_idx)), last + 1):
-        c_now = float(closes[bar_idx])
-        hi_now = float(highs[bar_idx])
-        lo_now = float(lows[bar_idx])
-        prev_c = float(closes[bar_idx - 1])
-        v_now = float(volumes[bar_idx])
-
-        if pending is not None:
-            b_idx = int(pending["b_idx"])
-            base_high = float(pending["base_high"])
-            base_mid = float(pending["base_mid"])
-            b_atr = float(pending["b_atr"])
-            b_close = float(pending["b_close"])
-            touch_zone = base_high + (0.25 * b_atr if b_atr > 0.0 else 0.0)
-            if (bar_idx - b_idx) > rw or (math.isfinite(c_now) and c_now < base_mid):
-                pending = None
-            else:
-                touched_support_now = math.isfinite(lo_now) and (
-                    lo_now <= base_high or (lo_now <= touch_zone and lo_now < b_close)
-                )
-                bullish_hold = _is_bullish_rejection(lo_now, hi_now, c_now)
-                above_level = math.isfinite(c_now) and c_now > base_high
-                confirmed = above_level and bullish_hold and (
-                    touched_support_now
-                    or (bool(pending["dipped"]) and math.isfinite(prev_c) and prev_c <= base_high)
-                    or (bool(pending["red_test"]) and math.isfinite(prev_c) and c_now > prev_c)
-                )
-                if math.isfinite(c_now) and c_now <= base_high:
-                    pending["dipped"] = True
-                if touched_support_now and not confirmed and above_level:
-                    pending["red_test"] = True
-                if confirmed:
-                    win_start = max(0, bar_idx - 19)
-                    if dv_cs is not None:
-                        dv20 = float(dv_cs[bar_idx + 1] - dv_cs[win_start]) / float(bar_idx + 1 - win_start)
-                    else:
-                        dv_slice = [
-                            float(closes[k]) * float(volumes[k])
-                            for k in range(win_start, bar_idx + 1)
-                        ]
-                        dv20 = sum(dv_slice) / float(len(dv_slice)) if dv_slice else 0.0
-                    if v_now > 0.0 and c_now >= min_price and dv20 >= min_dv:
-                        retest_setup = _build_retest_confirmation(
-                            bar_idx=bar_idx,
-                            pending=pending,
-                            lows=lows,
-                            closes=closes,
-                            volumes=volumes,
-                            highs=highs,
-                            atr_vals=atr_vals,
-                            atr_avg_vals=atr_avg_vals,
-                            sma_fast_vals=sma_fast_vals,
-                            sma_slow_vals=sma_slow_vals,
-                            r_cs=r_cs,
-                            r2_cs=r2_cs,
-                            upv_cs=upv_cs,
-                            dnv_cs=dnv_cs,
-                            lookback_window=lookback_window,
-                            mom_window=mom_window,
-                            base_window=base_window,
-                            require_positive_mom=require_positive_mom,
-                            min_stop_dist_pct=min_stop_dist_pct,
-                            max_stop_dist_pct=max_stop_dist_pct,
-                        )
-                        if retest_setup is not None:
-                            retest_setup["dollar_volume"] = dv20
-                            out[bar_idx] = retest_setup
-                    pending = None
-                    continue
-
-        if pending is None:
-            if not (math.isfinite(v_now) and v_now > 0.0 and math.isfinite(c_now) and c_now >= min_price):
-                continue
-            win_start = max(0, bar_idx - 19)
-            if dv_cs is not None:
-                dv20 = float(dv_cs[bar_idx + 1] - dv_cs[win_start]) / float(bar_idx + 1 - win_start)
-            else:
-                dv_slice = [
-                    float(closes[k]) * float(volumes[k])
-                    for k in range(win_start, bar_idx + 1)
-                ]
-                dv20 = sum(dv_slice) / float(len(dv_slice)) if dv_slice else 0.0
-            if dv20 < min_dv:
-                continue
-            b_setup = evaluate_reversal_setup(
-                bar_idx=bar_idx,
-                highs=highs,
-                lows=lows,
-                closes=closes,
-                volumes=volumes,
-                atr_vals=atr_vals,
-                atr_avg_vals=atr_avg_vals,
-                sma_fast_vals=sma_fast_vals,
-                sma_slow_vals=sma_slow_vals,
-                bbw_vals=bbw_vals,
-                r_cs=r_cs,
-                r2_cs=r2_cs,
-                upv_cs=upv_cs,
-                dnv_cs=dnv_cs,
-                below_cs=below_cs,
-                lookback_window=lookback_window,
-                mom_window=mom_window,
-                base_window=base_window,
-                bbw_median_window=bbw_median_window,
-                min_down_bars=min_down_bars,
-                min_drawdown_pct=min_drawdown_pct,
-                min_trough_age=min_trough_age,
-                require_positive_mom=require_positive_mom,
-                min_stop_dist_pct=min_stop_dist_pct,
-                max_stop_dist_pct=max_stop_dist_pct,
-            )
-            if b_setup is not None:
-                # Freeze exact unrounded base bounds and breakout ATR matching evaluate_reversal_setup
-                bw_start = bar_idx - int(base_window)
-                raw_bh = max(float(highs[k]) for k in range(bw_start, bar_idx) if math.isfinite(float(highs[k])))
-                raw_bl = min(float(lows[k]) for k in range(bw_start, bar_idx) if math.isfinite(float(lows[k])))
-                raw_atr = float(atr_vals[bar_idx]) if bar_idx < len(atr_vals) else 0.0
-                pending = {
-                    "b_idx": bar_idx,
-                    "b_date": day_i64_to_str(int(dates_d[bar_idx])),
-                    "base_high": raw_bh,
-                    "base_low": round(raw_bl, 2),
-                    "base_mid": 0.5 * (raw_bh + raw_bl),
-                    "b_atr": raw_atr if (math.isfinite(raw_atr) and raw_atr > 0.0) else 0.0,
-                    "b_close": float(b_setup["close"]),
-                    "dipped": False,
-                    "red_test": False,
-                    "setup": b_setup,
-                }
-    return out
-
-
 def _spy_regime_allows(bench_close: pd.Series | None, target_day_i64: int, cfg: Any) -> bool:
     if not bool(getattr(cfg, "use_spy_regime", False)):
         return True
@@ -1002,7 +656,7 @@ class ReversalBreakoutStrategy(BaseStrategy):
         sector_rs_pct: float | None,
     ) -> dict[str, Any]:
         bar_idx = int(setup["bar_idx"])
-        cand: dict[str, Any] = {
+        return {
             "date": pd.Timestamp(day_i64_to_str(int(dates_d[bar_idx]))),
             "close": float(setup["close"]),
             "volume": float(setup["volume"]),
@@ -1039,11 +693,6 @@ class ReversalBreakoutStrategy(BaseStrategy):
             "stop_distance_pct": float(setup["stop_distance_pct"]),
             "vol_ratio": float(setup["vol_ratio"]),
         }
-        if "breakout_date" in setup:
-            cand["breakout_date"] = str(setup["breakout_date"])
-        if "retest_bars" in setup:
-            cand["retest_bars"] = int(setup["retest_bars"])
-        return cand
 
     def precompute_history(
         self,
@@ -1102,13 +751,17 @@ class ReversalBreakoutStrategy(BaseStrategy):
 
         min_px = self.min_price(cfg)
         start_idx = max(min_bars - 1, lookback_w, mom_w, base_w, bbw_med_w)
-        entry_mode = str(getattr(cfg, "entry_mode", "breakout") or "breakout").strip().lower()
 
-        if entry_mode == "retest":
-            breakouts = scan_retest_setups(
-                start_idx=start_idx,
-                end_idx=len(closes) - 1,
-                dates_d=dates_d,
+        breakouts: dict[int, dict[str, Any]] = {}
+        for bar_idx in range(start_idx, len(closes)):
+            if float(vols[bar_idx]) <= 0.0 or float(closes[bar_idx]) < min_px:
+                continue
+            win_start = max(0, bar_idx - 19)
+            dv20 = float(dv_cs[bar_idx + 1] - dv_cs[win_start]) / float(bar_idx + 1 - win_start)
+            if dv20 < min_dv:
+                continue
+            setup = evaluate_reversal_setup(
+                bar_idx=bar_idx,
                 highs=highs,
                 lows=lows,
                 closes=closes,
@@ -1123,10 +776,6 @@ class ReversalBreakoutStrategy(BaseStrategy):
                 upv_cs=upv_cs,
                 dnv_cs=dnv_cs,
                 below_cs=below_cs,
-                dv_cs=dv_cs,
-                min_price=min_px,
-                min_dv=min_dv,
-                retest_window=int(getattr(cfg, "retest_window", 15)),
                 lookback_window=lookback_w,
                 mom_window=mom_w,
                 base_window=base_w,
@@ -1138,45 +787,9 @@ class ReversalBreakoutStrategy(BaseStrategy):
                 min_stop_dist_pct=float(getattr(cfg, "min_stop_dist_pct", 0.01)),
                 max_stop_dist_pct=float(getattr(cfg, "max_stop_dist_pct", 0.45)),
             )
-        else:
-            breakouts = {}
-            for bar_idx in range(start_idx, len(closes)):
-                if float(vols[bar_idx]) <= 0.0 or float(closes[bar_idx]) < min_px:
-                    continue
-                win_start = max(0, bar_idx - 19)
-                dv20 = float(dv_cs[bar_idx + 1] - dv_cs[win_start]) / float(bar_idx + 1 - win_start)
-                if dv20 < min_dv:
-                    continue
-                setup = evaluate_reversal_setup(
-                    bar_idx=bar_idx,
-                    highs=highs,
-                    lows=lows,
-                    closes=closes,
-                    volumes=vols,
-                    atr_vals=atr_vals,
-                    atr_avg_vals=atr_avg_vals,
-                    sma_fast_vals=sma_fast_vals,
-                    sma_slow_vals=sma_slow_vals,
-                    bbw_vals=bbw_vals,
-                    r_cs=r_cs,
-                    r2_cs=r2_cs,
-                    upv_cs=upv_cs,
-                    dnv_cs=dnv_cs,
-                    below_cs=below_cs,
-                    lookback_window=lookback_w,
-                    mom_window=mom_w,
-                    base_window=base_w,
-                    bbw_median_window=bbw_med_w,
-                    min_down_bars=int(getattr(cfg, "min_down_bars", 40)),
-                    min_drawdown_pct=float(getattr(cfg, "min_drawdown_pct", 0.20)),
-                    min_trough_age=int(getattr(cfg, "min_trough_age", 30)),
-                    require_positive_mom=bool(getattr(cfg, "require_positive_mom", True)),
-                    min_stop_dist_pct=float(getattr(cfg, "min_stop_dist_pct", 0.01)),
-                    max_stop_dist_pct=float(getattr(cfg, "max_stop_dist_pct", 0.45)),
-                )
-                if setup is not None:
-                    setup["dollar_volume"] = dv20
-                    breakouts[bar_idx] = setup
+            if setup is not None:
+                setup["dollar_volume"] = dv20
+                breakouts[bar_idx] = setup
 
         out: dict[str, Any] = {
             "work": work,
@@ -1266,75 +879,33 @@ class ReversalBreakoutStrategy(BaseStrategy):
         r_cs, r2_cs, upv_cs, dnv_cs, below_cs = _build_prefix_arrays(
             closes, vols, sma_fast_vals, sma_slow_vals
         )
-        entry_mode = str(getattr(cfg, "entry_mode", "breakout") or "breakout").strip().lower()
-        if entry_mode == "retest":
-            retest_w = max(2, int(getattr(cfg, "retest_window", 15)))
-            lookback_w = int(getattr(cfg, "lookback_window", 252))
-            mom_w = int(getattr(cfg, "mom_window", 126))
-            bbw_med_w = int(getattr(cfg, "bbw_median_window", 126))
-            min_start = max(self.min_history_bars(cfg) - 1, lookback_w, mom_w, base_w, bbw_med_w)
-            scan_start = max(min_start, bar_idx - 2 * retest_w)
-            found = scan_retest_setups(
-                start_idx=scan_start,
-                end_idx=bar_idx,
-                dates_d=dates_d,
-                highs=highs,
-                lows=lows,
-                closes=closes,
-                volumes=vols,
-                atr_vals=atr_vals,
-                atr_avg_vals=atr_avg_vals,
-                sma_fast_vals=sma_fast_vals,
-                sma_slow_vals=sma_slow_vals,
-                bbw_vals=bbw_vals,
-                r_cs=r_cs,
-                r2_cs=r2_cs,
-                upv_cs=upv_cs,
-                dnv_cs=dnv_cs,
-                below_cs=below_cs,
-                min_price=self.min_price(cfg),
-                min_dv=self.min_dollar_vol(cfg) * self.liquidity_scale(cfg),
-                retest_window=retest_w,
-                lookback_window=lookback_w,
-                mom_window=mom_w,
-                base_window=base_w,
-                bbw_median_window=bbw_med_w,
-                min_down_bars=int(getattr(cfg, "min_down_bars", 40)),
-                min_drawdown_pct=float(getattr(cfg, "min_drawdown_pct", 0.20)),
-                min_trough_age=int(getattr(cfg, "min_trough_age", 30)),
-                require_positive_mom=bool(getattr(cfg, "require_positive_mom", True)),
-                min_stop_dist_pct=float(getattr(cfg, "min_stop_dist_pct", 0.01)),
-                max_stop_dist_pct=float(getattr(cfg, "max_stop_dist_pct", 0.45)),
-            )
-            setup = found.get(bar_idx)
-        else:
-            setup = evaluate_reversal_setup(
-                bar_idx=bar_idx,
-                highs=highs,
-                lows=lows,
-                closes=closes,
-                volumes=vols,
-                atr_vals=atr_vals,
-                atr_avg_vals=atr_avg_vals,
-                sma_fast_vals=sma_fast_vals,
-                sma_slow_vals=sma_slow_vals,
-                bbw_vals=bbw_vals,
-                r_cs=r_cs,
-                r2_cs=r2_cs,
-                upv_cs=upv_cs,
-                dnv_cs=dnv_cs,
-                below_cs=below_cs,
-                lookback_window=int(getattr(cfg, "lookback_window", 252)),
-                mom_window=int(getattr(cfg, "mom_window", 126)),
-                base_window=base_w,
-                bbw_median_window=int(getattr(cfg, "bbw_median_window", 126)),
-                min_down_bars=int(getattr(cfg, "min_down_bars", 40)),
-                min_drawdown_pct=float(getattr(cfg, "min_drawdown_pct", 0.20)),
-                min_trough_age=int(getattr(cfg, "min_trough_age", 30)),
-                require_positive_mom=bool(getattr(cfg, "require_positive_mom", True)),
-                min_stop_dist_pct=float(getattr(cfg, "min_stop_dist_pct", 0.01)),
-                max_stop_dist_pct=float(getattr(cfg, "max_stop_dist_pct", 0.45)),
-            )
+        setup = evaluate_reversal_setup(
+            bar_idx=bar_idx,
+            highs=highs,
+            lows=lows,
+            closes=closes,
+            volumes=vols,
+            atr_vals=atr_vals,
+            atr_avg_vals=atr_avg_vals,
+            sma_fast_vals=sma_fast_vals,
+            sma_slow_vals=sma_slow_vals,
+            bbw_vals=bbw_vals,
+            r_cs=r_cs,
+            r2_cs=r2_cs,
+            upv_cs=upv_cs,
+            dnv_cs=dnv_cs,
+            below_cs=below_cs,
+            lookback_window=int(getattr(cfg, "lookback_window", 252)),
+            mom_window=int(getattr(cfg, "mom_window", 126)),
+            base_window=base_w,
+            bbw_median_window=int(getattr(cfg, "bbw_median_window", 126)),
+            min_down_bars=int(getattr(cfg, "min_down_bars", 40)),
+            min_drawdown_pct=float(getattr(cfg, "min_drawdown_pct", 0.20)),
+            min_trough_age=int(getattr(cfg, "min_trough_age", 30)),
+            require_positive_mom=bool(getattr(cfg, "require_positive_mom", True)),
+            min_stop_dist_pct=float(getattr(cfg, "min_stop_dist_pct", 0.01)),
+            max_stop_dist_pct=float(getattr(cfg, "max_stop_dist_pct", 0.45)),
+        )
         if setup is None:
             return {"date": None}
 
@@ -1363,10 +934,6 @@ class ReversalBreakoutStrategy(BaseStrategy):
             "atr14": round(float(cand.get("atr14", 0.0)), 4),
             "stop_distance_pct": round(float(cand.get("stop_distance_pct", 0.0)), 2),
         })
-        if "breakout_date" in cand:
-            fields["breakout_date"] = str(cand["breakout_date"])
-        if "retest_bars" in cand:
-            fields["retest_bars"] = int(cand["retest_bars"])
         return fields
 
     def update_trailing_stop(

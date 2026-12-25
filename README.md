@@ -25,7 +25,7 @@ This project contains **two completely decoupled components** that communicate *
 └────────────────────────────────────────────────────────────────┘
 ```
 
-- Currently registered strategies: **`reversal_breakout` (Daily `1D`, default)** — Strictly causal **Downtrend → No-New-Lows Squeeze Base → Breakout** (`>=40` death-cross bars & `>=20%` peak-to-trough decline, trough age `>=30b`, `BBW20 <= 126d median` & `ATR14 < ATR252`, fresh close above 20-day base high and `SMA200` with positive 6M recovery drift `ret_126 > 0`), ranked by **`ret_126 × near_52w`**, concentrated top-10 sizing (`2%` risk / `10%` slot cap, same `20%` total risk heat), `+3.0R` breakeven lock + `4.0× ATR14` causal ZigZag trailing stop + `90`-bar dead-money time stop, optional `SPY > SMA200` filter (off by default), optional `RB_ENTRY_MODE=retest` (`RB_RETEST_WINDOW=15`) A/B toggle (default `breakout`), and `QQQ` cash sweep.
+- Currently registered strategies: **`reversal_breakout` (Daily `1D`, default)** — Strictly causal **Downtrend → No-New-Lows Squeeze Base → Breakout** (`>=40` death-cross bars & `>=20%` peak-to-trough decline, trough age `>=30b`, `BBW20 <= 126d median` & `ATR14 < ATR252`, fresh close above 20-day base high and `SMA200` with positive 6M recovery drift `ret_126 > 0`), ranked by **`ret_126 × near_52w`**, concentrated top-10 sizing (`2%` risk / `10%` slot cap, same `20%` total risk heat), `+3.0R` breakeven lock + `4.0× ATR14` causal ZigZag trailing stop + `90`-bar dead-money time stop, optional `SPY > SMA200` filter (off by default), and `QQQ` cash sweep.
 - The local React dashboard persists imported account snapshots in browser `localStorage` (`breakout_ledger_accounts_v2`) and starts empty until JSON account files are imported.
 
 ---
