@@ -27,6 +27,18 @@ on:
         type: boolean
         required: false
         default: false
+      entry_mode:
+        description: 'reversal_breakout entry mode (breakout default, or retest for A/B testing)'
+        type: choice
+        options:
+          - breakout
+          - retest
+        required: false
+        default: breakout
+      retest_window:
+        description: 'Optional retest window in trading bars (only used when entry_mode=retest; default 15)'
+        required: false
+        default: ''
 
 permissions:
   contents: write
@@ -52,9 +64,20 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r bot/requirements.txt
 
+      - name: Restore historical market & universe cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/breakout_ledger_cache
+          key: breakout-ledger-data-v1-${{ github.event.inputs.sim_start || 'live' }}-${{ github.event.inputs.sim_end || 'live' }}-${{ github.run_id }}
+          restore-keys: |
+            breakout-ledger-data-v1-${{ github.event.inputs.sim_start || 'live' }}-${{ github.event.inputs.sim_end || 'live' }}-
+            breakout-ledger-data-v1-
+
       - name: Run strategies on their respective timeframes (separate accounts)
         env:
           CASH_SWEEP_TICKER: QQQ
+          BOT_STRICT_DOWNLOADS: '1'
+          YF_MAX_WORKERS: '5'
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
@@ -62,6 +85,8 @@ jobs:
           AS_OF_DATE: ${{ github.event.inputs.as_of_date }}
           SIM_START: ${{ github.event.inputs.sim_start }}
           SIM_END: ${{ github.event.inputs.sim_end }}
+          RB_ENTRY_MODE: ${{ github.event.inputs.entry_mode || 'breakout' }}
+          RB_RETEST_WINDOW: ${{ github.event.inputs.retest_window || '' }}
         run: |
           args=()
           if [ -n "${BOT_STRATEGY}" ]; then
@@ -78,7 +103,7 @@ jobs:
           python bot/portfolio_bot.py "${args[@]}"
 
       - name: Upload test output artifacts
-        if: github.event.inputs.as_of_date != '' || github.event.inputs.sim_start != ''
+        if: "${{ !cancelled() }}"
         uses: actions/upload-artifact@v4
         with:
           name: strategy-test-portfolio-states

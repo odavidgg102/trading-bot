@@ -75,12 +75,12 @@ class BaseStrategyConfig:
     min_price: float = 5.0
     use_adjusted_data: bool = False
     history_calendar_days: int = 3000
-    yf_max_workers: int = 10
-    yf_retries: int = 3
+    yf_max_workers: int = 5
+    yf_retries: int = 4
     yf_backoff_seconds: float = 8.0
     yf_batch_size: int = 500
     eval_max_workers: int = 8
-    request_sleep: float = 0.05
+    request_sleep: float = 0.15
     finviz_min_avg_vol: str = "Over 500K"
     finviz_min_price: str = "Over $5"
     finviz_min_market_cap: str = ""
@@ -132,6 +132,11 @@ class BaseStrategyConfig:
             max_tickers=int(mt) if mt else None,
             min_dollar_vol=float(os.environ.get("MIN_DOLLAR_VOL", 3_000_000)),
             min_price=float(os.environ.get("MIN_PRICE", 5.0)),
+            yf_max_workers=max(1, int(os.environ.get("YF_MAX_WORKERS", 5))),
+            yf_retries=max(1, int(os.environ.get("YF_RETRIES", 4))),
+            yf_backoff_seconds=max(1.0, float(os.environ.get("YF_BACKOFF_SECONDS", 8.0))),
+            yf_batch_size=max(1, int(os.environ.get("YF_BATCH_SIZE", 500))),
+            request_sleep=max(0.0, float(os.environ.get("REQUEST_SLEEP", 0.15))),
             finviz_min_avg_vol=os.environ.get("FINVIZ_MIN_AVG_VOL", "Over 500K"),
             finviz_min_price=os.environ.get("FINVIZ_MIN_PRICE", "Over $5"),
             finviz_min_market_cap=os.environ.get("FINVIZ_MIN_MARKET_CAP", ""),

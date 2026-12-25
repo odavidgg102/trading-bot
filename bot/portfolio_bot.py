@@ -1577,10 +1577,10 @@ def step_portfolio_session(
                         res["ticker"] = tk
                         candidates.append(res)
             else:
-                scan_list = (
-                    list(precomputed_universe.keys())
+                scan_list = sorted(
+                    precomputed_universe.keys()
                     if has_unindexed_breakouts
-                    else (breakout_tickers if breakout_tickers is not None else list(precomputed_universe.keys()))
+                    else (breakout_tickers if breakout_tickers is not None else precomputed_universe.keys())
                 )
                 for tk in scan_list:
                     if tk in held_tickers and not due_rank_tickers:
@@ -1729,6 +1729,8 @@ def step_portfolio_session(
                             f"| {rate_scan:.0f} sym/s | {elapsed_scan:.1f}s (~{eta_scan:.0f}s left)",
                         )
 
+        # Normalize by ticker first so even custom strategies without tiebreakers stay deterministic
+        candidates.sort(key=lambda c: str(c.get("ticker", "")))
         # Deterministic strategy sort (best candidate first; supports cross-sectional ranking)
         candidates = strategy.rank_candidates(candidates)
 
@@ -2352,7 +2354,7 @@ def run_historical_simulation(
         etf_raw["SPY"] = spy_raw
     finalized_etfs: dict[str, tuple[np.ndarray, np.ndarray]] = {}
     finalized_ref_bars: dict[str, pd.DataFrame] = {}
-    for etf, df in etf_raw.items():
+    for etf, df in sorted(etf_raw.items()):
         if df is None or df.empty:
             continue
         bars = finalize_bars(df, cfg, is_backtest=True)
@@ -2388,7 +2390,7 @@ def run_historical_simulation(
     has_unindexed_breakouts = False
     total_breakout_events = 0
 
-    raw_items = list(raw_data.items())
+    raw_items = sorted(raw_data.items())
     total_raw = len(raw_items)
     pre_step = max(250, min(1000, total_raw // 8)) if total_raw > 250 else max(1, total_raw)
     done_pre = 0
@@ -2423,6 +2425,10 @@ def run_historical_simulation(
                     f"| {rate_pre:.0f} sym/s | {elapsed_pre:.1f}s (~{eta_pre:.0f}s left)",
                 )
     breakout_tickers.sort()
+    precomputed_universe = {k: precomputed_universe[k] for k in sorted(precomputed_universe)}
+    finalized_data = {k: finalized_data[k] for k in sorted(finalized_data)}
+    for d_i64 in breakouts_by_day:
+        breakouts_by_day[d_i64].sort()
     raw_data.clear()
     _log(
         "sim",

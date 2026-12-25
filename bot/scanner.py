@@ -25,6 +25,7 @@ import io
 import logging
 import os
 import pickle
+import random
 import re
 import subprocess
 import tempfile
@@ -220,11 +221,60 @@ def sanitize_and_validate(tickers: list[str], official: set[str]) -> list[str]:
     return final
 
 
+def _sp500_cache_dir() -> str:
+    d = os.path.join(tempfile.gettempdir(), "breakout_ledger_cache", "sp500_v1")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
 def load_historical_sp500_table() -> pd.DataFrame:
+    use_disk_cache = "PYTEST_CURRENT_TEST" not in os.environ and os.environ.get("BOT_DISABLE_CACHE", "").strip() != "1"
+    cache_path = os.path.join(_sp500_cache_dir(), "sp500_components.csv") if use_disk_cache else ""
+    if use_disk_cache and cache_path and os.path.exists(cache_path):
+        try:
+            age_s = time.time() - os.path.getmtime(cache_path)
+            if age_s < 12.0 * 3600.0:
+                with open(cache_path, "r", encoding="utf-8") as fh:
+                    cached_text = fh.read()
+                if cached_text.strip():
+                    df_cached = pd.read_csv(io.StringIO(cached_text))
+                    df_cached["date"] = to_naive_market_series(df_cached["date"])
+                    return df_cached.dropna(subset=["date"]).sort_values("date").reset_index(drop=True)
+        except Exception:
+            pass
+
     _log("universe", "Loading historical S&P 500 constituent timeline...")
-    resp = requests.get(HISTORICAL_SP500_URL, timeout=30)
-    resp.raise_for_status()
-    df = pd.read_csv(io.StringIO(resp.text))
+    last_exc: Exception | None = None
+    csv_text = ""
+    for attempt in range(1, 5):
+        try:
+            resp = requests.get(HISTORICAL_SP500_URL, timeout=30)
+            status = int(getattr(resp, "status_code", 200))
+            if status in _GH_TRANSIENT_STATUSES and attempt < 4:
+                time.sleep(_github_retry_delay(attempt, resp))
+                continue
+            resp.raise_for_status()
+            csv_text = resp.text
+            break
+        except requests.RequestException as exc:
+            last_exc = exc
+            if attempt >= 4:
+                raise
+            time.sleep(_github_retry_delay(attempt, getattr(exc, "response", None)))
+    if not csv_text.strip():
+        raise RuntimeError(
+            f"STRICT HISTORICAL S&P 500 FAILURE: Empty response from {HISTORICAL_SP500_URL}"
+            + (f" ({last_exc})" if last_exc else "")
+        )
+    if use_disk_cache and cache_path:
+        try:
+            tmp_path = f"{cache_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+            with open(tmp_path, "w", encoding="utf-8") as fh:
+                fh.write(csv_text)
+            os.replace(tmp_path, cache_path)
+        except Exception:
+            pass
+    df = pd.read_csv(io.StringIO(csv_text))
     df["date"] = to_naive_market_series(df["date"])
     return df.dropna(subset=["date"]).sort_values("date").reset_index(drop=True)
 
@@ -250,7 +300,8 @@ def _load_reference_sector_map(ref_date: pd.Timestamp) -> dict[str, str]:
         sha, _ = _find_github_commit_for_date(eff_date)
         _, sec_map = _fetch_github_exchange_snapshot(sha, eff_date)
         return dict(sec_map)
-    except Exception:
+    except Exception as exc:
+        _log("universe", f"WARNING: Reference sector map lookup failed ({type(exc).__name__}: {exc}).")
         return {}
 
 
@@ -378,6 +429,8 @@ def _fetch_alphavantage_lifecycle(api_key: str) -> list[tuple[str, pd.Timestamp 
 
 
 _GH_GIT_LOCK = threading.Lock()
+_RAW_GH_SEM = threading.Semaphore(3)
+_GH_TRANSIENT_STATUSES = frozenset({429, 500, 502, 503, 504})
 
 
 def _github_cache_dir() -> str:
@@ -403,14 +456,36 @@ def _github_headers(url: str = "") -> dict[str, str]:
     return headers
 
 
+def _github_retry_delay(attempt: int, resp: Any = None) -> float:
+    if resp is not None:
+        hdrs = getattr(resp, "headers", {}) or {}
+        ra = str(hdrs.get("Retry-After", "")).strip()
+        if ra:
+            try:
+                return min(30.0, max(0.5, float(ra)))
+            except ValueError:
+                pass
+    base = min(15.0, 1.0 * (2 ** (attempt - 1)))
+    return base + random.uniform(0.0, 0.5)
+
+
 def _github_get_json(url: str, params: dict[str, Any] | None = None, timeout: int = 30) -> Any:
     last_exc: Exception | None = None
-    for attempt in range(1, 4):
+    max_attempts = 6
+    is_raw = "raw.githubusercontent.com" in str(url)
+    for attempt in range(1, max_attempts + 1):
         try:
-            try:
-                resp = requests.get(url, params=params, headers=_github_headers(url), timeout=timeout)
-            except TypeError:
-                resp = requests.get(url, params=params, timeout=timeout)
+            if is_raw:
+                with _RAW_GH_SEM:
+                    try:
+                        resp = requests.get(url, params=params, headers=_github_headers(url), timeout=timeout)
+                    except TypeError:
+                        resp = requests.get(url, params=params, timeout=timeout)
+            else:
+                try:
+                    resp = requests.get(url, params=params, headers=_github_headers(url), timeout=timeout)
+                except TypeError:
+                    resp = requests.get(url, params=params, timeout=timeout)
             status = int(getattr(resp, "status_code", 200))
             if status == 403:
                 hdrs = getattr(resp, "headers", {}) or {}
@@ -418,16 +493,23 @@ def _github_get_json(url: str, params: dict[str, Any] | None = None, timeout: in
                 txt = str(getattr(resp, "text", "") or "").lower()
                 if rem == "0" or "rate limit" in txt:
                     resp.raise_for_status()
-            if status in {429, 500, 502, 503, 504} and attempt < 3:
-                time.sleep(1.0 * attempt)
+            if status in _GH_TRANSIENT_STATUSES and attempt < max_attempts:
+                time.sleep(_github_retry_delay(attempt, resp))
                 continue
             resp.raise_for_status()
             return resp.json()
         except requests.RequestException as exc:
             last_exc = exc
-            if _is_github_rate_limit_error(exc) or attempt >= 3:
+            resp_obj = getattr(exc, "response", None)
+            resp_status = getattr(resp_obj, "status_code", None)
+            is_non_transient_4xx = (
+                resp_status is not None
+                and 400 <= int(resp_status) < 500
+                and int(resp_status) != 429
+            )
+            if _is_github_rate_limit_error(exc) or is_non_transient_4xx or attempt >= max_attempts:
                 raise
-            time.sleep(1.0 * attempt)
+            time.sleep(_github_retry_delay(attempt, resp_obj))
     assert last_exc is not None
     raise last_exc
 
@@ -602,13 +684,21 @@ def _parse_finra_regsho_text(raw_text: str) -> list[str]:
     return sorted(out)
 
 
+def _finra_cache_dir() -> str:
+    d = os.path.join(tempfile.gettempdir(), "breakout_ledger_cache", "finra_regsho_v1")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
 def _fetch_finra_regsho_stocks(as_of_day: pd.Timestamp) -> tuple[list[str], pd.Timestamp]:
     """
     Fetch point-in-time US equities traded on or immediately before `as_of_day`
     directly from FINRA's official daily Reg SHO CDN (no API key, no Wayback):
       - >= 2018-08-01: Consolidated NMS (`CNMSshvolYYYYMMDD.txt`)
       - 2009-08-03 .. 2018-07-31: FINRA/Nasdaq + FINRA/NYSE TRFs (`FNSQshvol` + `FNYXshvol`)
-    Steps backward up to 10 calendar days to resolve weekends and market holidays.
+    Steps backward up to 10 calendar days ONLY on genuine holiday/weekend 403/404 misses.
+    Fails loudly on transient errors or partial TRF downloads so pre-2018 runs never
+    silently drop half the market.
     """
     target = to_naive_market_ts(as_of_day)
     if target < FINRA_MIN_DATE:
@@ -616,6 +706,26 @@ def _fetch_finra_regsho_stocks(as_of_day: pd.Timestamp) -> tuple[list[str], pd.T
             f"STRICT HISTORICAL UNIVERSE FAILURE: FINRA point-in-time archive starts on "
             f"{FINRA_MIN_DATE.date()} (requested {target.date()})."
         )
+
+    use_disk_cache = (
+        "PYTEST_CURRENT_TEST" not in os.environ
+        and os.environ.get("BOT_DISABLE_CACHE", "").strip() != "1"
+        and target <= (current_market_day() - pd.Timedelta(days=2))
+    )
+    cache_path = os.path.join(_finra_cache_dir(), f"finra_{target.strftime('%Y%m%d')}.pkl") if use_disk_cache else ""
+    if use_disk_cache and cache_path and os.path.exists(cache_path):
+        try:
+            with open(cache_path, "rb") as fh:
+                cached = pickle.load(fh)
+            if (
+                isinstance(cached, tuple)
+                and len(cached) == 2
+                and isinstance(cached[0], list)
+                and cached[0]
+            ):
+                return cached[0], to_naive_market_ts(cached[1])
+        except Exception:
+            pass
 
     headers = {"User-Agent": "BreakoutLedgerBot/1.0"}
     for offset in range(10):
@@ -625,31 +735,74 @@ def _fetch_finra_regsho_stocks(as_of_day: pd.Timestamp) -> tuple[list[str], pd.T
         ymd = probe.strftime("%Y%m%d")
         prefixes = ["CNMSshvol"] if probe >= FINRA_CNMS_START_DATE else ["FNSQshvol", "FNYXshvol"]
         combined: set[str] = set()
-        got_file = False
+        present_prefixes: list[str] = []
+        missing_prefixes: list[str] = []
+        transient_errors: list[str] = []
         for pref in prefixes:
             url = f"{FINRA_REGSHO_BASE}/{pref}{ymd}.txt"
-            for attempt in range(1, 3):
+            pref_resolved = False
+            last_err = ""
+            for attempt in range(1, 5):
                 try:
                     try:
                         resp = requests.get(url, headers=headers, timeout=25)
                     except TypeError:
                         resp = requests.get(url, timeout=25)
                     status = int(getattr(resp, "status_code", 200))
-                    if status in {429, 500, 502, 503, 504} and attempt < 2:
-                        time.sleep(0.8)
+                    if status in _GH_TRANSIENT_STATUSES:
+                        last_err = f"{pref}{ymd}: HTTP {status}"
+                        if attempt < 4:
+                            time.sleep(min(10.0, 0.8 * (2 ** (attempt - 1))))
+                            continue
+                        break
+                    if status in {403, 404}:
+                        missing_prefixes.append(pref)
+                        pref_resolved = True
+                        break
+                    text = getattr(resp, "text", "")
+                    if status == 200 and text.startswith("Date|Symbol"):
+                        combined.update(_parse_finra_regsho_text(text))
+                        present_prefixes.append(pref)
+                        pref_resolved = True
+                        break
+                    last_err = f"{pref}{ymd}: HTTP {status} (unexpected payload)"
+                    if attempt < 4:
+                        time.sleep(min(10.0, 0.8 * (2 ** (attempt - 1))))
                         continue
-                    if status == 200 and getattr(resp, "text", "").startswith("Date|Symbol"):
-                        combined.update(_parse_finra_regsho_text(resp.text))
-                        got_file = True
                     break
-                except requests.RequestException:
-                    if attempt < 2:
-                        time.sleep(0.8)
-                    continue
-        if got_file and combined:
+                except requests.RequestException as exc:
+                    last_err = f"{pref}{ymd}: {type(exc).__name__}: {exc}"
+                    if attempt < 4:
+                        time.sleep(min(10.0, 0.8 * (2 ** (attempt - 1))))
+                        continue
+                    break
+            if not pref_resolved:
+                transient_errors.append(last_err or f"{pref}{ymd}: unresolved error")
+
+        # Never silently step back over a trading day or keep half of a dual-TRF day
+        if transient_errors:
+            raise RuntimeError(
+                f"STRICT HISTORICAL UNIVERSE FAILURE: Transient FINRA error(s) for {probe.date()} "
+                f"({'; '.join(transient_errors)})."
+            )
+        if present_prefixes and missing_prefixes:
+            raise RuntimeError(
+                f"STRICT HISTORICAL UNIVERSE FAILURE: Incomplete FINRA dual-TRF snapshot for {probe.date()} "
+                f"(present={present_prefixes}, missing={missing_prefixes})."
+            )
+        if present_prefixes and combined:
+            result_list = sorted(combined)
             if offset > 0:
-                _log("universe", f"FINRA Reg SHO resolved holiday/weekend {target.date()} -> {probe.date()} ({len(combined)} equities).")
-            return sorted(combined), probe
+                _log("universe", f"FINRA Reg SHO resolved holiday/weekend {target.date()} -> {probe.date()} ({len(result_list)} equities).")
+            if use_disk_cache and cache_path:
+                try:
+                    tmp_path = f"{cache_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+                    with open(tmp_path, "wb") as fh:
+                        pickle.dump((result_list, probe), fh, protocol=pickle.HIGHEST_PROTOCOL)
+                    os.replace(tmp_path, cache_path)
+                except Exception:
+                    pass
+            return result_list, probe
 
     raise RuntimeError(
         f"STRICT HISTORICAL UNIVERSE FAILURE: Could not locate FINRA Reg SHO daily file "
@@ -717,11 +870,14 @@ def _fetch_github_window_commits(start_ts: pd.Timestamp, end_ts: pd.Timestamp) -
                             monthly_commits[ym] = (cdt, sha)
                     if monthly_commits:
                         break
+                    raise RuntimeError(
+                        f"Zero-quota git metadata returned 0 commits for {start_ts.date()} .. {end_ts.date()}."
+                    )
                 except Exception as git_exc:
-                    _log("universe", f"Zero-quota git metadata fallback failed: {type(git_exc).__name__}: {git_exc}")
-                if monthly_commits:
-                    _log("universe", f"Keeping {len(monthly_commits)} partial monthly GitHub commits collected before rate limit.")
-                    break
+                    raise RuntimeError(
+                        f"STRICT HISTORICAL UNIVERSE FAILURE: GitHub REST API rate-limited on page {page} "
+                        f"and zero-quota git metadata fallback failed ({type(git_exc).__name__}: {git_exc})."
+                    ) from git_exc
             raise
         if not isinstance(commits, list) or not commits:
             break
@@ -778,12 +934,13 @@ def get_historical_us_universe(as_of_day: pd.Timestamp) -> tuple[list[str], dict
                 f"{len(gh_stocks)} US stocks",
             )
         except Exception as exc:
-            if not _is_github_rate_limit_error(exc):
+            allow_finra_fb = os.environ.get("ALLOW_FINRA_FALLBACK", "0").strip().lower() in {"1", "true", "yes", "on"}
+            if not _is_github_rate_limit_error(exc) or not allow_finra_fb:
                 raise
             _log(
                 "universe",
                 f"GitHub {US_STOCK_SYMBOLS_REPO} unavailable due to rate limit ({exc}); "
-                f"using official FINRA Reg SHO point-in-time archive for {target.date()}...",
+                f"ALLOW_FINRA_FALLBACK=1 -> using official FINRA Reg SHO archive for {target.date()}...",
             )
             finra_stocks, finra_dt = _fetch_finra_regsho_stocks(target)
             all_us.update(finra_stocks)
@@ -801,14 +958,11 @@ def get_historical_us_universe(as_of_day: pd.Timestamp) -> tuple[list[str], dict
             f"{len(finra_stocks)} US equities",
         )
 
-    try:
-        table = load_historical_sp500_table()
-        snap_dt, sp500_tickers = sp500_members_on_date(table, target)
-        if sp500_tickers:
-            all_us.update(sp500_tickers)
-            _log("universe", f"Historical S&P 500 union ({snap_dt.date()}) -> {len(sp500_tickers)} tickers")
-    except Exception as exc:
-        _log("universe", f"Historical S&P 500 supplement warning (non-fatal): {type(exc).__name__}: {exc}")
+    table = load_historical_sp500_table()
+    snap_dt, sp500_tickers = sp500_members_on_date(table, target)
+    if sp500_tickers:
+        all_us.update(sp500_tickers)
+        _log("universe", f"Historical S&P 500 union ({snap_dt.date()}) -> {len(sp500_tickers)} tickers")
 
     if not all_us:
         raise RuntimeError(
@@ -841,11 +995,7 @@ def get_historical_window_snapshots_with_sectors(
             checkpoints.append(probe)
             probe = (probe + pd.offsets.MonthBegin(1)).normalize()
 
-        sp500_table = None
-        try:
-            sp500_table = load_historical_sp500_table()
-        except Exception as exc:
-            _log("universe", f"Historical S&P 500 supplement warning (non-fatal): {type(exc).__name__}: {exc}")
+        sp500_table = load_historical_sp500_table()
 
         snapshots: list[tuple[pd.Timestamp, set[str]]] = []
         union_stocks: set[str] = set()
@@ -871,11 +1021,7 @@ def get_historical_window_snapshots_with_sectors(
     union_stocks = set(base_stocks)
     sector_map: dict[str, str] = dict(base_sectors)
 
-    sp500_table = None
-    try:
-        sp500_table = load_historical_sp500_table()
-    except Exception as exc:
-        _log("universe", f"Historical S&P 500 supplement warning (non-fatal): {type(exc).__name__}: {exc}")
+    sp500_table = load_historical_sp500_table()
 
     # Pre-2021-01-30 monthly checkpoints via FINRA Reg SHO
     probe = (start_ts + pd.offsets.MonthBegin(1)).normalize()
@@ -902,12 +1048,13 @@ def get_historical_window_snapshots_with_sectors(
         try:
             monthly_commits = _fetch_github_window_commits(gh_start, end_ts)
         except Exception as exc:
-            if not _is_github_rate_limit_error(exc):
+            allow_finra_fb = os.environ.get("ALLOW_FINRA_FALLBACK", "0").strip().lower() in {"1", "true", "yes", "on"}
+            if not _is_github_rate_limit_error(exc) or not allow_finra_fb:
                 raise
             _log(
                 "universe",
                 f"GitHub {US_STOCK_SYMBOLS_REPO} window commits rate-limited ({exc}); "
-                f"falling back to official FINRA Reg SHO point-in-time monthly archives...",
+                f"ALLOW_FINRA_FALLBACK=1 -> falling back to official FINRA Reg SHO monthly archives...",
             )
 
         if monthly_commits is not None:
@@ -919,7 +1066,7 @@ def get_historical_window_snapshots_with_sectors(
                     s_i, sec_i = _fetch_github_exchange_snapshot(sha_i, cdt_i)
                     return cdt_i, sha_i, s_i, sec_i
 
-                with ThreadPoolExecutor(max_workers=8) as pool:
+                with ThreadPoolExecutor(max_workers=3) as pool:
                     fetched_snaps = list(pool.map(_load_one, monthly_commits))
             else:
                 for cdt, sha in monthly_commits:
@@ -1094,6 +1241,44 @@ def finalize_bars(sub: pd.DataFrame, cfg: ScannerConfig, is_backtest: bool) -> p
     return drop_unfinished_bar(sub, is_backtest=is_backtest)
 
 
+_TRANSIENT_YF_PATTERNS = (
+    "rate limit",
+    "too many requests",
+    "yfratelimiterror",
+    "429",
+    "timed out",
+    "timeout",
+    "connection",
+    "temporarily",
+    "502",
+    "503",
+    "504",
+    "jsondecodeerror",
+    "expecting value",
+    "invalid cookie",
+    "crumb",
+    "unauthorized",
+    "401",
+    "reset by peer",
+    "ssl",
+)
+
+
+def _is_transient_yf_message(msg: str) -> bool:
+    low = str(msg or "").lower()
+    return any(p in low for p in _TRANSIENT_YF_PATTERNS)
+
+
+def _is_definitive_unavailable_yf_message(msg: str) -> bool:
+    low = str(msg or "").lower()
+    return (
+        "possibly delisted" in low
+        or "no price data" in low
+        or "no timezone found" in low
+        or "symbol may be delisted" in low
+    )
+
+
 def _history_daily(symbol: str, start: str, end: str, auto_adjust: bool) -> pd.DataFrame:
     """Thread-safe daily OHLCV fetch using per-Ticker session state."""
     try:
@@ -1104,7 +1289,7 @@ def _history_daily(symbol: str, start: str, end: str, auto_adjust: bool) -> pd.D
             auto_adjust=auto_adjust,
             actions=True,
         )
-    except Exception:
+    except (AttributeError, TypeError, KeyError):
         return yf.download(
             symbol,
             interval="1d",
@@ -1139,14 +1324,30 @@ def fetch_single_symbol_daily(
     return data
 
 
+def _clear_yf_thread_errors() -> None:
+    errs = getattr(_YF_THREAD_LOCAL, "errors", None)
+    if errs is not None:
+        errs.clear()
+
+
+def _pop_yf_thread_errors() -> list[str]:
+    errs = getattr(_YF_THREAD_LOCAL, "errors", None)
+    if not errs:
+        return []
+    out = list(errs)
+    errs.clear()
+    return out
+
+
 def _download_one_daily_raw(
     ticker: str,
     start: str,
     end: str,
     cfg: ScannerConfig,
 ) -> tuple[str, pd.DataFrame | None, str | None]:
-    last_error = None
+    last_error: str | None = None
     for attempt in range(1, cfg.yf_retries + 1):
+        _clear_yf_thread_errors()
         try:
             data = _history_daily(
                 ticker,
@@ -1154,7 +1355,24 @@ def _download_one_daily_raw(
                 end=end,
                 auto_adjust=cfg.use_adjusted_data,
             )
+            captured = _pop_yf_thread_errors()
             if data is None or data.empty:
+                transient_logs = [m for m in captured if _is_transient_yf_message(m)]
+                if transient_logs:
+                    last_error = f"YFinanceLogError: {transient_logs[-1][:240]}"
+                    if attempt >= cfg.yf_retries:
+                        break
+                    rate_limited = any(
+                        k in transient_logs[-1].lower()
+                        for k in ("rate limit", "too many requests", "429", "yfratelimiterror")
+                    )
+                    base_sleep = (
+                        cfg.yf_backoff_seconds * (2 ** (attempt - 1))
+                        if rate_limited
+                        else max(1.0, cfg.yf_backoff_seconds / 2) * attempt
+                    )
+                    time.sleep(base_sleep + random.uniform(0.0, 0.75))
+                    continue
                 return ticker, None, None
             sub = _flatten_single_ticker_columns(data).dropna(how="all").reset_index()
             sub = sub.rename(columns={sub.columns[0]: "Date"})
@@ -1167,44 +1385,77 @@ def _download_one_daily_raw(
                 return ticker, None, None
             return ticker, sub, None
         except Exception as exc:
-            last_error = exc
-            msg = str(exc).lower()
-            if "possibly delisted" in msg or "no price data" in msg or "no timezone found" in msg:
+            _pop_yf_thread_errors()
+            msg = str(exc)
+            last_error = f"{type(exc).__name__}: {msg}"
+            if _is_definitive_unavailable_yf_message(msg) and not _is_transient_yf_message(msg):
                 return ticker, None, None
-            rate_limited = "rate limit" in msg or "too many requests" in msg or "429" in msg
-            transient = rate_limited or "timed out" in msg or "timeout" in msg or "connection" in msg
+            rate_limited = any(k in msg.lower() for k in ("rate limit", "too many requests", "429", "yfratelimiterror"))
+            transient = _is_transient_yf_message(msg)
             if not transient or attempt >= cfg.yf_retries:
                 break
             sleep_s = cfg.yf_backoff_seconds * (2 ** (attempt - 1)) if rate_limited else max(1.0, cfg.yf_backoff_seconds / 2) * attempt
-            time.sleep(sleep_s)
-    return ticker, None, f"{type(last_error).__name__}: {last_error}"
+            time.sleep(sleep_s + random.uniform(0.0, 0.75))
+    return ticker, None, last_error
 
 
+class _YfThreadErrorCapture(logging.Handler):
+    """Captures yfinance logger errors per worker thread without printing spam."""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if record.levelno < logging.ERROR:
+            return
+        try:
+            msg = self.format(record)
+        except Exception:
+            msg = str(record.getMessage())
+        errs = getattr(_YF_THREAD_LOCAL, "errors", None)
+        if errs is None:
+            errs = []
+            _YF_THREAD_LOCAL.errors = errs
+        if len(errs) < 20:
+            errs.append(msg)
+
+
+_YF_THREAD_LOCAL = threading.local()
+_YF_CAPTURE_HANDLER = _YfThreadErrorCapture()
 _YF_LOG_LOCK = threading.Lock()
 _YF_LOG_ACTIVE = 0
 _YF_LOG_PREV_LEVEL: int | None = None
+_YF_LOG_PREV_PROPAGATE: bool | None = None
 
 _BATCH_INFLIGHT_LOCK = threading.Lock()
 _BATCH_INFLIGHT: dict[str, dict[str, Any]] = {}
 
 
 def _enter_yf_quiet() -> None:
-    global _YF_LOG_ACTIVE, _YF_LOG_PREV_LEVEL
+    global _YF_LOG_ACTIVE, _YF_LOG_PREV_LEVEL, _YF_LOG_PREV_PROPAGATE
     with _YF_LOG_LOCK:
         yf_logger = logging.getLogger("yfinance")
         if _YF_LOG_ACTIVE == 0:
             _YF_LOG_PREV_LEVEL = yf_logger.level
-            yf_logger.setLevel(logging.CRITICAL)
+            _YF_LOG_PREV_PROPAGATE = yf_logger.propagate
+            yf_logger.setLevel(logging.ERROR)
+            yf_logger.propagate = False
+            if _YF_CAPTURE_HANDLER not in yf_logger.handlers:
+                yf_logger.addHandler(_YF_CAPTURE_HANDLER)
         _YF_LOG_ACTIVE += 1
 
 
 def _exit_yf_quiet() -> None:
-    global _YF_LOG_ACTIVE, _YF_LOG_PREV_LEVEL
+    global _YF_LOG_ACTIVE, _YF_LOG_PREV_LEVEL, _YF_LOG_PREV_PROPAGATE
     with _YF_LOG_LOCK:
         _YF_LOG_ACTIVE = max(0, _YF_LOG_ACTIVE - 1)
-        if _YF_LOG_ACTIVE == 0 and _YF_LOG_PREV_LEVEL is not None:
-            logging.getLogger("yfinance").setLevel(_YF_LOG_PREV_LEVEL)
-            _YF_LOG_PREV_LEVEL = None
+        if _YF_LOG_ACTIVE == 0:
+            yf_logger = logging.getLogger("yfinance")
+            if _YF_CAPTURE_HANDLER in yf_logger.handlers:
+                yf_logger.removeHandler(_YF_CAPTURE_HANDLER)
+            if _YF_LOG_PREV_LEVEL is not None:
+                yf_logger.setLevel(_YF_LOG_PREV_LEVEL)
+                _YF_LOG_PREV_LEVEL = None
+            if _YF_LOG_PREV_PROPAGATE is not None:
+                yf_logger.propagate = _YF_LOG_PREV_PROPAGATE
+                _YF_LOG_PREV_PROPAGATE = None
 
 
 def _backtest_cache_path(cache_key: str) -> str:
@@ -1241,13 +1492,14 @@ def fetch_daily_raw_batch(
     cache_enabled = use_cache and os.environ.get("BOT_DISABLE_CACHE", "").strip() != "1"
     cache_path = _backtest_cache_path(f"ohlcv_{cache_key}") if cache_enabled else ""
 
+    tickers = sorted(tickers)
     if cache_enabled and os.path.exists(cache_path):
         try:
             with open(cache_path, "rb") as fh:
                 cached = pickle.load(fh)
             if isinstance(cached, dict) and cached:
                 _log("data", f"Loaded cached historical OHLCV for {len(cached)}/{len(tickers)} {label} ({cache_path}).")
-                return {k: v.copy() for k, v in cached.items()}
+                return {k: cached[k].copy() for k in sorted(cached)}
         except Exception:
             pass
 
@@ -1269,7 +1521,7 @@ def fetch_daily_raw_batch(
             raise inflight_entry["error"]
         shared = inflight_entry["data"] or {}
         _log("data", f"Reused {len(shared)}/{len(tickers)} {label} from parallel download.")
-        return {k: v.copy() for k, v in shared.items()}
+        return {k: shared[k].copy() for k in sorted(shared)}
 
     try:
         total = len(tickers)
@@ -1313,18 +1565,25 @@ def fetch_daily_raw_batch(
         finally:
             _exit_yf_quiet()
 
-        if failed and len(failed) <= total * 0.5:
+        # Progressive retry passes: reduced concurrency (3 workers), then sequential (1 worker)
+        retry_schedule = (
+            (min(3, max(1, cfg.yf_max_workers)), 3.0),
+            (1, 8.0),
+        )
+        for pass_idx, (retry_workers, pause_s) in enumerate(retry_schedule, start=1):
+            if not failed or len(failed) > total * 0.5:
+                break
             retry_list = sorted(failed.keys())
             _log(
                 "data",
-                f"Retrying {len(retry_list)} transiently failed {label} with reduced concurrency "
-                f"(workers={min(3, max(1, cfg.yf_max_workers))})...",
+                f"Retry pass {pass_idx}/{len(retry_schedule)}: {len(retry_list)} transiently failed {label} "
+                f"(workers={retry_workers}, pause={pause_s:.0f}s)...",
             )
-            time.sleep(2.0)
+            time.sleep(pause_s)
             still_failed: dict[str, str] = {}
             _enter_yf_quiet()
             try:
-                with ThreadPoolExecutor(max_workers=min(3, max(1, cfg.yf_max_workers))) as retry_pool:
+                with ThreadPoolExecutor(max_workers=retry_workers) as retry_pool:
                     retry_futs = {
                         retry_pool.submit(_download_one_daily_raw, t, start, end, cfg): t
                         for t in retry_list
@@ -1338,9 +1597,10 @@ def fetch_daily_raw_batch(
             finally:
                 _exit_yf_quiet()
             recovered = len(retry_list) - len(still_failed)
-            _log("data", f"Retry pass recovered {recovered}/{len(retry_list)} {label} ({len(still_failed)} still failed).")
+            _log("data", f"Retry pass {pass_idx} recovered {recovered}/{len(retry_list)} {label} ({len(still_failed)} still failed).")
             failed = still_failed
 
+        out = {k: out[k] for k in sorted(out)}
         elapsed_total = time.monotonic() - t0
         _log(
             "data",
@@ -1349,16 +1609,19 @@ def fetch_daily_raw_batch(
         )
         if not out:
             raise RuntimeError(f"DATA FETCH FAILURE: 0 of {total} {label} returned usable market data.")
-        if len(failed) > total * 0.5:
+        strict_env = os.environ.get("BOT_STRICT_DOWNLOADS", "1").strip().lower() in {"1", "true", "yes", "on"}
+        if len(failed) > total * 0.5 or (failed and use_cache and strict_env):
+            sample = sorted(failed.items())[:5]
             raise RuntimeError(
-                f"DATA FETCH FAILURE: {len(failed)}/{total} {label} failed download "
-                f"(sample: {list(failed.items())[:5]})."
+                f"DATA FETCH FAILURE: {len(failed)}/{total} {label} failed download after retries "
+                f"(sample: {sample}). Aborting to prevent non-deterministic results."
             )
         if failed:
+            sample = sorted(failed.items())[:5]
             _log(
                 "data",
                 f"WARNING: Skipping disk cache because {len(failed)}/{total} {label} failed download "
-                f"(sample: {list(failed.items())[:5]}). Results may differ between runs.",
+                f"(sample: {sample}). Results may differ between runs.",
             )
         elif cache_enabled and cache_path:
             try:
@@ -1371,7 +1634,7 @@ def fetch_daily_raw_batch(
                 _log("data", f"Cache write warning (non-fatal): {cache_exc}")
 
         inflight_entry["data"] = out
-        return {k: v.copy() for k, v in out.items()}
+        return {k: out[k].copy() for k in sorted(out)}
     except Exception as exc:
         inflight_entry["error"] = exc
         raise

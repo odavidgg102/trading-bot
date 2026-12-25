@@ -2280,3 +2280,298 @@ def test_reversal_breakout_causality_spy_regime_and_zigzag_trail():
     res_zz_wins = strat.update_trailing_stop(pos_be_vs_zz, df_trail, t_dates[-1], cfg)
     assert res_zz_wins is not None and res_zz_wins["new_stop"] > 100.0
     assert "Higher swing low @" in res_zz_wins["reason"]
+
+
+def test_reversal_breakout_retest_entry_toggle(monkeypatch):
+    from strategies.reversal_breakout import ReversalBreakoutStrategy
+
+    strat = ReversalBreakoutStrategy()
+    monkeypatch.setenv("RB_ENTRY_MODE", "")
+    monkeypatch.setenv("RB_RETEST_WINDOW", "")
+    cfg_def = strat.prepare_config()
+    assert cfg_def.entry_mode == "breakout"
+    assert cfg_def.retest_window == 15
+
+    monkeypatch.setenv("RB_ENTRY_MODE", "bogus")
+    with pytest.raises(ValueError, match="RB_ENTRY_MODE"):
+        strat.prepare_config()
+
+    monkeypatch.setenv("RB_ENTRY_MODE", "retest")
+    monkeypatch.setenv("RB_RETEST_WINDOW", "10")
+    cfg_ret = strat.prepare_config()
+    assert cfg_ret.entry_mode == "retest"
+    assert cfg_ret.retest_window == 10
+
+    df_base = _build_reversal_squeeze_df("RET")
+    b_idx = len(df_base) - 1
+    bh = float(df_base["High"].iloc[b_idx - 20 : b_idx].max())
+    bl = float(df_base["Low"].iloc[b_idx - 20 : b_idx].min())
+
+    # Breakout bar itself must NOT trigger in retest mode
+    assert strat.evaluate_entry(df_base, df_base["Date"].iloc[b_idx], cfg_ret)["date"] is None
+
+    def _extend(df, rows):
+        last_dt = df["Date"].iloc[-1]
+        extra = pd.DataFrame({
+            "Date": pd.bdate_range(last_dt + pd.Timedelta(days=1), periods=len(rows)),
+            "Open": [r[0] for r in rows],
+            "High": [r[1] for r in rows],
+            "Low": [r[2] for r in rows],
+            "Close": [r[3] for r in rows],
+            "Volume": [r[4] for r in rows],
+        })
+        out = pd.concat([df, extra], ignore_index=True)
+        out.attrs = dict(df.attrs)
+        return out
+
+    # Case 1: intraday bullish test & hold (upper-half close) triggers once
+    df_hold = _extend(df_base, [
+        (bh + 3.0, bh + 4.0, bh + 1.5, bh + 3.2, 1_800_000.0),
+        (bh + 2.5, bh + 3.5, bh - 0.1, bh + 2.0, 1_600_000.0),
+        (bh + 2.0, bh + 3.0, bh - 0.1, bh + 2.2, 1_600_000.0),
+    ])
+    pre_hold = strat.precompute_history(df_hold, df_hold["Date"].iloc[-1], cfg_ret)
+    assert pre_hold is not None
+    assert (b_idx + 2) in pre_hold["breakouts"]
+    assert (b_idx + 3) not in pre_hold["breakouts"]  # one-shot per breakout
+    sig_live = strat.evaluate_entry(df_hold, df_hold["Date"].iloc[b_idx + 2], cfg_ret)
+    sig_pre = strat.evaluate_precomputed_entry(pre_hold, b_idx + 2, cfg_ret)
+    assert sig_live["date"] is not None and sig_pre is not None
+    assert sig_live["pattern_type"] == "REVERSAL_SQUEEZE_RETEST"
+    assert sig_live["retest_bars"] == 2
+    assert sig_live["initial_stop"] == pytest.approx(round(bl, 2))
+    assert sig_live["turnaround_lead_score"] == pytest.approx(sig_pre["turnaround_lead_score"])
+
+    # Case 2: falling-knife red touch (lower-half close) is rejected, then bullish follow-through fires
+    df_knife = _extend(df_base, [
+        (bh + 3.0, bh + 3.5, bh - 0.1, bh + 0.3, 1_800_000.0),  # bottom ~11% of bar -> skip
+        (bh + 0.5, bh + 2.2, bh + 0.4, bh + 2.0, 1_700_000.0),  # higher close, upper half -> fire
+        (bh + 2.0, bh + 3.0, bh - 0.1, bh + 2.2, 1_600_000.0),
+    ])
+    pre_knife = strat.precompute_history(df_knife, df_knife["Date"].iloc[-1], cfg_ret)
+    assert pre_knife is not None
+    assert (b_idx + 1) not in pre_knife["breakouts"]
+    assert (b_idx + 2) in pre_knife["breakouts"]
+    assert (b_idx + 3) not in pre_knife["breakouts"]
+
+    # Case 3: multi-day dip below base_high (holding >= base_mid) then bullish reclaim fires once
+    df_reclaim = _extend(df_base, [
+        (bh + 1.0, bh + 1.2, bh - 0.5, bh - 0.3, 1_500_000.0),
+        (bh - 0.2, bh + 2.5, bh + 0.1, bh + 2.0, 1_700_000.0),
+        (bh + 2.0, bh + 3.0, bh - 0.1, bh + 2.2, 1_600_000.0),
+    ])
+    pre_rec = strat.precompute_history(df_reclaim, df_reclaim["Date"].iloc[-1], cfg_ret)
+    assert pre_rec is not None
+    assert (b_idx + 1) not in pre_rec["breakouts"]
+    assert (b_idx + 2) in pre_rec["breakouts"]
+    assert (b_idx + 3) not in pre_rec["breakouts"]
+
+    # Case 4: close below base_mid (even while still above base_low) invalidates the pending retest
+    b_mid = 0.5 * (bh + bl)
+    df_mid_fail = _extend(df_base, [
+        (bh + 0.5, bh + 0.8, bl + 0.3, b_mid - 0.2, 1_800_000.0),
+        (b_mid, bh + 2.2, b_mid, bh + 1.8, 1_800_000.0),
+    ])
+    pre_mid = strat.precompute_history(df_mid_fail, df_mid_fail["Date"].iloc[-1], cfg_ret)
+    assert pre_mid is not None and (b_idx + 2) not in pre_mid["breakouts"]
+
+    # Case 5: near-retest inside base_high + 0.25 * b_atr (pulling back below b_close) fires
+    df_near = _extend(df_base, [
+        (bh + 2.8, bh + 3.5, bh + 0.15, bh + 2.5, 1_700_000.0),
+    ])
+    pre_near = strat.precompute_history(df_near, df_near["Date"].iloc[-1], cfg_ret)
+    assert pre_near is not None and (b_idx + 1) in pre_near["breakouts"]
+
+    # Case 6: pullback after retest_window expires does not trigger
+    df_exp = _extend(
+        df_base,
+        [(bh + 3.0, bh + 4.0, bh + 1.5, bh + 3.0, 1_800_000.0)] * 11
+        + [(bh + 2.0, bh + 3.0, bh - 0.1, bh + 2.0, 1_600_000.0)],
+    )
+    pre_exp = strat.precompute_history(df_exp, df_exp["Date"].iloc[-1], cfg_ret)
+    assert pre_exp is not None and (b_idx + 12) not in pre_exp["breakouts"]
+
+
+def test_github_get_json_retries_transient_503_and_fails_fast_on_404():
+    import requests
+    from scanner import _github_get_json
+
+    class _FakeResp:
+        def __init__(self, status_code: int, payload=None, headers=None, text: str = ""):
+            self.status_code = status_code
+            self._payload = payload if payload is not None else []
+            self.headers = headers or {}
+            self.text = text
+
+        def raise_for_status(self) -> None:
+            if self.status_code >= 400:
+                err = requests.HTTPError(f"{self.status_code} Server Error")
+                err.response = self
+                raise err
+
+        def json(self):
+            return self._payload
+
+    calls = []
+    sleeps = []
+
+    def fake_503_then_ok(url, params=None, headers=None, timeout=30):
+        calls.append(url)
+        if len(calls) <= 4:
+            hdrs = {"Retry-After": "2"} if len(calls) == 2 else {}
+            return _FakeResp(503, headers=hdrs, text="Backend.max_conn reached")
+        return _FakeResp(200, payload=[{"symbol": "AAPL"}])
+
+    raw_url = "https://raw.githubusercontent.com/rreichel3/US-Stock-Symbols/deadbeef/amex/amex_full_tickers.json"
+    with patch("scanner.requests.get", side_effect=fake_503_then_ok):
+        with patch("scanner.time.sleep", side_effect=lambda s: sleeps.append(s)):
+            data = _github_get_json(raw_url, timeout=30)
+
+    assert data == [{"symbol": "AAPL"}]
+    assert len(calls) == 5
+    assert sleeps[1] == pytest.approx(2.0)
+
+    # Non-transient 404 must fail immediately without retrying
+    calls_404 = []
+    def fake_404(url, params=None, headers=None, timeout=30):
+        calls_404.append(url)
+        return _FakeResp(404, text="Not Found")
+
+    with patch("scanner.requests.get", side_effect=fake_404):
+        with patch("scanner.time.sleep", side_effect=lambda s: sleeps.append(s)):
+            with pytest.raises(requests.HTTPError):
+                _github_get_json(raw_url, timeout=30)
+    assert len(calls_404) == 1
+
+
+def test_yfinance_throttled_empty_frame_is_retried_and_strict_batch_fails_loudly(monkeypatch):
+    import logging
+    from scanner import _download_one_daily_raw, _enter_yf_quiet, _exit_yf_quiet, fetch_daily_raw_batch
+
+    cfg = ScannerConfig(timeframe="daily", yf_retries=2, yf_backoff_seconds=1.0, yf_max_workers=2, request_sleep=0.0)
+    calls = {"n": 0}
+    sample_df = pd.DataFrame(
+        {
+            "Open": [100.0],
+            "High": [101.0],
+            "Low": [99.0],
+            "Close": [100.5],
+            "Volume": [1_000_000.0],
+        },
+        index=pd.to_datetime(["2024-01-02"]),
+    )
+    sample_df.index.name = "Date"
+
+    def fake_history(symbol, start, end, auto_adjust):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            logging.getLogger("yfinance").error("Failed download: ['AAPL']: YFRateLimitError('Too Many Requests')")
+            return pd.DataFrame()
+        return sample_df.copy()
+
+    monkeypatch.setattr("scanner._history_daily", fake_history)
+    monkeypatch.setattr("scanner.time.sleep", lambda _s: None)
+    _enter_yf_quiet()
+    try:
+        tk, df, err = _download_one_daily_raw("AAPL", "2024-01-01", "2024-01-05", cfg)
+    finally:
+        _exit_yf_quiet()
+    assert tk == "AAPL"
+    assert err is None
+    assert df is not None and len(df) == 1
+    assert calls["n"] == 2
+
+    # Unresolved failure in backtest (use_cache=True) must fail loudly rather than silently dropping a ticker
+    def fake_dl_one(tk, start, end, c):
+        if tk == "BAD":
+            return tk, None, "ConnectionError: timeout"
+        sub = sample_df.reset_index()
+        return tk, sub, None
+
+    monkeypatch.setattr("scanner._download_one_daily_raw", fake_dl_one)
+    monkeypatch.setenv("BOT_DISABLE_CACHE", "1")
+    monkeypatch.setenv("BOT_STRICT_DOWNLOADS", "1")
+    with pytest.raises(RuntimeError, match="prevent non-deterministic results"):
+        fetch_daily_raw_batch(["ZZZ", "BAD", "AAA"], pd.Timestamp("2024-01-05"), cfg, use_cache=True)
+
+    # Sorted deterministic output keys when all symbols succeed
+    monkeypatch.setattr(
+        "scanner._download_one_daily_raw",
+        lambda tk, start, end, c: (tk, sample_df.reset_index(), None),
+    )
+    res = fetch_daily_raw_batch(["ZZZ", "AAA", "MMM"], pd.Timestamp("2024-01-05"), cfg, use_cache=True)
+    assert list(res.keys()) == ["AAA", "MMM", "ZZZ"]
+
+
+def test_finra_dual_trf_and_github_rate_limit_fail_loudly(monkeypatch):
+    import requests
+    from scanner import (
+        _fetch_finra_regsho_stocks,
+        _fetch_github_window_commits,
+        get_historical_window_snapshots_with_sectors,
+    )
+
+    class _Resp:
+        def __init__(self, status_code: int, text: str = ""):
+            self.status_code = status_code
+            self.text = text
+
+        def raise_for_status(self) -> None:
+            if self.status_code >= 400:
+                raise requests.HTTPError(f"HTTP {self.status_code}")
+
+    fnsq_ok = "Date|Symbol|ShortVolume|ShortExemptVolume|TotalVolume|Market\n20160615|AAPL|100|0|1000|Q\n"
+
+    def fake_finra_partial(url, headers=None, timeout=25):
+        if "FNSQshvol20160615" in url:
+            return _Resp(200, fnsq_ok)
+        if "FNYXshvol20160615" in url:
+            return _Resp(503, "Service Unavailable")
+        return _Resp(404, "Not Found")
+
+    monkeypatch.setattr("scanner.time.sleep", lambda _s: None)
+    monkeypatch.setattr("scanner.requests.get", fake_finra_partial)
+    with pytest.raises(RuntimeError, match="Transient FINRA error"):
+        _fetch_finra_regsho_stocks(pd.Timestamp("2016-06-15"))
+
+    # Partial GitHub commit pagination must fail loudly when git fallback also fails
+    def fake_gh_limit(url, params=None, timeout=25):
+        p = int((params or {}).get("page", "1"))
+        if p == 1:
+            return [{"sha": "aaa", "commit": {"committer": {"date": "2024-06-01T12:00:00Z"}}}] * 100
+        raise RuntimeError("403 rate limit exceeded")
+
+    monkeypatch.setattr("scanner._github_get_json", fake_gh_limit)
+    monkeypatch.setattr(
+        "scanner._fetch_github_commits_via_git",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("git failed")),
+    )
+    with pytest.raises(RuntimeError, match="zero-quota git metadata fallback failed"):
+        _fetch_github_window_commits(pd.Timestamp("2021-01-30"), pd.Timestamp("2024-06-30"))
+
+    # Silent GitHub->FINRA swap post-2021 must be disabled by default
+    monkeypatch.setenv("ALPHAVANTAGE_API_KEY", "")
+    monkeypatch.delenv("ALLOW_FINRA_FALLBACK", raising=False)
+    monkeypatch.setattr("scanner.get_historical_us_universe", lambda _d: (["AAPL"], {"AAPL": "Technology"}))
+    monkeypatch.setattr(
+        "scanner.load_historical_sp500_table",
+        lambda: pd.DataFrame({"date": pd.to_datetime(["2021-01-01"]), "tickers": ["AAPL"]}),
+    )
+    monkeypatch.setattr(
+        "scanner._fetch_github_window_commits",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("403 rate limit exceeded")),
+    )
+    with pytest.raises(RuntimeError, match="403 rate limit exceeded"):
+        get_historical_window_snapshots_with_sectors(pd.Timestamp("2022-01-03"), pd.Timestamp("2022-06-01"))
+
+
+def test_fx_sdmx_failure_raises_without_silent_yahoo_substitution(monkeypatch):
+    monkeypatch.delenv("ALLOW_FX_YF_FALLBACK", raising=False)
+    monkeypatch.setattr(
+        "israeli_tax.requests.get",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("BOI down")),
+    )
+    monkeypatch.setattr("israeli_tax.time.sleep", lambda _s: None)
+    fx = FxRateProvider(preload_history=False)
+    with pytest.raises(RuntimeError, match="Bank of Israel SDMX returned 0"):
+        fx.load_rates(start_date="2024-01-01", end_date="2024-01-10")

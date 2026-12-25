@@ -23,7 +23,10 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 import io
 import logging
+import os
+import tempfile
 import threading
+import time
 from typing import Any
 
 import pandas as pd
@@ -83,31 +86,79 @@ class FxRateProvider:
             _log("fx", f"Loading USD/ILS FX rates (window={dl_start}..{dl_end})...")
 
             # 1. Try Bank of Israel SDMX historical time-series (official representative rates)
-            try:
-                resp = requests.get(BOI_SDMX_USD_CSV_URL, timeout=20)
-                resp.raise_for_status()
-                df = pd.read_csv(io.StringIO(resp.text))
-                cols_upper = {c.upper(): c for c in df.columns}
-                date_col = cols_upper.get("TIME_PERIOD") or next(
-                    (c for c in df.columns if "TIME_PERIOD" in c.upper() or "DATE" in c.upper()),
-                    None,
+            sdmx_csv_text = ""
+            sdmx_err: Exception | None = None
+            use_fx_disk_cache = (
+                "PYTEST_CURRENT_TEST" not in os.environ
+                and os.environ.get("BOT_DISABLE_CACHE", "").strip() != "1"
+            )
+            fx_cache_path = ""
+            if use_fx_disk_cache:
+                fx_cache_dir = os.path.join(tempfile.gettempdir(), "breakout_ledger_cache", "boi_fx_v1")
+                os.makedirs(fx_cache_dir, exist_ok=True)
+                fx_cache_path = os.path.join(fx_cache_dir, "boi_sdmx_usd.csv")
+                if os.path.exists(fx_cache_path):
+                    try:
+                        if (time.time() - os.path.getmtime(fx_cache_path)) < 6.0 * 3600.0:
+                            with open(fx_cache_path, "r", encoding="utf-8") as fh:
+                                cached_csv = fh.read()
+                            if cached_csv.strip():
+                                sdmx_csv_text = cached_csv
+                    except Exception:
+                        pass
+
+            if not sdmx_csv_text:
+                for attempt in range(1, 4):
+                    try:
+                        resp = requests.get(BOI_SDMX_USD_CSV_URL, timeout=25)
+                        resp.raise_for_status()
+                        sdmx_csv_text = resp.text
+                        if sdmx_csv_text.strip() and use_fx_disk_cache and fx_cache_path:
+                            try:
+                                tmp_path = f"{fx_cache_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+                                with open(tmp_path, "w", encoding="utf-8") as fh:
+                                    fh.write(sdmx_csv_text)
+                                os.replace(tmp_path, fx_cache_path)
+                            except Exception:
+                                pass
+                        break
+                    except Exception as exc:
+                        sdmx_err = exc
+                        _log("fx", f"BOI SDMX attempt {attempt}/3 warning: {type(exc).__name__}: {exc}")
+                        if attempt < 3:
+                            time.sleep(1.5 * attempt)
+
+            sdmx_count = 0
+            if sdmx_csv_text.strip():
+                try:
+                    df = pd.read_csv(io.StringIO(sdmx_csv_text))
+                    cols_upper = {c.upper(): c for c in df.columns}
+                    date_col = cols_upper.get("TIME_PERIOD") or next(
+                        (c for c in df.columns if "TIME_PERIOD" in c.upper() or "DATE" in c.upper()),
+                        None,
+                    )
+                    val_col = cols_upper.get("OBS_VALUE") or next(
+                        (c for c in df.columns if "OBS_VALUE" in c.upper() or "VALUE" in c.upper()),
+                        None,
+                    )
+                    if date_col and val_col:
+                        parsed_dates = pd.to_datetime(df[date_col], errors="coerce")
+                        parsed_vals = pd.to_numeric(df[val_col], errors="coerce")
+                        for raw_dt, val in zip(parsed_dates, parsed_vals):
+                            if pd.notna(raw_dt) and pd.notna(val) and float(val) > 0:
+                                dt = _to_naive_date(raw_dt)
+                                rates[dt] = float(val)
+                                sdmx_count += 1
+                    _log("fx", f"BOI SDMX historical feed returned {sdmx_count} observations.")
+                except Exception as exc:
+                    sdmx_err = exc
+                    _log("fx", f"BOI SDMX parse warning: {type(exc).__name__}: {exc}")
+
+            if sdmx_count == 0 and os.environ.get("ALLOW_FX_YF_FALLBACK", "0").strip().lower() not in {"1", "true", "yes", "on"}:
+                raise RuntimeError(
+                    f"FX FETCH FAILURE: Bank of Israel SDMX returned 0 USD/ILS observations ({sdmx_err}). "
+                    f"Aborting to prevent silent substitution with Yahoo ILS=X."
                 )
-                val_col = cols_upper.get("OBS_VALUE") or next(
-                    (c for c in df.columns if "OBS_VALUE" in c.upper() or "VALUE" in c.upper()),
-                    None,
-                )
-                sdmx_count = 0
-                if date_col and val_col:
-                    parsed_dates = pd.to_datetime(df[date_col], errors="coerce")
-                    parsed_vals = pd.to_numeric(df[val_col], errors="coerce")
-                    for raw_dt, val in zip(parsed_dates, parsed_vals):
-                        if pd.notna(raw_dt) and pd.notna(val) and float(val) > 0:
-                            dt = _to_naive_date(raw_dt)
-                            rates[dt] = float(val)
-                            sdmx_count += 1
-                _log("fx", f"BOI SDMX historical feed returned {sdmx_count} observations.")
-            except Exception as exc:
-                _log("fx", f"BOI SDMX historical warning: {type(exc).__name__}: {exc}")
 
             # 2. Try Bank of Israel Lightweight Public API for the latest spot representative rate
             try:
