@@ -390,6 +390,10 @@ class BaseStrategy(ABC):
         """Minimum idle USD required before sweeping cash into `cash_sweep_ticker` (0 = sweep all whole shares)."""
         return 0.0
 
+    def min_cash_sweep_pct(self, cfg: Any) -> float:
+        """Optional minimum idle cash fraction of equity required before sweeping (0 = disabled)."""
+        return 0.0
+
     def leveraged_etf_for_candidate(self, cand: dict[str, Any], cfg: Any) -> str | None:
         """Optional real 2x leveraged single-stock ETF ticker to use instead of `cand['ticker']`."""
         return None

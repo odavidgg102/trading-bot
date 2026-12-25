@@ -202,7 +202,7 @@ export function PositionsTab({ state }: PositionsTabProps) {
                       {isExpanded && (
                         <tr className="bg-slate-50/60">
                           <td colSpan={9} className="px-6 py-4 border-t border-slate-100">
-                            <div className="flex flex-wrap items-center gap-6 text-xs text-slate-600 mb-3">
+                            <div className="flex flex-wrap items-center gap-x-6 gap-y-2 text-xs text-slate-600 mb-3">
                               <span>Entry FX: <strong className="font-mono text-slate-900">{pos.entry_fx.toFixed(4)} ILS/USD</strong></span>
                               <span>Entry Comm: <strong className="font-mono text-slate-900">${pos.entry_commission.toFixed(2)}</strong></span>
                               {!isSweep && (
@@ -214,12 +214,54 @@ export function PositionsTab({ state }: PositionsTabProps) {
                                   {pos.near_52w_high !== undefined && (
                                     <span>52W Ratio: <strong className="font-mono text-slate-900">{(pos.near_52w_high * 100).toFixed(1)}%</strong></span>
                                   )}
+                                  {pos.rs_126_sharpe !== undefined && (
+                                    <span>RS 126d Sharpe: <strong className="font-mono text-slate-900">{pos.rs_126_sharpe.toFixed(2)}</strong></span>
+                                  )}
+                                  {pos.excess_ret_126_pct !== undefined && (
+                                    <span>Excess 126d: <strong className="font-mono text-slate-900">{pos.excess_ret_126_pct >= 0 ? '+' : ''}{pos.excess_ret_126_pct.toFixed(1)}%</strong></span>
+                                  )}
+                                  {pos.accum_ratio !== undefined && (
+                                    <span>Accum Ratio: <strong className="font-mono text-slate-900">{pos.accum_ratio.toFixed(2)}x</strong></span>
+                                  )}
+                                  {pos.trough_age !== undefined && (
+                                    <span>Trough Age: <strong className="font-mono text-slate-900">{pos.trough_age}b</strong></span>
+                                  )}
                                   {pos.pattern_type && (
                                     <span>Pattern: <strong className="font-mono text-slate-900">{pos.pattern_type}</strong></span>
                                   )}
                                 </>
                               )}
                             </div>
+                            {!isSweep && (pos.f_score !== undefined || pos.rev_growth_pct !== undefined || pos.share_dilution_pct !== undefined || pos.fund_filed_date) && (
+                              <div className="flex flex-wrap items-center gap-x-6 gap-y-2 text-xs text-slate-600 mb-3 pt-2.5 border-t border-slate-200/70">
+                                <span className="font-semibold text-slate-800">SEC Fundamentals</span>
+                                {pos.f_score !== undefined && (
+                                  <span>
+                                    Piotroski F-Score: <strong className="font-mono text-slate-900">{pos.f_score}{pos.f_available !== undefined ? `/${pos.f_available}` : ''}</strong>
+                                  </span>
+                                )}
+                                {pos.rev_growth_pct !== undefined && (
+                                  <span>
+                                    Rev Growth: <strong className={`font-mono ${pos.rev_growth_pct >= 0 ? 'text-emerald-700' : 'text-red-700'}`}>{pos.rev_growth_pct >= 0 ? '+' : ''}{pos.rev_growth_pct.toFixed(1)}%</strong>
+                                  </span>
+                                )}
+                                {pos.gross_profitability !== undefined && (
+                                  <span>
+                                    Gross Prof: <strong className="font-mono text-slate-900">{(pos.gross_profitability * 100).toFixed(1)}%</strong>
+                                  </span>
+                                )}
+                                {pos.share_dilution_pct !== undefined && (
+                                  <span>
+                                    Share Dilution: <strong className={`font-mono ${pos.share_dilution_pct <= 0 ? 'text-emerald-700' : 'text-amber-700'}`}>{pos.share_dilution_pct >= 0 ? '+' : ''}{pos.share_dilution_pct.toFixed(1)}%</strong>
+                                  </span>
+                                )}
+                                {pos.fund_filed_date && (
+                                  <span>
+                                    Filed: <strong className="font-mono text-slate-900">{pos.fund_filed_date}</strong>
+                                  </span>
+                                )}
+                              </div>
+                            )}
                             <p className="text-xs font-semibold text-slate-800 mb-2">
                               Trailing Stop History
                             </p>

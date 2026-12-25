@@ -36,18 +36,20 @@ methods (zero tuned magic-box or arbitrary volume-spike cutoffs):
      (`min(low[t - 20 : t])`), enforcing `1% <= stop_distance_pct <= 45%`.
 4. **Turnaround Leadership Ranking (`rank_candidates`):**
    Qualifying breakouts on a session are ranked by **`excess_ret_126 × (close / high_252)`**
-   descending when benchmark `SPY` data is supplied (`RB_USE_EXCESS_RS=true`),
-   and require **`excess_ret_126 > 0`** (`RB_REQUIRE_EXCESS_RS_POSITIVE=true`)
-   so benchmark laggards are rejected rather than bought.
+   descending when `RB_RANK_MODE=lead` (default) and benchmark `SPY` data is supplied
+   (`RB_USE_EXCESS_RS=true`), or by **`rs_126_sharpe × (close / high_252)`** when
+   `RB_RANK_MODE=sharpe`. Requires **`excess_ret_126 > 0`**
+   (`RB_REQUIRE_EXCESS_RS_POSITIVE=true`) so benchmark laggards are rejected.
 5. **Dual Regime, Anti-Churn & Continuous 3-Stage Exit Lifecycle:**
-   - Top **`10` concurrent positions** (`RB_MAX_POSITIONS=10`), `2.0%` risk per
-     trade (`RB_RISK_PER_TRADE=0.02`, capped at `10%` slot weight), ATR-floored
-     initial stop (`RB_MIN_STOP_ATR_MULT=1.5`), breakout upper-half close &
-     volume expansion (`RB_REQUIRE_BREAKOUT_QUALITY=true`,
+   - Top **`10` concurrent positions** (`RB_MAX_POSITIONS=10`), `1.5%` risk per
+     trade (`RB_RISK_PER_TRADE=0.015`, capped at `15%` slot weight so tight
+     squeeze bases stop being force-downsized while wide stops stay risk-capped),
+     ATR-floored initial stop (`RB_MIN_STOP_ATR_MULT=1.5`), breakout upper-half
+     close & volume expansion (`RB_REQUIRE_BREAKOUT_QUALITY=true`,
      `RB_MIN_BREAKOUT_VOL_RATIO=1.1`).
    - **Dual market regime (`RB_SPY_REGIME_MODE=sma50_200`):** requires both
      `SPY > SMA50` and `SPY > SMA200` to open new stock entries; idle cash
-     sweeps into `QQQ` (`>= $10,000` minimum).
+     sweeps into `QQQ` (`max($10,000, 5% of equity)` minimum to avoid churn).
    - **Portfolio anti-clustering & churn reduction:** max `1` new entry/session
      (`RB_MAX_ENTRIES_PER_DAY=1`), max `2` open positions per sector
      (`RB_MAX_PER_SECTOR=2`), and `40`-bar cooldown after stop-out exits
@@ -126,14 +128,16 @@ class ReversalBreakoutConfig(BaseStrategyConfig):
     structure_stop_confirm_bars: int = 2
     dead_money_bars: int = 90
     use_excess_rs: bool = True
-    risk_per_trade: float = 0.02
-    max_pos_weight: float = 0.10
+    risk_per_trade: float = 0.015
+    max_pos_weight: float = 0.15
     max_open_positions: int = 10
     max_entries_per_day: int = 1
     max_per_sector: int = 2
     stopout_cooldown: int = 40
     cash_sweep_symbol: str | None = "QQQ"
     min_cash_sweep_usd: float = 10_000.0
+    min_cash_sweep_pct: float = 0.05
+    rank_mode: str = "lead"
     use_spy_regime: bool = False
     spy_regime_mode: str = "sma50_200"
     entry_mode: str = "breakout"
@@ -151,11 +155,15 @@ class ReversalBreakoutConfig(BaseStrategyConfig):
     def from_env(cls, timeframe: str | None = None) -> "ReversalBreakoutConfig":
         base = BaseStrategyConfig.from_env(timeframe="daily")
         max_pos = max(1, int(os.environ.get("RB_MAX_POSITIONS", 10)))
-        default_max_weight = round(1.0 / float(max_pos), 6)
         raw_mode = (os.environ.get("RB_ENTRY_MODE", "") or "breakout").strip().lower()
         if raw_mode not in {"breakout", "retest"}:
             raise ValueError(
                 f"Unsupported RB_ENTRY_MODE '{raw_mode}'. Expected 'breakout' or 'retest'."
+            )
+        raw_rank_mode = (os.environ.get("RB_RANK_MODE", "") or "lead").strip().lower()
+        if raw_rank_mode not in {"lead", "sharpe"}:
+            raise ValueError(
+                f"Unsupported RB_RANK_MODE '{raw_rank_mode}'. Expected 'lead' or 'sharpe'."
             )
         legacy_spy_200 = resolve_bool_override("RB_USE_SPY_REGIME", False)
         raw_regime = (os.environ.get("RB_SPY_REGIME_MODE", "") or "").strip().lower()
@@ -216,14 +224,16 @@ class ReversalBreakoutConfig(BaseStrategyConfig):
             structure_stop_confirm_bars=max(1, int(os.environ.get("RB_STRUCTURE_STOP_CONFIRM_BARS", 2))),
             dead_money_bars=max(0, int(os.environ.get("RB_DEAD_MONEY_BARS", 90))),
             use_excess_rs=resolve_bool_override("RB_USE_EXCESS_RS", True),
-            risk_per_trade=max(0.001, float(os.environ.get("RB_RISK_PER_TRADE", 0.02))),
-            max_pos_weight=max(0.01, float(os.environ.get("RB_MAX_POSITION_WEIGHT", default_max_weight))),
+            risk_per_trade=max(0.001, float(os.environ.get("RB_RISK_PER_TRADE", 0.015))),
+            max_pos_weight=max(0.01, float(os.environ.get("RB_MAX_POSITION_WEIGHT", 0.15))),
             max_open_positions=max_pos,
             max_entries_per_day=max(0, int(os.environ.get("RB_MAX_ENTRIES_PER_DAY", 1))),
             max_per_sector=max(0, int(os.environ.get("RB_MAX_PER_SECTOR", 2))),
             stopout_cooldown=max(0, int(os.environ.get("RB_STOPOUT_COOLDOWN_BARS", 40))),
             cash_sweep_symbol=resolve_cash_sweep_ticker(default="QQQ"),
             min_cash_sweep_usd=max(0.0, float(os.environ.get("RB_MIN_CASH_SWEEP_USD", 10_000.0))),
+            min_cash_sweep_pct=max(0.0, min(0.95, float(os.environ.get("RB_MIN_CASH_SWEEP_PCT", 0.05)))),
+            rank_mode=raw_rank_mode,
             use_spy_regime=legacy_spy_200,
             spy_regime_mode=spy_regime_mode,
             entry_mode=raw_mode,
@@ -1064,11 +1074,13 @@ class ReversalBreakoutStrategy(BaseStrategy):
     decline), no new 1Y low for `>= 30` bars, two-scale volatility squeeze
     (`BBW20 <= 126d median` and `ATR14 < ATR252`), breakout above the 20-day
     base ceiling, `SMA200`, and rising `SMA50` with positive 6M recovery drift
-    and positive excess RS vs `SPY`, ranked by **`excess_ret_126 × (close / high_252)`**,
-    with causal reverse-split zombie filter, ATR-floored stops, `SPY > SMA50 & SMA200`
-    dual regime, anti-churn guards (1 entry/day, 2/sector, 40-bar stopout cooldown),
-    net `+2.5R` breakeven lock + post-BE `4.0× ATR14` ZigZag swing-low trail,
-    `90`-bar dead-money time stop, and `QQQ` sweep (`>= $10,000` minimum).
+    and positive excess RS vs `SPY`, ranked by **`excess_ret_126 × (close / high_252)`**
+    (or **`rs_126_sharpe × (close / high_252)`** via `RB_RANK_MODE=sharpe`),
+    with causal reverse-split zombie filter, ATR-floored stops, `1.5%` risk / `15%` cap,
+    `SPY > SMA50 & SMA200` dual regime, anti-churn guards (1 entry/day, 2/sector,
+    40-bar stopout cooldown), net `+2.5R` breakeven lock + post-BE `4.0× ATR14`
+    ZigZag swing-low trail, `90`-bar dead-money time stop, and `QQQ` sweep
+    (`max($10,000, 5% of equity)` minimum).
     """
 
     name = "reversal_breakout"
@@ -1077,8 +1089,8 @@ class ReversalBreakoutStrategy(BaseStrategy):
     description = (
         "Downtrend -> No-New-Lows Squeeze Base -> Quality Breakout (rising SMA50 & SMA200 reclaim, "
         "upper-half close, vol >=1.1x, ATR-floor stop >=1.5x, positive excess-RS vs SPY, "
-        "reverse-split guard, SMA50+200 regime, 1 entry/day, 2/sector, 40b cooldown, "
-        "net BE@+2.5R + post-BE 4x ZigZag + 90b dead-money stop, $10k QQQ sweep)."
+        "1.5% risk / 15% cap, reverse-split guard, SMA50+200 regime, 1 entry/day, 2/sector, 40b cooldown, "
+        "net BE@+2.5R + post-BE 4x ZigZag + 90b dead-money stop, max($10k, 5% eq) QQQ sweep)."
     )
 
     def prepare_config(
@@ -1099,7 +1111,7 @@ class ReversalBreakoutStrategy(BaseStrategy):
         return int(getattr(cfg, "max_open_positions", 10))
 
     def max_position_weight(self, cfg: Any) -> float:
-        return float(getattr(cfg, "max_pos_weight", 0.10))
+        return float(getattr(cfg, "max_pos_weight", 0.15))
 
     def max_entries_per_session(self, cfg: Any) -> int | None:
         v = int(getattr(cfg, "max_entries_per_day", 1))
@@ -1113,7 +1125,7 @@ class ReversalBreakoutStrategy(BaseStrategy):
         return max(0, int(getattr(cfg, "stopout_cooldown", 40)))
 
     def entry_risk_pct(self, cand: dict[str, Any], cfg: Any) -> float:
-        return float(getattr(cfg, "risk_per_trade", 0.02))
+        return float(getattr(cfg, "risk_per_trade", 0.015))
 
     def entry_notional_pct(self, cand: dict[str, Any], cfg: Any) -> float | None:
         return None
@@ -1123,6 +1135,9 @@ class ReversalBreakoutStrategy(BaseStrategy):
 
     def min_cash_sweep_usd(self, cfg: Any) -> float:
         return max(0.0, float(getattr(cfg, "min_cash_sweep_usd", 10_000.0)))
+
+    def min_cash_sweep_pct(self, cfg: Any) -> float:
+        return max(0.0, float(getattr(cfg, "min_cash_sweep_pct", 0.05)))
 
     def accept_candidate(self, cand: dict[str, Any], cfg: Any) -> tuple[bool, str]:
         stop_px = float(cand.get("initial_stop", 0.0))
@@ -1137,21 +1152,24 @@ class ReversalBreakoutStrategy(BaseStrategy):
         return True, ""
 
     def rank_key(self, cand: dict[str, Any]) -> tuple[Any, ...]:
-        lead = cand.get("turnaround_lead_score")
-        if lead is None:
+        score = cand.get("rank_score")
+        if score is None:
+            score = cand.get("turnaround_lead_score")
+        if score is None:
             ret_pct = float(cand.get("ret_126_pct", 0.0)) / 100.0
             n52 = float(cand.get("near_52w_high", 0.0))
-            lead = ret_pct * n52
+            score = ret_pct * n52
         return (
-            -float(lead),
+            -float(score),
             -float(cand.get("accum_ratio", -1e9)),
             str(cand.get("ticker", "")),
         )
 
     def rank_candidates(self, candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """
-        Rank qualifying breakouts by **`turnaround_lead_score`** descending
-        (`excess_ret_126 × near_52w` when SPY data is present, else `ret_126 × near_52w`).
+        Rank qualifying breakouts by **`rank_score`** descending
+        (`turnaround_lead_score` in `RB_RANK_MODE=lead`, or
+        `rs_126_sharpe × near_52w` in `RB_RANK_MODE=sharpe`).
         """
         return sorted(candidates, key=self.rank_key)
 
@@ -1162,6 +1180,7 @@ class ReversalBreakoutStrategy(BaseStrategy):
         dollar_volume: float,
         sector: str,
         sector_rs_pct: float | None,
+        rank_mode: str = "lead",
     ) -> dict[str, Any]:
         bar_idx = int(setup["bar_idx"])
         cand: dict[str, Any] = {
@@ -1201,6 +1220,13 @@ class ReversalBreakoutStrategy(BaseStrategy):
             "stop_distance_pct": float(setup["stop_distance_pct"]),
             "vol_ratio": float(setup["vol_ratio"]),
         }
+        mode = str(rank_mode or "lead").strip().lower()
+        if mode == "sharpe":
+            rank_score = float(setup["rs_126_sharpe"]) * float(setup["near_52w_high"])
+        else:
+            rank_score = float(setup["turnaround_lead_score"])
+        cand["rank_mode"] = mode
+        cand["rank_score"] = round(rank_score, 6)
         if "breakout_date" in setup:
             cand["breakout_date"] = str(setup["breakout_date"])
         if "retest_bars" in setup:
@@ -1428,6 +1454,7 @@ class ReversalBreakoutStrategy(BaseStrategy):
             dollar_volume=float(setup.get("dollar_volume", 0.0)),
             sector=sector,
             sector_rs_pct=sector_rs_pct,
+            rank_mode=str(getattr(cfg, "rank_mode", "lead") or "lead"),
         )
 
     def evaluate_entry(
@@ -1575,6 +1602,7 @@ class ReversalBreakoutStrategy(BaseStrategy):
             dollar_volume=dv20,
             sector=sector,
             sector_rs_pct=sector_rs_pct,
+            rank_mode=str(getattr(cfg, "rank_mode", "lead") or "lead"),
         )
 
     def init_position_fields(self, cand: dict[str, Any], session_str: str) -> dict[str, Any]:
@@ -1617,8 +1645,8 @@ class ReversalBreakoutStrategy(BaseStrategy):
         precomputed: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         """
-        Causal `4.0× ATR14` ZigZag higher-swing-low trailing stop, `+3.0R`
-        breakeven profit-lock (`RB_BREAKEVEN_LOCK_R`), and `90`-bar dead-money
+        Causal `4.0× ATR14` ZigZag higher-swing-low trailing stop, `+2.5R`
+        net breakeven profit-lock (`RB_BREAKEVEN_LOCK_R`), and `90`-bar dead-money
         time stop (`RB_DEAD_MONEY_BARS`):
         1. If held `>= dead_money_bars` sessions and `close <= entry_price`,
            return a close-of-bar exit so stalled names free their slot.

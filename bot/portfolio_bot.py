@@ -949,6 +949,42 @@ def _canonical_sector_key(sector: Any) -> str:
     return SECTOR_TO_ETF.get(sec, sec)
 
 
+_DUAL_CLASS_ISSUER_ALIASES: dict[str, str] = {
+    "GOOGL": "GOOG",
+    "GOOG": "GOOG",
+    "FOXA": "FOX",
+    "FOX": "FOX",
+    "NWSA": "NWS",
+    "NWS": "NWS",
+    "ZG": "Z",
+    "Z": "Z",
+    "LBTYA": "LBTY",
+    "LBTYK": "LBTY",
+    "LILAK": "LILA",
+    "LILA": "LILA",
+    "FWONA": "FWON",
+    "FWONK": "FWON",
+    "LSXMA": "LSX",
+    "LSXMK": "LSX",
+    "UA": "UAA",
+    "UAA": "UAA",
+}
+
+
+def _canonical_issuer_key(ticker: Any) -> str:
+    """Collapse dual share-class tickers (e.g. HEI/HEI-A, BRK-B, GOOGL/GOOG) to one issuer key."""
+    tk = str(ticker or "").upper().strip().replace(".", "-")
+    if not tk:
+        return ""
+    if tk in _DUAL_CLASS_ISSUER_ALIASES:
+        return _DUAL_CLASS_ISSUER_ALIASES[tk]
+    if "-" in tk:
+        base, suf = tk.rsplit("-", 1)
+        if base and suf in {"A", "B", "C", "K"}:
+            return base
+    return tk
+
+
 def _is_cash_sweep_pos(pos: dict[str, Any]) -> bool:
     return bool(pos.get("is_cash_sweep", False))
 
@@ -2055,10 +2091,14 @@ def step_portfolio_session(
     cooldown_days = max(0, int(strategy.stopout_cooldown_bars(cfg)))
     entries_opened_today = 0
     sector_counts: dict[str, int] = {}
-    if max_per_sector is not None and max_per_sector > 0:
-        for p in open_positions:
-            if _is_cash_sweep_pos(p):
-                continue
+    held_issuers: set[str] = set()
+    for p in open_positions:
+        if _is_cash_sweep_pos(p):
+            continue
+        iss_k = _canonical_issuer_key(p.get("underlying_ticker") or p.get("ticker"))
+        if iss_k:
+            held_issuers.add(iss_k)
+        if max_per_sector is not None and max_per_sector > 0:
             sec_k = _canonical_sector_key(p.get("sector"))
             if sec_k:
                 sector_counts[sec_k] = sector_counts.get(sec_k, 0) + 1
@@ -2093,7 +2133,12 @@ def step_portfolio_session(
                 _log("entry", f"Reached max_entries_per_session ({max_entries_today}); skipping remaining candidates.")
             break
         cand_tk = str(cand["ticker"]).upper().strip()
+        cand_issuer = _canonical_issuer_key(cand_tk)
         if cand_tk in held_tickers or (sweep_ticker and cand_tk == sweep_ticker):
+            continue
+        if cand_issuer and cand_issuer in held_issuers:
+            if log_verbose:
+                _log("entry", f"SKIP {cand_tk}: duplicate share class for held issuer {cand_issuer}")
             continue
         if cand_tk in stopped_recent:
             if log_verbose:
@@ -2251,6 +2296,8 @@ def step_portfolio_session(
             sector_counts[cand_sec] = sector_counts.get(cand_sec, 0) + 1
         held_tickers.add(exec_tk)
         held_tickers.add(cand_tk)
+        if cand_issuer:
+            held_issuers.add(cand_issuer)
 
         entry_event: dict[str, Any] = {
             "ticker": exec_tk,
@@ -2280,12 +2327,14 @@ def step_portfolio_session(
             f"conv={pos_rec['conviction']:.1f} | pot={pos_rec['potential']:.1f}%{w_tag} | cash_left=${cash:,.2f}",
         )
 
-    # Park remaining idle cash into default QQQ sweep
-    if sweep_ticker and not redeemed_sweep_this_session and cash > MIN_COMMISSION and (sweep_min_usd <= 0.0 or cash >= sweep_min_usd):
+    # Park remaining idle cash into default QQQ sweep (scaled floor avoids tiny churn round-trips at high equity)
+    sweep_min_pct = max(0.0, float(strategy.min_cash_sweep_pct(cfg)))
+    effective_sweep_min_usd = max(sweep_min_usd, round(current_equity * sweep_min_pct, 2))
+    if sweep_ticker and not redeemed_sweep_this_session and cash > MIN_COMMISSION and (effective_sweep_min_usd <= 0.0 or cash >= effective_sweep_min_usd):
         cash = _sweep_idle_cash_to_etf(
             sweep_ticker=sweep_ticker,
             cash=cash,
-            min_sweep_usd=sweep_min_usd,
+            min_sweep_usd=effective_sweep_min_usd,
             open_positions=open_positions,
             new_entries=new_entries,
             session_date=session_date,

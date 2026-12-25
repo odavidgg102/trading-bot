@@ -45,6 +45,24 @@ export interface OpenPosition {
   allocated_weight_pct?: number;
   sma200?: number;
   atr14?: number;
+  turnaround_score?: number;
+  turnaround_lead_score?: number;
+  rs_126_sharpe?: number;
+  accum_ratio?: number;
+  contraction_ratio?: number;
+  spy_ret_126_pct?: number;
+  excess_ret_126_pct?: number;
+  down_bars_1y?: number;
+  consol_low?: number;
+  peak_close?: number;
+  f_score?: number;
+  f_available?: number;
+  f_score_norm?: number;
+  fund_filed_date?: string;
+  fund_lead_score?: number;
+  gross_profitability?: number;
+  rev_growth_pct?: number;
+  share_dilution_pct?: number;
   stop_history: StopRatchetEvent[];
 }
 
@@ -358,6 +376,24 @@ export function normalizePortfolioState(raw: unknown): PortfolioState {
         ...(optionalFiniteNum(p.allocated_weight_pct) !== undefined ? { allocated_weight_pct: optionalFiniteNum(p.allocated_weight_pct) } : {}),
         ...(optionalFiniteNum(p.sma200) !== undefined ? { sma200: optionalFiniteNum(p.sma200) } : {}),
         ...(optionalFiniteNum(p.atr14) !== undefined ? { atr14: optionalFiniteNum(p.atr14) } : {}),
+        ...(optionalFiniteNum(p.turnaround_score) !== undefined ? { turnaround_score: optionalFiniteNum(p.turnaround_score) } : {}),
+        ...(optionalFiniteNum(p.turnaround_lead_score) !== undefined ? { turnaround_lead_score: optionalFiniteNum(p.turnaround_lead_score) } : {}),
+        ...(optionalFiniteNum(p.rs_126_sharpe) !== undefined ? { rs_126_sharpe: optionalFiniteNum(p.rs_126_sharpe) } : {}),
+        ...(optionalFiniteNum(p.accum_ratio) !== undefined ? { accum_ratio: optionalFiniteNum(p.accum_ratio) } : {}),
+        ...(optionalFiniteNum(p.contraction_ratio) !== undefined ? { contraction_ratio: optionalFiniteNum(p.contraction_ratio) } : {}),
+        ...(optionalFiniteNum(p.spy_ret_126_pct) !== undefined ? { spy_ret_126_pct: optionalFiniteNum(p.spy_ret_126_pct) } : {}),
+        ...(optionalFiniteNum(p.excess_ret_126_pct) !== undefined ? { excess_ret_126_pct: optionalFiniteNum(p.excess_ret_126_pct) } : {}),
+        ...(optionalFiniteNum(p.down_bars_1y) !== undefined ? { down_bars_1y: optionalFiniteNum(p.down_bars_1y) } : {}),
+        ...(optionalFiniteNum(p.consol_low) !== undefined ? { consol_low: optionalFiniteNum(p.consol_low) } : {}),
+        ...(optionalFiniteNum(p.peak_close) !== undefined ? { peak_close: optionalFiniteNum(p.peak_close) } : {}),
+        ...(optionalFiniteNum(p.f_score) !== undefined ? { f_score: optionalFiniteNum(p.f_score) } : {}),
+        ...(optionalFiniteNum(p.f_available) !== undefined ? { f_available: optionalFiniteNum(p.f_available) } : {}),
+        ...(optionalFiniteNum(p.f_score_norm) !== undefined ? { f_score_norm: optionalFiniteNum(p.f_score_norm) } : {}),
+        ...(typeof p.fund_filed_date === 'string' ? { fund_filed_date: p.fund_filed_date } : {}),
+        ...(optionalFiniteNum(p.fund_lead_score) !== undefined ? { fund_lead_score: optionalFiniteNum(p.fund_lead_score) } : {}),
+        ...(optionalFiniteNum(p.gross_profitability) !== undefined ? { gross_profitability: optionalFiniteNum(p.gross_profitability) } : {}),
+        ...(optionalFiniteNum(p.rev_growth_pct) !== undefined ? { rev_growth_pct: optionalFiniteNum(p.rev_growth_pct) } : {}),
+        ...(optionalFiniteNum(p.share_dilution_pct) !== undefined ? { share_dilution_pct: optionalFiniteNum(p.share_dilution_pct) } : {}),
         stop_history: Array.isArray(p.stop_history) ? (p.stop_history as StopRatchetEvent[]) : [],
       };
     }),

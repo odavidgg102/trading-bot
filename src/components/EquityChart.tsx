@@ -13,10 +13,10 @@ interface EquityChartProps {
 
 const SERIES_COLORS = [
   '#0F172A',
-  '#2563EB',
   '#059669',
   '#D97706',
   '#7C3AED',
+  '#2563EB',
   '#0891B2',
 ];
 

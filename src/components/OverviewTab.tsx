@@ -1,4 +1,5 @@
 import { formatAccountLabel, getAccountKey, type PortfolioState } from '../types/portfolio';
+import { CompareOverview } from './CompareOverview';
 import { DiagnosticsPanel } from './DiagnosticsPanel';
 import { EquityChart } from './EquityChart';
 
@@ -32,124 +33,6 @@ function getPositionCounts(state: PortfolioState) {
   const sweepCount = state.open_positions.filter((p) => p.is_cash_sweep).length;
   const stockCount = state.summary.stock_positions_count ?? state.open_positions.length - sweepCount;
   return { stockCount, sweepCount };
-}
-
-function AccountComparisonTable({ accounts }: { accounts: PortfolioState[] }) {
-  const metrics: Array<{ label: string; render: (st: PortfolioState) => string }> = [
-    {
-      label: 'Fixed Timeframe',
-      render: (st) => `${st.metadata.timeframe === 'weekly' ? 'Weekly' : 'Daily'} (${st.metadata.tf_code})`,
-    },
-    {
-      label: 'Portfolio Equity (Pre-Exit Tax)',
-      render: (st) => fmtUsd(st.summary.total_equity),
-    },
-    {
-      label: 'After-Exit-Tax Equity',
-      render: (st) =>
-        st.summary.after_exit_tax_equity !== undefined
-          ? `${fmtUsd(st.summary.after_exit_tax_equity)} (${fmtSignedPct(st.summary.after_exit_tax_return_pct ?? 0)})`
-          : '—',
-    },
-    {
-      label: 'Total Net Profit ($ / %)',
-      render: (st) => `${fmtUsd(st.summary.total_profit_usd, true)} (${fmtSignedPct(st.summary.total_return_pct)})`,
-    },
-    {
-      label: 'CAGR / Calmar',
-      render: (st) => {
-        const cagr = st.summary.cagr_pct !== undefined ? `${st.summary.cagr_pct.toFixed(2)}%` : '—';
-        const calmar = st.summary.calmar_ratio !== undefined ? st.summary.calmar_ratio.toFixed(2) : '—';
-        return `${cagr} / ${calmar}`;
-      },
-    },
-    {
-      label: 'Win Rate',
-      render: (st) => `${st.summary.win_rate_pct.toFixed(1)}% (${st.summary.wins}W / ${st.summary.losses}L)`,
-    },
-    {
-      label: 'Profit Factor / Avg R:R',
-      render: (st) => {
-        const pf = st.summary.profit_factor.toFixed(2);
-        const rr = st.summary.payoff_ratio > 0 ? `${st.summary.payoff_ratio.toFixed(2)}x` : '—';
-        return `${pf} / ${rr}`;
-      },
-    },
-    {
-      label: 'Avg R-Multiple',
-      render: (st) => `${st.summary.avg_r_multiple >= 0 ? '+' : ''}${st.summary.avg_r_multiple.toFixed(2)}R`,
-    },
-    {
-      label: 'Avg Trade Duration',
-      render: (st) => `${st.summary.avg_duration_days.toFixed(1)}d (${st.summary.avg_duration_bars.toFixed(1)} bars)`,
-    },
-    {
-      label: 'Sharpe Ratio (Annualized)',
-      render: (st) => st.summary.sharpe_ratio.toFixed(2),
-    },
-    {
-      label: 'Max Drawdown',
-      render: (st) =>
-        st.summary.max_drawdown_pct > 0
-          ? `-${st.summary.max_drawdown_pct.toFixed(2)}% (-${fmtUsd(st.summary.max_drawdown_usd)})`
-          : `0.00% (${fmtUsd(0)})`,
-    },
-    {
-      label: 'Paid Israeli Tax',
-      render: (st) => `${fmtUsd(st.summary.paid_tax_usd)} (${fmtIls(st.summary.paid_tax_ils)})`,
-    },
-    {
-      label: 'Active Open Positions',
-      render: (st) => {
-        const { stockCount, sweepCount } = getPositionCounts(st);
-        return sweepCount > 0
-          ? `${stockCount} / ${st.metadata.max_positions} (+${sweepCount} sweep)`
-          : `${stockCount} / ${st.metadata.max_positions}`;
-      },
-    },
-  ];
-
-  return (
-    <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-      <div className="px-5 py-4 border-b border-slate-100">
-        <h2 className="font-display text-base font-semibold text-slate-900">
-          Simultaneous Strategy Account Comparison
-        </h2>
-        <p className="text-xs text-slate-500 mt-0.5">
-          Isolated $100,000 USD accounts running each strategy on its own fixed timeframe
-        </p>
-      </div>
-      <div className="overflow-x-auto">
-        <table className="w-full text-sm">
-          <thead>
-            <tr className="bg-slate-50/70 border-b border-slate-200 text-xs text-slate-500">
-              <th className="text-left font-medium py-3 px-5">Metric</th>
-              {accounts.map((acct) => (
-                <th key={getAccountKey(acct)} className="text-right font-medium py-3 px-5 whitespace-nowrap">
-                  {formatAccountLabel(acct)}
-                </th>
-              ))}
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-slate-100">
-            {metrics.map((m) => (
-              <tr key={m.label} className="hover:bg-slate-50/70">
-                <td className="py-3 px-5 font-medium text-slate-700">{m.label}</td>
-                {accounts.map((acct) => (
-                  <td
-                    key={getAccountKey(acct)}
-                    className="py-3 px-5 text-right font-mono tabular-nums text-slate-900 whitespace-nowrap"
-                  >
-                    {m.render(acct)}
-                  </td>
-                ))}
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-    </div>
-  );
 }
 
 function BenchmarkComparisonCard({ state }: { state: PortfolioState }) {
@@ -293,18 +176,7 @@ function BenchmarkComparisonCard({ state }: { state: PortfolioState }) {
 
 export function OverviewTab({ accounts, activeState, isCompare }: OverviewTabProps) {
   if (isCompare && accounts.length >= 2) {
-    return (
-      <div className="space-y-6">
-        <EquityChart
-          series={accounts.map((acct) => ({
-            id: getAccountKey(acct),
-            label: formatAccountLabel(acct),
-            curve: acct.equity_curve,
-          }))}
-        />
-        <AccountComparisonTable accounts={accounts} />
-      </div>
-    );
+    return <CompareOverview accounts={accounts} />;
   }
 
   const s = activeState.summary;

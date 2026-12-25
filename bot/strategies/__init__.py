@@ -5,8 +5,12 @@ Registers active `BaseStrategy` implementations. Currently includes:
 - `reversal_breakout` (Daily 1D) — Downtrend → No-New-Lows Squeeze Base →
   Breakout (`>=40` death-cross bars & `>=20%` decline, trough age `>=30b`,
   `BBW20 <= med126` & `ATR14 < ATR252`, `close > 20b high & SMA200`, `ret_126 > 0`,
-  ranked by `ret_126 × near_52w`, `2%` risk / `10%` cap across `10` slots,
-  `+3.0R` breakeven lock + `4.0× ATR14` ZigZag trail + `90b` dead-money time stop, `QQQ` sweep).
+  ranked by `excess_ret_126 × near_52w` or `rs_126_sharpe × near_52w` via `RB_RANK_MODE`,
+  `1.5%` risk / `15%` cap across `10` slots, net `+2.5R` breakeven lock +
+  `4.0× ATR14` ZigZag trail + `90b` dead-money time stop, `QQQ` sweep >= `max($10k, 5% equity)`).
+- `fundamental_turnaround` (Daily 1D) — Causal SEC EDGAR layer atop
+  `reversal_breakout` (`FT_MODE=boost` default scoring/distressed veto; `FT_MODE=strict`
+  hard F-Score/revenue/cash-flow gates for A/B testing).
 
 Each strategy runs on its fixed native timeframe inside its isolated $100,000
 account (`data/accounts/<account_id>/portfolio_state.json`).

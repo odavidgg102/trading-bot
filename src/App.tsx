@@ -17,7 +17,10 @@ import {
 const STORAGE_ACCOUNTS_KEY = 'breakout_ledger_accounts_v2';
 const LEGACY_DAILY_KEY = 'breakout_ledger_daily_v1';
 const LEGACY_WEEKLY_KEY = 'breakout_ledger_weekly_v1';
-const BUNDLED_BACKTEST_URL = '/assets/aistudio/test_sim_2014-01-01_to_2026-12-12_eaa30638.json';
+const BUNDLED_BACKTEST_URLS = [
+  '/assets/aistudio/breakout_test_sim_2014-01-01_to_2026-12-12_86f85b13.json',
+  '/assets/aistudio/funamentals_test_sim_2014-01-01_to_2026-12-12_04e375c3.json',
+];
 
 interface StoredAccounts {
   accounts: Record<string, PortfolioState>;
@@ -110,23 +113,31 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<DashboardTab>('overview');
   const [importOpen, setImportOpen] = useState(false);
 
-  const loadBundledBacktest = useCallback(async (signal?: AbortSignal) => {
+  const loadBundledBacktests = useCallback(async (signal?: AbortSignal) => {
     setLoadingBundled(true);
     setLoadError(null);
     try {
-      const res = await fetch(BUNDLED_BACKTEST_URL, { signal });
-      if (!res.ok) {
-        throw new Error(`Unable to load bundled backtest (HTTP ${res.status}).`);
+      const results = await Promise.all(
+        BUNDLED_BACKTEST_URLS.map(async (url) => {
+          const res = await fetch(url, { signal });
+          if (!res.ok) {
+            throw new Error(`Unable to load bundled backtest (HTTP ${res.status}).`);
+          }
+          const raw = await res.json();
+          return normalizePortfolioState(raw);
+        })
+      );
+      const nextMap: Record<string, PortfolioState> = {};
+      for (const normalized of results) {
+        nextMap[getAccountKey(normalized)] = normalized;
       }
-      const raw = await res.json();
-      const normalized = normalizePortfolioState(raw);
-      const key = getAccountKey(normalized);
-      setAccountsMap({ [key]: normalized });
+      const nextKeys = Object.keys(nextMap);
+      setAccountsMap(nextMap);
       setIsCustomData(false);
-      setSelectedAccount(key);
+      setSelectedAccount(nextKeys.length >= 2 ? 'compare' : (nextKeys[0] ?? ''));
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') return;
-      setLoadError(err instanceof Error ? err.message : 'Failed to load bundled backtest snapshot.');
+      setLoadError(err instanceof Error ? err.message : 'Failed to load bundled backtest snapshots.');
     } finally {
       if (!signal?.aborted) {
         setLoadingBundled(false);
@@ -137,9 +148,9 @@ export default function App() {
   useEffect(() => {
     if (Object.keys(initial.accounts).length > 0) return;
     const controller = new AbortController();
-    void loadBundledBacktest(controller.signal);
+    void loadBundledBacktests(controller.signal);
     return () => controller.abort();
-  }, [initial.accounts, loadBundledBacktest]);
+  }, [initial.accounts, loadBundledBacktests]);
 
   const accountsList = useMemo(() => Object.values(accountsMap), [accountsMap]);
   const isCompare = selectedAccount === 'compare' && accountsList.length >= 2 && activeTab === 'overview';
@@ -209,7 +220,8 @@ export default function App() {
               No strategy accounts loaded
             </h2>
             <p className="mt-1.5 text-xs text-slate-500">
-              Load the bundled <code className="font-mono text-slate-700">reversal_breakout</code> 2014–2026 backtest snapshot, or import one or more{' '}
+              Load the bundled <code className="font-mono text-slate-700">reversal_breakout</code> and{' '}
+              <code className="font-mono text-slate-700">fundamental_turnaround</code> 2014–2026 backtest snapshots, or import one or more{' '}
               <code className="font-mono text-slate-700">portfolio_state.json</code> /{' '}
               <code className="font-mono text-slate-700">test_*.json</code> files exported by the bot.
             </p>
@@ -222,10 +234,10 @@ export default function App() {
             <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
               <button
                 type="button"
-                onClick={() => void loadBundledBacktest()}
+                onClick={() => void loadBundledBacktests()}
                 className="px-4 py-2 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 transition-colors cursor-pointer"
               >
-                Load Bundled Backtest
+                Load Bundled Backtests
               </button>
               <button
                 type="button"

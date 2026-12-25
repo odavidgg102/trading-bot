@@ -2049,12 +2049,14 @@ def test_reversal_breakout_squeeze_base_and_report_init_stop():
     strat = ReversalBreakoutStrategy()
     cfg = strat.prepare_config()
     assert strat.max_positions(cfg) == 10
-    assert strat.max_position_weight(cfg) == pytest.approx(0.10)
+    assert strat.max_position_weight(cfg) == pytest.approx(0.15)
     assert strat.max_entries_per_session(cfg) == 1
     assert strat.max_positions_per_sector(cfg) == 2
     assert strat.stopout_cooldown_bars(cfg) == 40
     assert strat.cash_sweep_ticker(cfg) == "QQQ"
     assert strat.min_cash_sweep_usd(cfg) == pytest.approx(10_000.0)
+    assert strat.min_cash_sweep_pct(cfg) == pytest.approx(0.05)
+    assert cfg.rank_mode == "lead"
     assert cfg.min_down_bars == 40
     assert cfg.min_drawdown_pct == pytest.approx(0.20)
     assert cfg.min_trough_age == 30
@@ -2081,6 +2083,7 @@ def test_reversal_breakout_squeeze_base_and_report_init_stop():
     assert cfg.max_per_sector == 2
     assert cfg.stopout_cooldown == 40
     assert cfg.min_cash_sweep_usd == pytest.approx(10_000.0)
+    assert cfg.min_cash_sweep_pct == pytest.approx(0.05)
 
     # Asset-class purity: leaked ETFs, inverse/leveraged funds, FX/bond funds, preferreds, and CEFs excluded
     for non_eq in (
@@ -2111,9 +2114,9 @@ def test_reversal_breakout_squeeze_base_and_report_init_stop():
     assert (cand["close"] - cand["initial_stop"]) >= 1.5 * cand["atr14"] - 0.02
     assert strat.accept_candidate(cand, cfg)[0] is True
     assert strat.entry_notional_pct(cand, cfg) is None
-    assert strat.entry_risk_pct(cand, cfg) == pytest.approx(0.02)
+    assert strat.entry_risk_pct(cand, cfg) == pytest.approx(0.015)
 
-    # Native 2% risk / 20-day base floor stop sizing capped at slot-balanced 10% weight (1/10)
+    # Native 1.5% risk / 20-day base floor stop sizing capped at 15% weight
     shares, fill, _ = compute_shares_for_entry(
         equity=100_000.0,
         cash=100_000.0,
@@ -2125,8 +2128,16 @@ def test_reversal_breakout_squeeze_base_and_report_init_stop():
         max_position_weight=strat.max_position_weight(cfg),
     )
     assert shares > 0
-    assert shares * (fill - cand["initial_stop"]) <= 100_000.0 * 0.02 + 1e-6
-    assert shares * fill <= 100_000.0 * 0.10 + 1e-6
+    assert shares * (fill - cand["initial_stop"]) <= 100_000.0 * 0.015 + 1e-6
+    assert shares * fill <= 100_000.0 * 0.15 + 1e-6
+
+    # Optional RB_RANK_MODE=sharpe ranks by rs_126_sharpe * near_52w_high via rank_score
+    cfg_sharpe = type(cfg)(**{**cfg.__dict__, "rank_mode": "sharpe"})
+    cand_sharpe = strat.evaluate_entry(df_rev, df_rev["Date"].iloc[-1], cfg_sharpe)
+    assert cand_sharpe["rank_mode"] == "sharpe"
+    assert cand_sharpe["rank_score"] == pytest.approx(
+        round(cand_sharpe["rs_126_sharpe"] * cand_sharpe["near_52w_high"], 6)
+    )
 
     # Ranking by excess_ret_126 * near_52w avoids rewarding collapsed buyout pins
     c_leader = {
@@ -2882,7 +2893,12 @@ def test_fundamental_turnaround_gates_and_ranking():
     from strategies._sec_fundamentals import FundamentalTimeline
     from time_utils import to_day_i64
 
-    cfg = FundamentalTurnaroundConfig.from_env()
+    cfg_boost = FundamentalTurnaroundConfig.from_env()
+    assert cfg_boost.fundamental_mode == "boost"
+    assert cfg_boost.max_share_dilution_yoy == pytest.approx(0.20)
+    cfg_strict = FundamentalTurnaroundConfig(
+        **{**cfg_boost.__dict__, "fundamental_mode": "strict", "max_share_dilution_yoy": 0.15}
+    )
     sig_d = to_day_i64("2024-06-15")
 
     tl = FundamentalTimeline.from_synthetic_records([
@@ -2911,20 +2927,26 @@ def test_fundamental_turnaround_gates_and_ranking():
         },
     ])
     snap_causal = tl.as_of(sig_d)
-    ok, reason, fields = evaluate_fundamental_snapshot(snap_causal, sig_d, cfg)
+    ok, reason, fields = evaluate_fundamental_snapshot(snap_causal, sig_d, cfg_strict)
     assert ok is True, reason
     assert fields["f_score"] == 7
     assert fields["fund_filed_date"] == "2024-05-01"
 
-    # Deteriorating value trap rejected by Piotroski / revenue / dilution
+    # Deteriorating value trap rejected by BOTH strict and boost modes
     snap_bad = tl.as_of(to_day_i64("2024-09-01"))
-    ok_bad, _, _ = evaluate_fundamental_snapshot(snap_bad, to_day_i64("2024-09-01"), cfg)
-    assert ok_bad is False
+    ok_bad_s, _, _ = evaluate_fundamental_snapshot(snap_bad, to_day_i64("2024-09-01"), cfg_strict)
+    assert ok_bad_s is False
+    ok_bad_b, _, _ = evaluate_fundamental_snapshot(snap_bad, to_day_i64("2024-09-01"), cfg_boost)
+    assert ok_bad_b is False
 
-    # Stale filing rejected (>450d)
-    ok_stale, reason_stale, _ = evaluate_fundamental_snapshot(snap_causal, to_day_i64("2026-01-01"), cfg)
+    # Stale filing rejected in strict (>450d), treated as neutral in boost
+    ok_stale, reason_stale, _ = evaluate_fundamental_snapshot(snap_causal, to_day_i64("2026-01-01"), cfg_strict)
     assert ok_stale is False
     assert "stale" in reason_stale
+    ok_stale_b, _, fields_stale_b = evaluate_fundamental_snapshot(snap_causal, to_day_i64("2026-01-01"), cfg_boost)
+    assert ok_stale_b is True
+    assert fields_stale_b["fund_present"] is False
+    assert fields_stale_b["f_score_norm"] == pytest.approx(0.5)
 
     # Early turnaround with negative OCF/OpInc allowed IF FCF is inflecting upward + F>=5 + rev>=0
     tl_turn = FundamentalTimeline.from_synthetic_records([
@@ -2940,10 +2962,26 @@ def test_fundamental_turnaround_gates_and_ranking():
             "share_dilution_yoy": 0.04,
         },
     ])
-    ok_turn, reason_turn, _ = evaluate_fundamental_snapshot(tl_turn.as_of(sig_d), sig_d, cfg)
+    ok_turn, reason_turn, _ = evaluate_fundamental_snapshot(tl_turn.as_of(sig_d), sig_d, cfg_strict)
     assert ok_turn is True, reason_turn
 
-    # Serial diluter (>15% YoY) rejected
+    # Boost mode admits early turnaround with lagging negative TTM revenue when NOT distressed
+    tl_early_rev = FundamentalTimeline.from_synthetic_records([
+        {
+            "filed": "2024-05-01",
+            "piotroski_score": 5,
+            "piotroski_available": 9,
+            "rev_growth": -0.06,
+            "ttm_ocf": 12_000_000.0,
+            "share_dilution_yoy": 0.03,
+        },
+    ])
+    ok_er_s, _, _ = evaluate_fundamental_snapshot(tl_early_rev.as_of(sig_d), sig_d, cfg_strict)
+    assert ok_er_s is False
+    ok_er_b, reason_er_b, _ = evaluate_fundamental_snapshot(tl_early_rev.as_of(sig_d), sig_d, cfg_boost)
+    assert ok_er_b is True, reason_er_b
+
+    # Serial diluter rejected in strict (>15%) and boost (>20%)
     tl_dil = FundamentalTimeline.from_synthetic_records([
         {
             "filed": "2024-05-01",
@@ -2954,22 +2992,58 @@ def test_fundamental_turnaround_gates_and_ranking():
             "share_dilution_yoy": 0.25,
         },
     ])
-    ok_dil, reason_dil, _ = evaluate_fundamental_snapshot(tl_dil.as_of(sig_d), sig_d, cfg)
+    ok_dil, reason_dil, _ = evaluate_fundamental_snapshot(tl_dil.as_of(sig_d), sig_d, cfg_strict)
     assert ok_dil is False
     assert "dilution" in reason_dil
+    ok_dil_b, reason_dil_b, _ = evaluate_fundamental_snapshot(tl_dil.as_of(sig_d), sig_d, cfg_boost)
+    assert ok_dil_b is False
+    assert "dilution" in reason_dil_b
 
-    # Missing filing rejected when require_fundamentals=True
-    ok_miss, reason_miss, _ = evaluate_fundamental_snapshot(None, sig_d, cfg)
+    # Distressed composite (F=2/9 + shrinking rev + negative OCF/OpInc/FCF) rejected even in boost
+    tl_distressed = FundamentalTimeline.from_synthetic_records([
+        {
+            "filed": "2024-05-01",
+            "piotroski_score": 2,
+            "piotroski_available": 9,
+            "rev_growth": -0.15,
+            "ttm_ocf": -5_000_000.0,
+            "ttm_op_income": -8_000_000.0,
+            "ttm_fcf": -12_000_000.0,
+            "prev_ttm_fcf": -10_000_000.0,
+            "share_dilution_yoy": 0.02,
+        },
+    ])
+    ok_dist, reason_dist, _ = evaluate_fundamental_snapshot(tl_distressed.as_of(sig_d), sig_d, cfg_boost)
+    assert ok_dist is False
+    assert "distressed" in reason_dist
+
+    # Missing filing rejected in strict, neutral pass-through in boost (foreign issuers / ADRs)
+    ok_miss, reason_miss, _ = evaluate_fundamental_snapshot(None, sig_d, cfg_strict)
     assert ok_miss is False
     assert "missing" in reason_miss
+    ok_miss_b, reason_miss_b, fields_miss_b = evaluate_fundamental_snapshot(None, sig_d, cfg_boost)
+    assert ok_miss_b is True, reason_miss_b
+    assert fields_miss_b["fund_present"] is False
+    assert fields_miss_b["f_score_norm"] == pytest.approx(0.5)
 
-    # Orthogonal ranking: higher F-Score strictly beats borderline F-Score at equal lead score
+    # Boost ranking: strong F-Score > neutral missing filing > weak F-Score at equal lead score
     strat = FundamentalTurnaroundStrategy()
     ranked = strat.rank_candidates([
-        {"ticker": "LOWF", "turnaround_lead_score": 0.20, "f_score_norm": 5.0 / 9.0, "accum_ratio": 1.0},
-        {"ticker": "HIGHF", "turnaround_lead_score": 0.20, "f_score_norm": 8.0 / 9.0, "accum_ratio": 1.0},
+        {"ticker": "LOWF", "turnaround_lead_score": 0.20, "f_score_norm": 4.0 / 9.0, "accum_ratio": 1.0, "fundamental_mode": "boost"},
+        {"ticker": "NEUT", "turnaround_lead_score": 0.20, "f_score_norm": 0.5, "accum_ratio": 1.0, "fundamental_mode": "boost"},
+        {"ticker": "HIGHF", "turnaround_lead_score": 0.20, "f_score_norm": 8.0 / 9.0, "accum_ratio": 1.0, "fundamental_mode": "boost"},
     ])
-    assert [c["ticker"] for c in ranked] == ["HIGHF", "LOWF"]
+    assert [c["ticker"] for c in ranked] == ["HIGHF", "NEUT", "LOWF"]
 
 
+def test_canonical_issuer_key_dedups_dual_class_shares():
+    from portfolio_bot import _canonical_issuer_key
 
+    assert _canonical_issuer_key("HEI") == _canonical_issuer_key("HEI-A")
+    assert _canonical_issuer_key("HEI.A") == _canonical_issuer_key("HEI-A")
+    assert _canonical_issuer_key("BRK.B") == _canonical_issuer_key("BRK-B")
+    assert _canonical_issuer_key("GOOGL") == _canonical_issuer_key("GOOG")
+    assert _canonical_issuer_key("FOXA") == _canonical_issuer_key("FOX")
+    assert _canonical_issuer_key("NWSA") == _canonical_issuer_key("NWS")
+    assert _canonical_issuer_key("GE") != _canonical_issuer_key("G")
+    assert _canonical_issuer_key("NVDA") != _canonical_issuer_key("AMD")

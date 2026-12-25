@@ -34,6 +34,7 @@ export function ScannerTelegramTab({ state }: ScannerTelegramTabProps) {
   const [copiedTelegram, setCopiedTelegram] = useState(false);
 
   const candidates = state.last_run_report?.top_candidates ?? [];
+  const stopRatchets = state.last_run_report?.stop_ratchets ?? [];
   const telegramText =
     state.last_run_report?.telegram_text ||
     'No Telegram report recorded in this state snapshot yet. Run the bot or load the sample simulation.';
@@ -79,6 +80,39 @@ export function ScannerTelegramTab({ state }: ScannerTelegramTabProps) {
           ))}
         </div>
       </section>
+
+      {/* Latest Session Activity (Stop Ratchets) */}
+      {stopRatchets.length > 0 && (
+        <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+          <div className="px-5 py-4 border-b border-slate-100">
+            <h2 className="font-display text-base font-semibold text-slate-900">
+              Latest Session Stop Activity ({stopRatchets.length})
+            </h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Session {state.last_run_report?.session_date ?? 'N/A'} · Trailing stop adjustments logged at close
+            </p>
+          </div>
+          <div className="divide-y divide-slate-100">
+            {stopRatchets.map((r, idx) => (
+              <div
+                key={`${r.ticker ?? 'pos'}-${r.date}-${idx}`}
+                className="px-5 py-3 flex flex-wrap items-center justify-between gap-4 text-xs hover:bg-slate-50/70"
+              >
+                <span className="font-mono tabular-nums text-slate-900">
+                  <strong className="font-semibold">{r.ticker ?? 'POSITION'}</strong>
+                  {' · '}
+                  <span className="text-slate-500">${r.old_stop.toFixed(2)}</span>
+                  {' → '}
+                  <strong className="text-amber-700">${r.new_stop.toFixed(2)}</strong>
+                </span>
+                <span className="font-mono text-slate-500">
+                  {r.date} · {r.reason ?? 'Trailing stop updated'}
+                </span>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
 
       {/* Top Ranked Signal Candidates from Latest Session */}
       <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
