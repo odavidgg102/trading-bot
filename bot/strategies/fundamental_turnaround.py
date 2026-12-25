@@ -41,7 +41,7 @@ from strategies._sec_fundamentals import (
     get_fundamental_timeline,
     prefetch_fundamental_timelines,
 )
-from strategies.base import resolve_bool_override
+from strategies._common import resolve_bool_override
 from strategies.reversal_breakout import ReversalBreakoutConfig, ReversalBreakoutStrategy
 from time_utils import day_i64_to_str, to_day_i64
 
