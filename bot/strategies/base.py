@@ -214,20 +214,6 @@ class BaseStrategy(ABC):
         """Portfolio equity fraction risked per trade when using fixed-stop sizing."""
         return 0.01
 
-    def position_risk_multiplier(
-        self,
-        open_positions: list[dict[str, Any]],
-        equity: float,
-        peak_equity: float,
-        cfg: Any,
-    ) -> float:
-        """
-        Optional portfolio-level risk scaling multiplier in `[0.0, 1.0]` applied
-        to `entry_risk_pct` (e.g., open-heat cap and equity drawdown throttle).
-        Returning `0.0` blocks new entries when the portfolio risk budget is full.
-        """
-        return 1.0
-
     @abstractmethod
     def evaluate_entry(
         self,
@@ -403,27 +389,6 @@ class BaseStrategy(ABC):
     def min_cash_sweep_usd(self, cfg: Any) -> float:
         """Minimum idle USD required before sweeping cash into `cash_sweep_ticker` (0 = sweep all whole shares)."""
         return 0.0
-
-    def cash_sweep_regime_ok(
-        self,
-        cfg: Any,
-        bench_close: pd.Series | None,
-        sweep_close: pd.Series | None,
-        session_day_i64: int,
-    ) -> bool:
-        """Optional regime gate allowing idle cash to be swept into `cash_sweep_ticker` (default True)."""
-        return True
-
-    def should_exit_cash_sweep(
-        self,
-        pos: dict[str, Any],
-        cfg: Any,
-        bench_close: pd.Series | None,
-        sweep_close: pd.Series | None,
-        session_day_i64: int,
-    ) -> tuple[bool, str]:
-        """Optional exit hook for an existing cash-sweep position (returns `(should_exit, reason)`)."""
-        return False, ""
 
     def leveraged_etf_for_candidate(self, cand: dict[str, Any], cfg: Any) -> str | None:
         """Optional real 2x leveraged single-stock ETF ticker to use instead of `cand['ticker']`."""

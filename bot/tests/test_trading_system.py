@@ -2068,15 +2068,7 @@ def test_reversal_breakout_squeeze_base_and_report_init_stop():
     assert cfg.base_window == 20
     assert cfg.bbw_median_window == 126
     assert cfg.trail_atr_mult == pytest.approx(4.0)
-    assert cfg.chandelier_atr_mult == pytest.approx(4.0)
-    assert cfg.max_breakout_ext_atr == pytest.approx(2.5)
-    assert cfg.use_sector_rs_rank is True
-    assert cfg.max_portfolio_heat_pct == pytest.approx(0.12)
-    assert cfg.dd_throttle_pct == pytest.approx(0.15)
-    assert cfg.dd_risk_scale == pytest.approx(0.5)
-    assert cfg.sweep_regime_mode == "sma200"
-    assert cfg.sweep_exit_to_cash is True
-    assert cfg.sweep_exit_confirm_bars == 5
+    assert cfg.chandelier_atr_mult == pytest.approx(0.0)
     assert cfg.be_lock_r == pytest.approx(2.5)
     assert cfg.be_lock_buffer_pct == pytest.approx(0.0025)
     assert cfg.be_risk_atr_cap == pytest.approx(2.5)
@@ -2317,8 +2309,7 @@ def test_reversal_breakout_causality_spy_regime_and_zigzag_trail():
     res_pre_be = strat.update_trailing_stop(pos_pre_be, df_trail, t_dates[-1], cfg)
     assert res_pre_be is None or "new_stop" not in res_pre_be
 
-    # Post-BE position ratchets upward via hybrid Chandelier (default 4.0x ATR14)
-    # and falls back to confirmed ZigZag higher swing low when Chandelier is disabled
+    # Post-BE position ratchets upward on confirmed higher swing low >= net BE floor
     pos = {
         "entry_date": t_dates[0].strftime("%Y-%m-%d"),
         "entry_price": 100.0,
@@ -2329,14 +2320,7 @@ def test_reversal_breakout_causality_spy_regime_and_zigzag_trail():
     assert res is not None
     assert res["new_stop"] > 100.25
     assert res["new_stop"] < float(df_trail["Close"].iloc[-1])
-    assert "Chandelier" in res["reason"]
-
-    cfg_zz_only = ReversalBreakoutConfig(**{**cfg.__dict__, "chandelier_atr_mult": 0.0})
-    res_zz = strat.update_trailing_stop(pos, df_trail, t_dates[-1], cfg_zz_only)
-    assert res_zz is not None
-    assert res_zz["new_stop"] > 100.25
-    assert res_zz["new_stop"] < res["new_stop"]
-    assert "Higher swing low @" in res_zz["reason"]
+    assert "Higher swing low @" in res["reason"]
 
     # Optional legacy Stage 1: Failed-breakout exit (off by default, tested when enabled)
     cfg_legacy_exit = ReversalBreakoutConfig(
@@ -2437,7 +2421,7 @@ def test_reversal_breakout_causality_spy_regime_and_zigzag_trail():
     assert res_chan is not None and res_chan["new_stop"] > 100.25
     assert "Chandelier" in res_chan["reason"]
 
-    # Stage 3b: Post-BE trail beats flat BE lock once trade is well past +2.5R
+    # Stage 3b: Higher ZigZag swing low beats BE lock once trade is well past +2.5R
     pos_be_vs_zz = {
         "entry_date": t_dates[0].strftime("%Y-%m-%d"),
         "entry_price": 100.0,
@@ -2445,10 +2429,7 @@ def test_reversal_breakout_causality_spy_regime_and_zigzag_trail():
         "current_stop": 85.0,
         "bars_held": 89,
     }
-    res_chan_wins = strat.update_trailing_stop(pos_be_vs_zz, df_trail, t_dates[-1], cfg)
-    assert res_chan_wins is not None and res_chan_wins["new_stop"] > 100.25
-    assert "Chandelier" in res_chan_wins["reason"]
-    res_zz_wins = strat.update_trailing_stop(pos_be_vs_zz, df_trail, t_dates[-1], cfg_zz_only)
+    res_zz_wins = strat.update_trailing_stop(pos_be_vs_zz, df_trail, t_dates[-1], cfg)
     assert res_zz_wins is not None and res_zz_wins["new_stop"] > 100.25
     assert "Higher swing low @" in res_zz_wins["reason"]
 
@@ -2869,78 +2850,5 @@ def test_github_exchange_snapshot_falls_back_to_exact_git_blob_on_503(monkeypatc
     with pytest.raises(requests.HTTPError, match="404"):
         _fetch_github_exchange_snapshot(sha, pd.Timestamp("2024-06-01"))
     assert git_calls == []
-
-
-def test_reversal_breakout_structural_method_upgrades():
-    from portfolio_bot import _canonical_sector_key
-    from strategies.reversal_breakout import ReversalBreakoutConfig, ReversalBreakoutStrategy
-    from time_utils import to_day_i64
-
-    strat = ReversalBreakoutStrategy()
-    cfg = strat.prepare_config()
-
-    # 1. Anti-chase breakout extension guard rejects parabolic bars > 2.5x ATR14 past base_high
-    df_ext = _build_reversal_squeeze_df("EXT", breakout_close=118.0)
-    assert strat.evaluate_entry(df_ext, df_ext["Date"].iloc[-1], cfg)["date"] is None
-    cfg_no_ext = ReversalBreakoutConfig(**{**cfg.__dict__, "max_breakout_ext_atr": 0.0})
-    assert strat.evaluate_entry(df_ext, df_ext["Date"].iloc[-1], cfg_no_ext)["date"] is not None
-
-    # 2. Equal-weight ordinal rank sum blends turnaround_lead_score and sector_rs_pct
-    c_weak_sec = {"ticker": "WEAK", "turnaround_lead_score": 0.50, "sector_rs_pct": -12.0, "accum_ratio": 1.5}
-    c_balanced = {"ticker": "BAL_", "turnaround_lead_score": 0.45, "sector_rs_pct": 14.0, "accum_ratio": 1.2}
-    c_laggard = {"ticker": "LAG_", "turnaround_lead_score": 0.10, "sector_rs_pct": 2.0, "accum_ratio": 4.0}
-    ranked = strat.rank_candidates([c_weak_sec, c_laggard, c_balanced])
-    assert ranked[0]["ticker"] == "BAL_"
-    assert ranked[-1]["ticker"] == "LAG_"
-    strat._use_sector_rs_rank = False
-    ranked_off = strat.rank_candidates([c_weak_sec, c_laggard, c_balanced])
-    assert ranked_off[0]["ticker"] == "WEAK"
-    strat._use_sector_rs_rank = True
-
-    # 3. Portfolio open-heat cap (BE-locked positions = 0 heat) & drawdown throttle
-    # Un-trailed position risking $4,000 on $100k = 4% heat -> 8% remaining -> mult=1.0
-    pos_open = [{"ticker": "A", "shares": 200, "entry_price": 100.0, "current_stop": 80.0, "is_cash_sweep": False}]
-    pos_be = [{"ticker": "B", "shares": 500, "entry_price": 100.0, "current_stop": 100.25, "is_cash_sweep": False}]
-    assert strat.position_risk_multiplier(pos_open + pos_be, 100_000.0, 105_000.0, cfg) == pytest.approx(1.0)
-    # 15%+ drawdown halves risk multiplier to dd_risk_scale (0.5)
-    assert strat.position_risk_multiplier(pos_open + pos_be, 85_000.0, 100_000.0, cfg) == pytest.approx(0.5)
-    # 6 un-trailed positions at 2% risk each = 12% full heat -> blocks new entries (mult=0.0)
-    full_heat = [
-        {"ticker": f"H{i}", "shares": 100, "entry_price": 100.0, "current_stop": 80.0, "is_cash_sweep": False}
-        for i in range(6)
-    ]
-    assert strat.position_risk_multiplier(full_heat, 100_000.0, 100_000.0, cfg) == pytest.approx(0.0)
-
-    # 4. Canonical sector ETF key merges Nasdaq/Finviz aliases
-    assert _canonical_sector_key("Consumer Services") == "XLY"
-    assert _canonical_sector_key("Consumer Discretionary") == "XLY"
-    assert _canonical_sector_key("Consumer Durables") == "XLY"
-    assert _canonical_sector_key("Public Utilities") == "XLU"
-    assert _canonical_sector_key("Capital Goods") == "XLI"
-    assert _canonical_sector_key("Transportation") == "XLI"
-    assert _canonical_sector_key("Unknown") == ""
-
-    # 5. Cash-sweep SMA200 regime gate & 5-bar exit hysteresis
-    dates_sw = pd.bdate_range("2024-01-02", periods=260)
-    vals_bull = np.linspace(300.0, 420.0, 260)
-    vals_bear = np.concatenate([np.full(220, 400.0), np.full(40, 340.0)])
-    ser_bull = pd.Series(vals_bull, index=dates_sw)
-    ser_bear = pd.Series(vals_bear, index=dates_sw)
-    day_end = to_day_i64(dates_sw[-1].strftime("%Y-%m-%d"))
-
-    assert strat.cash_sweep_regime_ok(cfg, None, ser_bull, day_end) is True
-    assert strat.cash_sweep_regime_ok(cfg, None, ser_bear, day_end) is False
-
-    sw_pos = {"ticker": "QQQ", "is_cash_sweep": True, "sweep_below_regime_streak": 0}
-    for step in range(1, 5):
-        do_exit, reason = strat.should_exit_cash_sweep(sw_pos, cfg, None, ser_bear, day_end)
-        assert do_exit is False and reason == ""
-        assert sw_pos["sweep_below_regime_streak"] == step
-    # Recovery resets streak to avoid whipsaw exits
-    assert strat.should_exit_cash_sweep(sw_pos, cfg, None, ser_bull, day_end) == (False, "")
-    assert sw_pos["sweep_below_regime_streak"] == 0
-    for _ in range(4):
-        assert strat.should_exit_cash_sweep(sw_pos, cfg, None, ser_bear, day_end)[0] is False
-    assert strat.should_exit_cash_sweep(sw_pos, cfg, None, ser_bear, day_end) == (True, "CASH_SWEEP_REGIME_EXIT")
 
 

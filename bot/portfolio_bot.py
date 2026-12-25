@@ -941,14 +941,6 @@ def _close_position_record(
     return trade_rec, cash_delta
 
 
-def _canonical_sector_key(sector: Any) -> str:
-    """Map raw Nasdaq/Finviz sector labels to canonical SPDR ETF keys so caps cannot be bypassed."""
-    raw = str(sector or "").strip().lower()
-    if not raw or raw == "unknown":
-        return ""
-    return SECTOR_TO_ETF.get(raw, raw)
-
-
 def _is_cash_sweep_pos(pos: dict[str, Any]) -> bool:
     return bool(pos.get("is_cash_sweep", False))
 
@@ -1448,47 +1440,12 @@ def step_portfolio_session(
 
         open_px, low_px, cur_close, vol_px, _, bars, precomp = exec_bar
 
-        # Cash sweep position (e.g. QQQ): mark-to-market; optionally exit to cash on confirmed bear regime
+        # Cash sweep position (e.g. QQQ): mark-to-market only (no trailing stop)
         if _is_cash_sweep_pos(pos):
             pos["current_price"] = round(cur_close, 2)
             pos["bars_held"] = int(pos.get("bars_held", 0)) + 1
             pos["unrealized_pnl_usd"] = round((cur_close - float(pos["entry_price"])) * int(pos["shares"]), 2)
             pos["unrealized_pnl_pct"] = round(((cur_close / float(pos["entry_price"])) - 1.0) * 100.0, 2)
-            sweep_ser = qqq_close_ser if (tk == "QQQ" and qqq_close_ser is not None and not qqq_close_ser.empty) else (
-                pd.Series(bars["Close"].to_numpy(dtype=float), index=pd.DatetimeIndex(bars["Date"]))
-                if (bars is not None and not bars.empty)
-                else None
-            )
-            should_exit_sw, sw_reason = strategy.should_exit_cash_sweep(
-                pos=pos,
-                cfg=cfg,
-                bench_close=spy_close_ser,
-                sweep_close=sweep_ser,
-                session_day_i64=session_day_i64,
-            )
-            if should_exit_sw and vol_px > 0:
-                slip_sw = SLIPPAGE_BPS / 10_000.0
-                sw_exit_fill = round(max(0.01, cur_close * (1.0 - slip_sw)), 4)
-                trade_rec, cash_delta = _close_position_record(
-                    pos=pos,
-                    exit_fill=sw_exit_fill,
-                    exit_reason=sw_reason or "CASH_SWEEP_REGIME_EXIT",
-                    session_date=session_date,
-                    session_fx=session_fx,
-                    tax_ledger=tax_ledger,
-                    bars_held_override=max(1, int(pos.get("bars_held", 0))),
-                )
-                trade_rec["is_cash_sweep"] = True
-                cash = round(cash + cash_delta, 2)
-                closed_trades.append(trade_rec)
-                new_exits.append(trade_rec)
-                redeemed_sweep_this_session = True
-                _log(
-                    "sweep",
-                    f"{session_str} EXIT {tk} ({trade_rec['exit_reason']}) {trade_rec['shares']}sh @ ${sw_exit_fill:.2f} | "
-                    f"net=${trade_rec['net_usd_gain']:+,.2f} | tax=${trade_rec['tax_delta_usd']:+,.2f}",
-                )
-                continue
             surviving_positions.append(pos)
             continue
 
@@ -1992,9 +1949,6 @@ def step_portfolio_session(
 
         # Normalize by ticker first so even custom strategies without tiebreakers stay deterministic
         candidates.sort(key=lambda c: str(c.get("ticker", "")))
-        # Ensure strategy sees config preference for multi-factor sector RS ranking
-        if hasattr(cfg, "use_sector_rs_rank"):
-            setattr(strategy, "_use_sector_rs_rank", bool(getattr(cfg, "use_sector_rs_rank", True)))
         # Deterministic strategy sort (best candidate first; supports cross-sectional ranking)
         candidates = strategy.rank_candidates(candidates)
 
@@ -2097,8 +2051,8 @@ def step_portfolio_session(
         for p in open_positions:
             if _is_cash_sweep_pos(p):
                 continue
-            sec_k = _canonical_sector_key(p.get("sector"))
-            if sec_k:
+            sec_k = str(p.get("sector") or "").strip().lower()
+            if sec_k and sec_k != "unknown":
                 sector_counts[sec_k] = sector_counts.get(sec_k, 0) + 1
     stopped_recent: set[str] = set()
     if cooldown_days > 0 and closed_trades:
@@ -2137,7 +2091,9 @@ def step_portfolio_session(
             if log_verbose:
                 _log("entry", f"SKIP {cand_tk}: post-stopout cooldown ({cooldown_days}b active)")
             continue
-        cand_sec = _canonical_sector_key(cand.get("sector"))
+        cand_sec = str(cand.get("sector") or "").strip().lower()
+        if cand_sec == "unknown":
+            cand_sec = ""
         if (
             max_per_sector is not None
             and max_per_sector > 0
@@ -2204,28 +2160,13 @@ def step_portfolio_session(
                 max_position_weight=max_pos_weight,
             )
         else:
-            peak_eq_now = max([float(p["equity"]) for p in equity_curve] + [INITIAL_CAPITAL, current_equity])
-            base_risk_pct = float(strategy.entry_risk_pct(cand, cfg))
-            risk_mult = float(
-                strategy.position_risk_multiplier(
-                    open_positions=open_positions,
-                    equity=current_equity,
-                    peak_equity=peak_eq_now,
-                    cfg=cfg,
-                )
-            )
-            eff_risk_pct = base_risk_pct * max(0.0, risk_mult)
-            if eff_risk_pct < 0.002:
-                if log_verbose:
-                    _log("entry", f"SKIP {exec_tk}: portfolio risk/heat cap reached (mult={risk_mult:.2f})")
-                continue
             shares, fill_price, entry_comm = compute_shares_for_entry(
                 equity=current_equity,
                 cash=available_cash,
                 raw_entry_price=exec_price,
                 initial_stop=initial_stop,
                 avg_dollar_volume=exec_dv,
-                risk_pct=eff_risk_pct,
+                risk_pct=float(strategy.entry_risk_pct(cand, cfg)),
                 max_position_weight=max_pos_weight,
             )
         if shares <= 0:
@@ -2333,50 +2274,25 @@ def step_portfolio_session(
             f"conv={pos_rec['conviction']:.1f} | pot={pos_rec['potential']:.1f}%{w_tag} | cash_left=${cash:,.2f}",
         )
 
-    # Park remaining idle cash into default QQQ sweep only when sweep regime allows
+    # Park remaining idle cash into default QQQ sweep
     if sweep_ticker and not redeemed_sweep_this_session and cash > MIN_COMMISSION and (sweep_min_usd <= 0.0 or cash >= sweep_min_usd):
-        sweep_close_ser: pd.Series | None = qqq_close_ser if sweep_ticker == "QQQ" else None
-        if sweep_close_ser is None or sweep_close_ser.empty:
-            sw_bar = _lookup_bar_at_date(
-                ticker=sweep_ticker,
-                session_date=session_date,
-                session_day_i64=session_day_i64,
-                raw_market_data=raw_market_data,
-                precomputed_universe=precomputed_universe,
-                qqq_bars=qqq_bars,
-                strategy=strategy,
-                cfg=cfg,
-                bars_pre_finalized=bars_pre_finalized,
-                is_backtest=is_backtest,
-            )
-            if sw_bar is not None and sw_bar[5] is not None and not sw_bar[5].empty:
-                sweep_close_ser = pd.Series(
-                    sw_bar[5]["Close"].to_numpy(dtype=float),
-                    index=pd.DatetimeIndex(sw_bar[5]["Date"]),
-                )
-        if strategy.cash_sweep_regime_ok(
-            cfg=cfg,
-            bench_close=spy_close_ser,
-            sweep_close=sweep_close_ser,
+        cash = _sweep_idle_cash_to_etf(
+            sweep_ticker=sweep_ticker,
+            cash=cash,
+            min_sweep_usd=sweep_min_usd,
+            open_positions=open_positions,
+            new_entries=new_entries,
+            session_date=session_date,
             session_day_i64=session_day_i64,
-        ):
-            cash = _sweep_idle_cash_to_etf(
-                sweep_ticker=sweep_ticker,
-                cash=cash,
-                min_sweep_usd=sweep_min_usd,
-                open_positions=open_positions,
-                new_entries=new_entries,
-                session_date=session_date,
-                session_day_i64=session_day_i64,
-                session_fx=session_fx,
-                raw_market_data=raw_market_data,
-                precomputed_universe=precomputed_universe,
-                qqq_bars=qqq_bars,
-                strategy=strategy,
-                cfg=cfg,
-                bars_pre_finalized=bars_pre_finalized,
-                is_backtest=is_backtest,
-            )
+            session_fx=session_fx,
+            raw_market_data=raw_market_data,
+            precomputed_universe=precomputed_universe,
+            qqq_bars=qqq_bars,
+            strategy=strategy,
+            cfg=cfg,
+            bars_pre_finalized=bars_pre_finalized,
+            is_backtest=is_backtest,
+        )
 
     # ------------------------------------------------------------------
     # 4. Update Equity Curve & Summary
