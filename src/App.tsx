@@ -1,5 +1,5 @@
-import { useMemo, useState } from 'react';
-import { Upload } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { AlertCircle, Upload } from 'lucide-react';
 import { Header } from './components/Header';
 import { ImportModal } from './components/ImportModal';
 import { OverviewTab } from './components/OverviewTab';
@@ -17,6 +17,7 @@ import {
 const STORAGE_ACCOUNTS_KEY = 'breakout_ledger_accounts_v2';
 const LEGACY_DAILY_KEY = 'breakout_ledger_daily_v1';
 const LEGACY_WEEKLY_KEY = 'breakout_ledger_weekly_v1';
+const BUNDLED_BACKTEST_URL = '/assets/aistudio/test_sim_2014-01-01_to_2026-12-14_716e4b60.json';
 
 interface StoredAccounts {
   accounts: Record<string, PortfolioState>;
@@ -69,15 +70,76 @@ function loadStoredAccounts(): StoredAccounts {
   return { accounts: {}, isCustom: false };
 }
 
+function DashboardSkeleton() {
+  return (
+    <div className="space-y-6 animate-pulse" aria-label="Loading backtest report">
+      <div className="flex items-center justify-between gap-4 pb-4 border-b border-slate-200">
+        <div className="h-9 w-56 bg-slate-200/80 rounded-lg" />
+        <div className="h-4 w-72 bg-slate-200/70 rounded" />
+      </div>
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        {[0, 1, 2, 3].map((idx) => (
+          <div key={idx} className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
+            <div className="h-3.5 w-28 bg-slate-200/80 rounded" />
+            <div className="h-7 w-36 bg-slate-200 rounded" />
+            <div className="h-3.5 w-44 bg-slate-100 rounded" />
+            <div className="h-3 w-40 bg-slate-100 rounded" />
+          </div>
+        ))}
+      </div>
+      <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+        <div className="flex items-center justify-between">
+          <div className="h-5 w-64 bg-slate-200 rounded" />
+          <div className="h-8 w-52 bg-slate-100 rounded-md" />
+        </div>
+        <div className="h-[310px] w-full bg-slate-50 rounded-lg" />
+      </div>
+    </div>
+  );
+}
+
 export default function App() {
   const initial = useMemo(() => loadStoredAccounts(), []);
   const [accountsMap, setAccountsMap] = useState<Record<string, PortfolioState>>(initial.accounts);
   const [isCustomData, setIsCustomData] = useState<boolean>(initial.isCustom);
+  const [loadingBundled, setLoadingBundled] = useState<boolean>(Object.keys(initial.accounts).length === 0);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   const accountKeys = Object.keys(accountsMap);
   const [selectedAccount, setSelectedAccount] = useState<string>(accountKeys[0] ?? '');
   const [activeTab, setActiveTab] = useState<DashboardTab>('overview');
   const [importOpen, setImportOpen] = useState(false);
+
+  const loadBundledBacktest = useCallback(async (signal?: AbortSignal) => {
+    setLoadingBundled(true);
+    setLoadError(null);
+    try {
+      const res = await fetch(BUNDLED_BACKTEST_URL, { signal });
+      if (!res.ok) {
+        throw new Error(`Unable to load bundled backtest (HTTP ${res.status}).`);
+      }
+      const raw = await res.json();
+      const normalized = normalizePortfolioState(raw);
+      const key = getAccountKey(normalized);
+      setAccountsMap({ [key]: normalized });
+      setIsCustomData(false);
+      setSelectedAccount(key);
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      setLoadError(err instanceof Error ? err.message : 'Failed to load bundled backtest snapshot.');
+    } finally {
+      if (!signal?.aborted) {
+        setLoadingBundled(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    if (Object.keys(initial.accounts).length > 0) return;
+    const controller = new AbortController();
+    void loadBundledBacktest(controller.signal);
+    return () => controller.abort();
+  }, [initial.accounts, loadBundledBacktest]);
 
   const accountsList = useMemo(() => Object.values(accountsMap), [accountsMap]);
   const isCompare = selectedAccount === 'compare' && accountsList.length >= 2 && activeTab === 'overview';
@@ -99,6 +161,7 @@ export default function App() {
     }
     setAccountsMap(base);
     setIsCustomData(true);
+    setLoadError(null);
     try {
       localStorage.setItem(STORAGE_ACCOUNTS_KEY, JSON.stringify(base));
     } catch {
@@ -114,6 +177,7 @@ export default function App() {
     setAccountsMap({});
     setIsCustomData(false);
     setSelectedAccount('');
+    setLoadError(null);
   };
 
   const handleSelectTab = (tab: DashboardTab) => {
@@ -122,6 +186,8 @@ export default function App() {
       setSelectedAccount(accountKeys[0] ?? '');
     }
   };
+
+  const isBacktest = activeSingleState?.metadata.mode?.toLowerCase() === 'backtest';
 
   return (
     <div className="min-h-screen bg-[#F8FAFC] text-slate-900">
@@ -134,24 +200,41 @@ export default function App() {
       <main className="max-w-[1440px] mx-auto px-6 py-6 space-y-6">
         <h1 className="sr-only">Breakout Ledger Multi-Strategy Portfolio Dashboard</h1>
 
-        {!activeSingleState ? (
+        {loadingBundled && !activeSingleState ? (
+          <DashboardSkeleton />
+        ) : !activeSingleState ? (
           <section className="bg-white border border-slate-200 rounded-xl p-10 text-center max-w-xl mx-auto mt-10">
             <Upload className="w-7 h-7 text-slate-400 mx-auto" />
             <h2 className="mt-4 font-display text-base font-semibold text-slate-900">
               No strategy accounts loaded
             </h2>
             <p className="mt-1.5 text-xs text-slate-500">
-              No bundled sample strategies are loaded. Import one or more{' '}
-              <code className="font-mono text-slate-700">portfolio_state.json</code> or{' '}
-              <code className="font-mono text-slate-700">test_*.json</code> files exported by the bot to view analytics.
+              Load the bundled <code className="font-mono text-slate-700">reversal_breakout</code> 2014–2026 backtest snapshot, or import one or more{' '}
+              <code className="font-mono text-slate-700">portfolio_state.json</code> /{' '}
+              <code className="font-mono text-slate-700">test_*.json</code> files exported by the bot.
             </p>
-            <button
-              type="button"
-              onClick={() => setImportOpen(true)}
-              className="mt-5 px-4 py-2 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 transition-colors cursor-pointer"
-            >
-              Import Bot JSON
-            </button>
+            {loadError && (
+              <div className="mt-4 p-3 rounded-lg border border-red-200 bg-red-50 flex items-center justify-center gap-2 text-xs text-red-700">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <span>{loadError}</span>
+              </div>
+            )}
+            <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
+              <button
+                type="button"
+                onClick={() => void loadBundledBacktest()}
+                className="px-4 py-2 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 transition-colors cursor-pointer"
+              >
+                Load Bundled Backtest
+              </button>
+              <button
+                type="button"
+                onClick={() => setImportOpen(true)}
+                className="px-4 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors cursor-pointer"
+              >
+                Import Bot JSON
+              </button>
+            </div>
           </section>
         ) : (
           <>
@@ -190,25 +273,23 @@ export default function App() {
               </div>
 
               <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 font-mono tabular-nums">
-                <span>Imported Bot JSON</span>
+                <span>{isCustomData ? 'Imported JSON' : 'Bundled Backtest'}</span>
+                <span aria-hidden="true">·</span>
+                <span>{isBacktest ? 'BACKTEST' : activeSingleState.metadata.mode.toUpperCase()}</span>
                 <span aria-hidden="true">·</span>
                 <span>Session {activeSingleState.metadata.last_processed_date ?? 'N/A'}</span>
                 <span aria-hidden="true">·</span>
                 <span>{activeSingleState.metadata.execution_timezone}</span>
                 <span aria-hidden="true">·</span>
-                <span>$100,000 Base</span>
-                {isCustomData && (
-                  <>
-                    <span aria-hidden="true">·</span>
-                    <button
-                      type="button"
-                      onClick={handleClearAccounts}
-                      className="font-sans text-slate-700 hover:text-slate-900 underline underline-offset-2 cursor-pointer"
-                    >
-                      Clear Data
-                    </button>
-                  </>
-                )}
+                <span>${activeSingleState.metadata.initial_capital.toLocaleString('en-US')} Base</span>
+                <span aria-hidden="true">·</span>
+                <button
+                  type="button"
+                  onClick={handleClearAccounts}
+                  className="font-sans text-slate-700 hover:text-slate-900 underline underline-offset-2 cursor-pointer"
+                >
+                  Clear Data
+                </button>
               </div>
             </div>
 

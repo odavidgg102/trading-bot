@@ -36,6 +36,15 @@ export interface OpenPosition {
   conviction: number;
   headroom_r: number;
   is_recovery_base: boolean;
+  is_cash_sweep?: boolean;
+  pattern_type?: string;
+  near_52w_high?: number;
+  prior_drawdown_pct?: number;
+  trough_age?: number;
+  stop_distance_pct?: number;
+  allocated_weight_pct?: number;
+  sma200?: number;
+  atr14?: number;
   stop_history: StopRatchetEvent[];
 }
 
@@ -81,6 +90,7 @@ export interface ClosedTrade {
   loss_offset_applied_ils: number;
   tax_delta_ils: number;
   tax_delta_usd: number;
+  is_cash_sweep?: boolean;
 }
 
 export interface EquityPoint {
@@ -138,8 +148,16 @@ export interface PortfolioSummary {
   total_trades: number;
   closed_trades_count?: number;
   open_positions_count?: number;
+  stock_positions_count?: number;
+  cash_sweep_value?: number;
   wins: number;
   losses: number;
+  realized_wins?: number;
+  realized_losses?: number;
+  open_wins?: number;
+  open_losses?: number;
+  realized_pnl_usd?: number;
+  unrealized_pnl_usd?: number;
   win_rate_pct: number;
   profit_factor: number;
   avg_win_usd: number;
@@ -307,6 +325,15 @@ export function normalizePortfolioState(raw: unknown): PortfolioState {
         conviction: finiteNum(p.conviction, 0),
         headroom_r: finiteNum(p.headroom_r, 0),
         is_recovery_base: Boolean(p.is_recovery_base),
+        is_cash_sweep: Boolean(p.is_cash_sweep),
+        ...(typeof p.pattern_type === 'string' ? { pattern_type: p.pattern_type } : {}),
+        ...(optionalFiniteNum(p.near_52w_high) !== undefined ? { near_52w_high: optionalFiniteNum(p.near_52w_high) } : {}),
+        ...(optionalFiniteNum(p.prior_drawdown_pct) !== undefined ? { prior_drawdown_pct: optionalFiniteNum(p.prior_drawdown_pct) } : {}),
+        ...(optionalFiniteNum(p.trough_age) !== undefined ? { trough_age: optionalFiniteNum(p.trough_age) } : {}),
+        ...(optionalFiniteNum(p.stop_distance_pct) !== undefined ? { stop_distance_pct: optionalFiniteNum(p.stop_distance_pct) } : {}),
+        ...(optionalFiniteNum(p.allocated_weight_pct) !== undefined ? { allocated_weight_pct: optionalFiniteNum(p.allocated_weight_pct) } : {}),
+        ...(optionalFiniteNum(p.sma200) !== undefined ? { sma200: optionalFiniteNum(p.sma200) } : {}),
+        ...(optionalFiniteNum(p.atr14) !== undefined ? { atr14: optionalFiniteNum(p.atr14) } : {}),
         stop_history: Array.isArray(p.stop_history) ? (p.stop_history as StopRatchetEvent[]) : [],
       };
     }),
@@ -348,6 +375,7 @@ export function normalizePortfolioState(raw: unknown): PortfolioState {
         loss_offset_applied_ils: finiteNum(t.loss_offset_applied_ils, 0),
         tax_delta_ils: finiteNum(t.tax_delta_ils, 0),
         tax_delta_usd: finiteNum(t.tax_delta_usd, 0),
+        is_cash_sweep: Boolean(t.is_cash_sweep) || t.exit_reason === 'CASH_SWEEP_FUND_ENTRY',
       };
     }),
     tax_ledger: {
@@ -405,8 +433,16 @@ export function normalizePortfolioState(raw: unknown): PortfolioState {
       total_trades: finiteNum(sumRaw.total_trades, 0),
       closed_trades_count: finiteNum(sumRaw.closed_trades_count, finiteNum(sumRaw.total_trades, 0)),
       open_positions_count: finiteNum(sumRaw.open_positions_count, obj.open_positions.length),
+      ...(optionalFiniteNum(sumRaw.stock_positions_count) !== undefined ? { stock_positions_count: optionalFiniteNum(sumRaw.stock_positions_count) } : {}),
+      ...(optionalFiniteNum(sumRaw.cash_sweep_value) !== undefined ? { cash_sweep_value: optionalFiniteNum(sumRaw.cash_sweep_value) } : {}),
       wins: finiteNum(sumRaw.wins, 0),
       losses: finiteNum(sumRaw.losses, 0),
+      ...(optionalFiniteNum(sumRaw.realized_wins) !== undefined ? { realized_wins: optionalFiniteNum(sumRaw.realized_wins) } : {}),
+      ...(optionalFiniteNum(sumRaw.realized_losses) !== undefined ? { realized_losses: optionalFiniteNum(sumRaw.realized_losses) } : {}),
+      ...(optionalFiniteNum(sumRaw.open_wins) !== undefined ? { open_wins: optionalFiniteNum(sumRaw.open_wins) } : {}),
+      ...(optionalFiniteNum(sumRaw.open_losses) !== undefined ? { open_losses: optionalFiniteNum(sumRaw.open_losses) } : {}),
+      ...(optionalFiniteNum(sumRaw.realized_pnl_usd) !== undefined ? { realized_pnl_usd: optionalFiniteNum(sumRaw.realized_pnl_usd) } : {}),
+      ...(optionalFiniteNum(sumRaw.unrealized_pnl_usd) !== undefined ? { unrealized_pnl_usd: optionalFiniteNum(sumRaw.unrealized_pnl_usd) } : {}),
       win_rate_pct: finiteNum(sumRaw.win_rate_pct, 0),
       profit_factor: finiteNum(sumRaw.profit_factor, 0),
       avg_win_usd: finiteNum(sumRaw.avg_win_usd, 0),

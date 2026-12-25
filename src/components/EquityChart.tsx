@@ -546,26 +546,34 @@ export function EquityChart({ series }: EquityChartProps) {
             )}
 
             {/* X-Axis date labels */}
-            {chartStats.timeline.map((d, idx) => {
+            {(() => {
               const len = chartStats.timeline.length;
-              const show =
-                idx === 0 ||
-                idx === len - 1 ||
-                (len > 5 && idx === Math.floor(len / 2));
-              if (!show) return null;
-              const anchor = idx === 0 ? 'start' : idx === len - 1 ? 'end' : 'middle';
-              return (
-                <text
-                  key={d}
-                  x={chartStats.xAt(idx)}
-                  y={ddHeight - 2}
-                  textAnchor={anchor}
-                  className="fill-slate-400 text-[10px] font-mono tabular-nums"
-                >
-                  {d}
-                </text>
-              );
-            })}
+              const targetTicks = Math.min(len, len > 500 ? 7 : len > 60 ? 5 : 3);
+              const tickIndices = new Set<number>();
+              if (len <= 1) {
+                tickIndices.add(0);
+              } else {
+                for (let t = 0; t < targetTicks; t += 1) {
+                  tickIndices.add(Math.round((t / (targetTicks - 1)) * (len - 1)));
+                }
+              }
+              return Array.from(tickIndices).map((idx) => {
+                const d = chartStats.timeline[idx];
+                const label = len > 500 ? d.slice(0, 4) : d;
+                const anchor = idx === 0 ? 'start' : idx === len - 1 ? 'end' : 'middle';
+                return (
+                  <text
+                    key={`${d}-${idx}`}
+                    x={chartStats.xAt(idx)}
+                    y={ddHeight - 2}
+                    textAnchor={anchor}
+                    className="fill-slate-400 text-[10px] font-mono tabular-nums"
+                  >
+                    {label}
+                  </text>
+                );
+              });
+            })()}
           </svg>
         </div>
       </div>
