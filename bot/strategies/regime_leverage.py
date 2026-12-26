@@ -752,6 +752,6 @@ class TqqqQqqEmaStayRelVolStrategy(_RegimeLeverageBase):
     _default_defensive = (("QQQ", 1.0),)
     _default_ma_type = "ema"
     _default_rel_vol_window = 252
-    _default_vol_cap = 1.0
+    _default_vol_cap = 500.0
     _default_vol_hyst = 0.30
     _default_require_neg_ret_for_vol_exit = True
