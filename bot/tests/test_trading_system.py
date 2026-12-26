@@ -2018,6 +2018,7 @@ def test_trend_momentum_defaults_sizing_and_math():
     cfg = strat.prepare_config()
     assert strat.name == "trend_momentum"
     assert strat.timeframe == "daily"
+    assert strat.universe_scope == "sp500"
     assert strat.max_positions(cfg) == 10
     assert strat.max_position_weight(cfg) == pytest.approx(0.12)
     assert strat.max_positions_per_sector(cfg) == 4
@@ -2027,18 +2028,22 @@ def test_trend_momentum_defaults_sizing_and_math():
     assert cfg.skip_bars == 21
     assert cfg.vol_window == 126
     assert cfg.vol_floor == pytest.approx(0.15)
+    assert cfg.max_vol_ann == pytest.approx(0.60)
     assert cfg.sma_window == 200
-    assert cfg.rank_hold_mult == pytest.approx(3.0)
-    assert cfg.rank_hold_limit == 30
+    assert cfg.rank_hold_mult == pytest.approx(5.0)
+    assert cfg.rank_hold_limit == 50
     assert cfg.catastrophe_stop_pct == pytest.approx(0.25)
     assert cfg.min_price == pytest.approx(10.0)
-    assert cfg.min_dollar_vol == pytest.approx(15_000_000.0)
-    assert cfg.rank_mode == "vol_adj"
+    assert cfg.min_dollar_vol == pytest.approx(20_000_000.0)
+    assert cfg.rank_mode == "fip"
     assert cfg.regime_mode == "spy_sma200"
+    assert cfg.risk_off_action == "hold"
 
-    # Vol floor prevents buyout-pin zero-vol blowup
-    assert _score_candidate(0.30, 0.01, cfg) == pytest.approx(0.30 / 0.15)
-    assert _score_candidate(0.30, 0.30, cfg) == pytest.approx(1.0)
+    # Vol floor prevents buyout-pin zero-vol blowup; FIP rewards smoother positive-day trends
+    assert _score_candidate(0.30, 0.01, cfg, pos_frac=0.60) == pytest.approx((0.30 / 0.15) * 0.60)
+    assert _score_candidate(0.30, 0.30, cfg, pos_frac=0.60) > _score_candidate(0.30, 0.30, cfg, pos_frac=0.40)
+    cfg_va = TrendMomentumConfig(**{**cfg.__dict__, "rank_mode": "vol_adj"})
+    assert _score_candidate(0.30, 0.30, cfg_va, pos_frac=0.40) == pytest.approx(1.0)
     cfg_raw = TrendMomentumConfig(**{**cfg.__dict__, "rank_mode": "raw"})
     assert _score_candidate(0.30, 0.01, cfg_raw) == pytest.approx(0.30)
 
@@ -2158,6 +2163,12 @@ def test_trend_momentum_causality_filters_and_regime_gating(monkeypatch):
     df_down = _build_trend_momentum_df("DOWN", start_price=200.0, daily_drift=-0.002)
     assert strat.evaluate_entry(df_down, df_down["Date"].iloc[-1], cfg)["date"] is None
 
+    # High-volatility binary flyer (>60% annualized vol) rejected
+    df_hivol = _build_trend_momentum_df("HIVOL", daily_drift=0.004, vol_amp=0.08)
+    assert strat.evaluate_entry(df_hivol, df_hivol["Date"].iloc[-1], cfg)["date"] is None
+    cfg_no_vcap = TrendMomentumConfig(**{**cfg.__dict__, "max_vol_ann": 0.0})
+    assert strat.evaluate_entry(df_hivol, df_hivol["Date"].iloc[-1], cfg_no_vcap)["date"] is not None
+
     # SPY <= SMA200 risk-off still RETURNS candidate (regime_ok=False) so intact leaders are NOT panic-sold,
     # while accept_candidate blocks NEW buys
     spy_bear = pd.Series([400.0] * b_idx + [300.0], index=dates)
@@ -2170,8 +2181,9 @@ def test_trend_momentum_causality_filters_and_regime_gating(monkeypatch):
     # TM_REGIME_MODE=off bypasses SPY gate; invalid env raises ValueError
     monkeypatch.setenv("TM_REGIME_MODE", "off")
     monkeypatch.setenv("TM_RANK_MODE", "raw")
+    monkeypatch.setenv("TM_RISK_OFF_ACTION", "exit")
     cfg_env = strat.prepare_config()
-    assert cfg_env.regime_mode == "off" and cfg_env.rank_mode == "raw"
+    assert cfg_env.regime_mode == "off" and cfg_env.rank_mode == "raw" and cfg_env.risk_off_action == "exit"
     cand_off = strat.evaluate_precomputed_entry(pre, b_idx, cfg_env, bench_close=spy_bear)
     assert cand_off is not None and cand_off["regime_ok"] is True
     monkeypatch.setenv("TM_RANK_MODE", "bogus")
@@ -2208,6 +2220,16 @@ def test_trend_momentum_rank_buffer_hysteresis_and_month_start_calendar():
     assert "KEEP" not in exits
     assert exits["DECAY"] == "RANK_DECAY_EXIT"
     assert exits["BROKEN"] == "TREND_BREAK_SMA200"
+
+    # risk_off_action='exit' exits all holdings when the universe signals regime_ok=False
+    cfg_ro_exit = TrendMomentumConfig(max_open_positions=2, rank_hold_mult=2.0, risk_off_action="exit")
+    ranked_bear = [{**c, "regime_ok": False} for c in ranked]
+    exits_ro, _ = strat.select_rank_decay_exits(due, ranked_bear, cfg_ro_exit)
+    assert exits_ro == {
+        "KEEP": "SPY_RISK_OFF_EXIT",
+        "DECAY": "SPY_RISK_OFF_EXIT",
+        "BROKEN": "SPY_RISK_OFF_EXIT",
+    }
 
 
 def test_compact_v2_portfolio_state_round_trip(tmp_path):

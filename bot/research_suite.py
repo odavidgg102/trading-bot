@@ -729,7 +729,7 @@ def run_full_replay_research(
     if base_cfg.max_tickers:
         universe = universe[: base_cfg.max_tickers]
     universe_set = set(universe)
-    sp500_u, _, _ = pb.get_historical_sp500_window_snapshots(start_ts, end_ts)
+    sp500_u, sp500_pit_snaps, _ = pb.get_historical_sp500_window_snapshots(start_ts, end_ts)
     sp500_set = set(sp500_u) & universe_set
     strategy.prepare_universe_metadata(universe, end_ts, cfg=base_cfg, sector_map=sector_map)
 
@@ -794,10 +794,17 @@ def run_full_replay_research(
     spy_close_arr = spy_bars["Close"].to_numpy(dtype=float)
     sessions = spy_bars[(spy_bars["Date"] >= start_ts) & (spy_bars["Date"] <= end_ts)]["Date"].tolist()
     pit_elig_snapshots = [(to_day_i64(snap_dt), members & universe_set) for snap_dt, members in pit_snapshots]
+    sp500_pit_elig = [(to_day_i64(snap_dt), members & universe_set) for snap_dt, members in sp500_pit_snaps]
+    is_sp500_scope = getattr(strategy, "universe_scope", "all") == "sp500"
+    default_pit_snaps = sp500_pit_elig if is_sp500_scope else pit_elig_snapshots
+    default_allowed = sp500_set if is_sp500_scope else None
 
     def _run(label: str, cfg: Any = base_cfg, **kw: Any) -> dict[str, Any]:
+        use_snaps = kw.pop("pit_snaps_override", default_pit_snaps)
+        if "allowed_tickers" not in kw:
+            kw["allowed_tickers"] = default_allowed
         st = _replay_once(
-            pb, strategy, cfg, sessions, pit_elig_snapshots, spy_bars, spy_dates_d, spy_close_arr,
+            pb, strategy, cfg, sessions, use_snaps, spy_bars, spy_dates_d, spy_close_arr,
             finalized_data, finalized_etfs, finalized_ref_bars, precomputed_universe,
             breakouts_by_day, breakout_tickers, sector_map, fx, **kw,
         )
@@ -809,7 +816,7 @@ def run_full_replay_research(
         )
         return st
 
-    print(f"[research] Baseline replay ({time.monotonic() - t0:.1f}s setup)...", flush=True)
+    print(f"[research] Baseline replay ({'sp500' if is_sp500_scope else 'all'}, {time.monotonic() - t0:.1f}s setup)...", flush=True)
     base_state = _run("BASELINE")
     base_sr = float(base_state["summary"].get("sharpe_ratio", 0.0))
     base_eq = float(base_state["summary"]["total_equity"])
@@ -858,12 +865,15 @@ def run_full_replay_research(
             # 3x3x3 = 27-point plateau grid across the core momentum parameters
             for mom_lb in (189, 252, 315):
                 for skip_b in (0, 21, 42):
-                    for hold_mult in (2.0, 3.0, 4.0):
+                    for hold_mult in (3.0, 5.0, 7.0):
                         combos.append({"mom_lookback": mom_lb, "skip_bars": skip_b, "rank_hold_mult": hold_mult})
             # Single-axis ablations & concentration sensitivity
             combos.extend([
+                {"rank_mode": "vol_adj"},
                 {"rank_mode": "raw"},
                 {"regime_mode": "off"},
+                {"risk_off_action": "exit"},
+                {"max_vol_ann": 0.0},
                 {"vol_window": 252},
                 {"max_open_positions": 8, "target_weight_pct": 0.125, "max_pos_weight": 0.15},
                 {"max_open_positions": 12, "target_weight_pct": round(1.0 / 12.0, 4), "max_pos_weight": 0.10},
@@ -952,14 +962,19 @@ def run_full_replay_research(
     if run_universes:
         print("[research] Attack 4: Universe cross-testing...", flush=True)
         univ_tests = [
-            ("all", None, None),
-            ("sp500_only", sp500_set, None),
-            ("ex_sp500_mid_small", universe_set - sp500_set, None),
-            ("ex_technology", None, {"Technology", "Information Technology"}),
+            ("sp500_only", sp500_set, None, sp500_pit_elig),
+            ("sp500_ex_tech", sp500_set, {"Technology", "Information Technology"}, sp500_pit_elig),
+            ("all_us_stocks", None, None, pit_elig_snapshots),
+            ("ex_sp500_mid_small", universe_set - sp500_set, None, pit_elig_snapshots),
         ]
         u_rows = []
-        for u_name, allowed, ex_sec in univ_tests:
-            st_u = _run(f"UNIV_{u_name}", allowed_tickers=allowed, excluded_sectors=ex_sec)
+        for u_name, allowed, ex_sec, u_snaps in univ_tests:
+            st_u = _run(
+                f"UNIV_{u_name}",
+                allowed_tickers=allowed,
+                excluded_sectors=ex_sec,
+                pit_snaps_override=u_snaps,
+            )
             sm_u = st_u["summary"]
             u_rows.append({
                 "universe": u_name,

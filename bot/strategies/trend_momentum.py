@@ -1,39 +1,40 @@
 """
-Risk-Adjusted Trend Momentum (`trend_momentum`, Daily 1D)
-=========================================================
+Smooth Large-Cap Trend Momentum (`trend_momentum`, Daily 1D)
+============================================================
 Single, minimal-parameter, strictly causal cross-sectional momentum strategy
-designed for real out-of-sample robustness across market regimes and low tax
-drag under Israeli 25% real-FX capital gains taxation.
+built on the point-in-time **S&P 500** (`universe_scope = "sp500"`) for real
+out-of-sample robustness, low turnover, and tax-deferred compounding under
+Israeli 25% real-FX capital gains taxation.
 
-Core Thesis (Jegadeesh & Titman 1993; Blitz, Huij & Martens 2011; Faber 2007):
-- Own persistent, high-Sharpe institutional leaders rather than beaten-down
-  death-cross reversals, eliminating premature stop-outs and QQQ sweep tax churn.
-- Hold winners through normal noise using a wide monthly rank-buffer (hysteresis)
-  so multi-year compounders defer 25% capital gains taxes just like buy-and-hold.
-- Guard bear markets at the portfolio level with a monthly `SPY > SMA200` gate
-  that halts *new entries* without panic-liquidating intact winners on intra-month
-  whipsaws.
+Why v2 replaced v1 (`all`-US universe, `mom_12_1 / vol_126`, top-30 hold):
+- In the actual 2014–2026 backtest, v1 returned +18.30% (66.06% max DD, 0.23
+  Sharpe, 456 closed trades, 84-day avg hold) because `all` + linear
+  `mom/vol` systematically selected volatile biotech/small-cap spikes
+  (`TXG`, `RVMD`, `CDNA`, `ERAS`, `MRNA`, `ATEX`, `VSTS`, `LIND`, `ECO`) and
+  a top-30 buffer out of ~2,500 stocks (~top 1.2%) caused ~50%/month churn.
 
-Only 6 core structural parameters (all textbook round values):
+Core Thesis (Jegadeesh & Titman 1993; Da, Gurun & Warachka 2014 "Frog in the
+Pan"; Blitz, Huij & Martens 2011; Faber 2007):
+- Trade **point-in-time S&P 500** liquid large-caps (`universe_scope="sp500"`),
+  blocking binary biotech/micro-cap lottery tickets and surviving 2x–8x slippage.
+- Rank by **smooth risk-adjusted momentum (`fip`)**:
+  `(mom_12_1 / max(vol_126, 0.15)) * pct_positive_days_12_1`
+  rewarding steady institutional compounders over one-day jump-and-bleed spikes.
+- Cap extreme volatility (`vol_126 <= 0.60`).
+- Use a wide **top-decile hold buffer** (`5 × 10 = top 50` of S&P 500 = 10%)
+  so multi-year winners compound and defer 25% Israeli capital gains tax.
+- Monthly `SPY > SMA200` regime gate halts *new entries* by default
+  (`TM_RISK_OFF_ACTION=hold`; `exit` available for ablation testing).
+
+Core parameters (all round textbook values):
   1. `TM_MOM_LOOKBACK` (252)    — 12-month momentum lookback.
   2. `TM_SKIP_BARS` (21)        — 1-month skip to avoid short-term reversal.
-  3. `TM_VOL_WINDOW` (126)      — 6-month realized volatility normalizer (0.15 floor
-                                  prevents buyout-pin zero-vol score blowups).
-  4. `TM_SMA_WINDOW` (200)      — Structural uptrend & monthly SPY regime filter.
+  3. `TM_VOL_WINDOW` (126)      — 6-month annualized realized log-return vol
+                                  (`vol_floor=0.15`, `max_vol_ann=0.60`).
+  4. `TM_SMA_WINDOW` (200)      — Structural uptrend & monthly SPY regime gate.
   5. `TM_MAX_POSITIONS` (10)    — Equal-weight 10% target slots (12% initial cap;
                                   winners are never trimmed while trending).
-  6. `TM_RANK_HOLD_MULT` (3.0)  — Hold buffer multiplier (keep existing positions
-                                  while ranked in the top `3 × 10 = 30` and > SMA200).
-
-Additional institutional safety guardrails (zero curve-fit entry filters):
-  - Liquid US equities only (`MIN_PRICE=10`, `MIN_DOLLAR_VOL=15M`) for 2x–8x
-    slippage resilience.
-  - Causal reverse-split zombie filter (`cum_split_factor > 0.05`).
-  - Catastrophic hard stop only (`TM_CATASTROPHE_STOP_PCT=0.25`, `-25%` disaster
-    shield against frauds/bankruptcies — no tight noise stops or dead-money exits).
-  - Sector concentration cap (`TM_MAX_PER_SECTOR=4` = max 40% in one sector).
-  - No cash-sweep ETF (`cash_sweep_ticker = None`): fully invested in leaders
-    during bull markets and defensive USD cash during bear markets.
+  6. `TM_RANK_HOLD_MULT` (5.0)  — Top-decile hold buffer (`5 × 10 = 50` of S&P 500).
 """
 
 from __future__ import annotations
@@ -116,6 +117,21 @@ def _compute_realized_vol_array(closes: np.ndarray, vol_window: int) -> np.ndarr
     return out
 
 
+def _compute_pos_day_prefix_sum(closes: np.ndarray) -> np.ndarray:
+    """Prefix sum of strictly positive daily close-to-close changes."""
+    n = len(closes)
+    pos_flag = np.zeros(n, dtype=float)
+    if n > 1:
+        prev_c = closes[:-1]
+        cur_c = closes[1:]
+        valid = np.isfinite(prev_c) & np.isfinite(cur_c) & (prev_c > 0.0) & (cur_c > 0.0)
+        pos_flag[1:] = np.where(valid & (cur_c > prev_c), 1.0, 0.0)
+    cs = np.empty(n + 1, dtype=float)
+    cs[0] = 0.0
+    np.cumsum(pos_flag, out=cs[1:])
+    return cs
+
+
 def _compute_cum_split_array(splits_arr: np.ndarray | None, n: int) -> np.ndarray | None:
     """Cumulative split factor through each bar (<= 0.05 means >= 20:1 reverse split)."""
     if splits_arr is None or len(splits_arr) == 0:
@@ -141,22 +157,24 @@ class TrendMomentumConfig(BaseStrategyConfig):
     """Minimal-parameter configuration for `trend_momentum`."""
 
     timeframe: str = "daily"
-    min_dollar_vol: float = 15_000_000.0
+    min_dollar_vol: float = 20_000_000.0
     min_price: float = 10.0
     mom_lookback: int = 252
     skip_bars: int = 21
     vol_window: int = 126
     vol_floor: float = 0.15
+    max_vol_ann: float = 0.60
     sma_window: int = 200
     max_open_positions: int = 10
     target_weight_pct: float = 0.10
     max_pos_weight: float = 0.12
-    rank_hold_mult: float = 3.0
+    rank_hold_mult: float = 5.0
     max_per_sector: int = 4
     catastrophe_stop_pct: float = 0.25
     min_cum_split_factor: float = 0.05
-    rank_mode: str = "vol_adj"       # "vol_adj" (default) or "raw"
-    regime_mode: str = "spy_sma200"  # "spy_sma200" (default) or "off"
+    rank_mode: str = "fip"            # "fip" (default), "vol_adj", or "raw"
+    regime_mode: str = "spy_sma200"   # "spy_sma200" (default) or "off"
+    risk_off_action: str = "hold"     # "hold" (default, tax-aware) or "exit"
     rebalance_bars_fallback: int = 21
 
     @property
@@ -181,20 +199,24 @@ class TrendMomentumConfig(BaseStrategyConfig):
         default_tw = round(1.0 / float(max_pos), 4)
         target_w = max(0.01, min(0.50, float(os.environ.get("TM_TARGET_WEIGHT", default_tw))))
         max_w = max(target_w, min(0.50, float(os.environ.get("TM_MAX_POSITION_WEIGHT", round(target_w * 1.2, 4)))))
-        raw_rank = (os.environ.get("TM_RANK_MODE", "") or "vol_adj").strip().lower()
-        if raw_rank not in {"vol_adj", "raw"}:
-            raise ValueError(f"Unsupported TM_RANK_MODE '{raw_rank}'. Expected 'vol_adj' or 'raw'.")
+        raw_rank = (os.environ.get("TM_RANK_MODE", "") or "fip").strip().lower()
+        if raw_rank not in {"fip", "vol_adj", "raw"}:
+            raise ValueError(f"Unsupported TM_RANK_MODE '{raw_rank}'. Expected 'fip', 'vol_adj', or 'raw'.")
         raw_regime = (os.environ.get("TM_REGIME_MODE", "") or "spy_sma200").strip().lower()
         if raw_regime not in {"spy_sma200", "off"}:
             raise ValueError(f"Unsupported TM_REGIME_MODE '{raw_regime}'. Expected 'spy_sma200' or 'off'.")
-        min_dv = float(os.environ.get("TM_MIN_DOLLAR_VOL", os.environ.get("MIN_DOLLAR_VOL", 15_000_000.0)))
+        raw_ro = (os.environ.get("TM_RISK_OFF_ACTION", "") or "hold").strip().lower()
+        if raw_ro not in {"hold", "exit"}:
+            raise ValueError(f"Unsupported TM_RISK_OFF_ACTION '{raw_ro}'. Expected 'hold' or 'exit'.")
+        min_dv = float(os.environ.get("TM_MIN_DOLLAR_VOL", os.environ.get("MIN_DOLLAR_VOL", 20_000_000.0)))
         min_px = float(os.environ.get("TM_MIN_PRICE", os.environ.get("MIN_PRICE", 10.0)))
         mom_lb = max(63, int(os.environ.get("TM_MOM_LOOKBACK", 252)))
         skip_b = max(0, min(mom_lb - 21, int(os.environ.get("TM_SKIP_BARS", 21))))
         vol_w = max(21, int(os.environ.get("TM_VOL_WINDOW", 126)))
         vol_fl = max(0.05, min(0.50, float(os.environ.get("TM_VOL_FLOOR", 0.15))))
+        max_vol = max(0.0, float(os.environ.get("TM_MAX_VOL_ANN", 0.60)))
         sma_w = max(50, int(os.environ.get("TM_SMA_WINDOW", 200)))
-        hold_mult = max(1.0, float(os.environ.get("TM_RANK_HOLD_MULT", 3.0)))
+        hold_mult = max(1.0, float(os.environ.get("TM_RANK_HOLD_MULT", 5.0)))
         max_sec = max(0, int(os.environ.get("TM_MAX_PER_SECTOR", 4)))
         cat_stop = max(0.05, min(0.60, float(os.environ.get("TM_CATASTROPHE_STOP_PCT", 0.25))))
         min_split = max(0.0, float(os.environ.get("TM_MIN_CUM_SPLIT_FACTOR", 0.05)))
@@ -220,6 +242,7 @@ class TrendMomentumConfig(BaseStrategyConfig):
             skip_bars=skip_b,
             vol_window=vol_w,
             vol_floor=vol_fl,
+            max_vol_ann=max_vol,
             sma_window=sma_w,
             max_open_positions=max_pos,
             target_weight_pct=target_w,
@@ -230,16 +253,27 @@ class TrendMomentumConfig(BaseStrategyConfig):
             min_cum_split_factor=min_split,
             rank_mode=raw_rank,
             regime_mode=raw_regime,
+            risk_off_action=raw_ro,
         )
 
 
-def _score_candidate(mom_12_1: float, vol_ann: float, cfg: Any) -> float:
-    mode = str(getattr(cfg, "rank_mode", "vol_adj") or "vol_adj").strip().lower()
+def _score_candidate(
+    mom_12_1: float,
+    vol_ann: float,
+    cfg: Any,
+    pos_frac: float = 0.5,
+) -> float:
+    mode = str(getattr(cfg, "rank_mode", "fip") or "fip").strip().lower()
     if mode == "raw":
         return float(mom_12_1)
     floor = max(0.05, float(getattr(cfg, "vol_floor", 0.15)))
     denom = max(float(vol_ann), floor) if math.isfinite(vol_ann) and vol_ann > 0.0 else floor
-    return float(mom_12_1) / denom
+    vol_adj = float(mom_12_1) / denom
+    if mode == "vol_adj":
+        return vol_adj
+    # Default "fip": Frog-in-the-Pan smooth risk-adjusted momentum
+    pf = min(1.0, max(0.0, float(pos_frac))) if math.isfinite(pos_frac) else 0.5
+    return vol_adj * pf
 
 
 def _build_candidate_dict(
@@ -251,6 +285,7 @@ def _build_candidate_dict(
     sma_val: float,
     mom_12_1: float,
     vol_ann: float,
+    pos_frac: float,
     score: float,
     regime_ok: bool,
     sector: str,
@@ -274,10 +309,11 @@ def _build_candidate_dict(
         "sector": sector or "Unknown",
         "sector_rs_pct": sector_rs_pct,
         "is_recovery_base": False,
-        "cleanliness_score": round(min(1.0, max(0.0, 1.0 - min(vol_ann, 1.0))), 3),
+        "cleanliness_score": round(min(1.0, max(0.0, float(pos_frac))), 3),
         "pattern_type": "TREND_MOMENTUM",
         "mom_12_1_pct": round(float(mom_12_1) * 100.0, 2),
         "vol_ann_pct": round(float(vol_ann) * 100.0, 2),
+        "pos_days_pct": round(float(pos_frac) * 100.0, 2),
         "rank_score": round(float(score), 6),
         "sma200": round(float(sma_val), 2),
         "regime_ok": bool(regime_ok),
@@ -287,24 +323,25 @@ def _build_candidate_dict(
 
 class TrendMomentumStrategy(BaseStrategy):
     """
-    Daily 1D Risk-Adjusted Cross-Sectional Trend Momentum (`trend_momentum`):
+    Daily 1D Smooth Large-Cap Trend Momentum (`trend_momentum`, S&P 500):
+    - Point-in-time S&P 500 constituents only (`universe_scope = "sp500"`).
     - Monthly rebalance (1st trading day of each calendar month, strictly causal).
-    - Liquid US equities (`price >= $10`, `20d avg $ vol >= $15M`, no reverse-split zombies).
-    - Structural trend gate: `close > SMA200` and `mom_12_1 > 0`.
-    - Ranked by `mom_12_1 / max(vol_126, 0.15)` descending (`TM_RANK_MODE=vol_adj`).
-    - Equal-weight top-10 allocation (`10%` target, `12%` initial cap, no winner trimming).
-    - Wide `3×` rank-buffer hysteresis (hold while ranked `<= 30` and `> SMA200`).
-    - Monthly `SPY > SMA200` regime gate halts new buys only (no mass tax-bomb liquidation).
+    - Structural trend & risk gates: `close > SMA200`, `mom_12_1 > 0`, `vol_126 <= 60%`.
+    - Ranked by Frog-in-the-Pan smooth risk-adjusted momentum
+      `mom_12_1 / max(vol_126, 0.15) * pct_pos_days_12_1` (`TM_RANK_MODE=fip`).
+    - Equal-weight top-10 (`10%` target, `12%` initial cap, no winner trimming).
+    - Wide top-decile hold buffer (`5 × 10 = top 50` of S&P 500 and `> SMA200`).
+    - Monthly `SPY > SMA200` regime gate halts new buys by default (`hold` or `exit`).
     - Hard `-25%` catastrophe stop only; no cash-sweep ETF churn.
     """
 
     name = "trend_momentum"
     timeframe = "daily"
-    universe_scope = "all"
+    universe_scope = "sp500"
     description = (
-        "Monthly 12-1 vol-adjusted trend momentum (close > SMA200, mom_12_1 > 0, "
-        "ranked by mom_12_1 / max(vol_126, 15%), top-10 equal-weight 10%, "
-        "top-30 hold buffer, monthly SPY>SMA200 new-entry gate, -25% disaster stop, no sweep churn)."
+        "S&P 500 monthly 12-1 smooth vol-adjusted momentum (close > SMA200, mom_12_1 > 0, "
+        "vol_126 <= 60%, ranked by mom_12_1 / max(vol_126, 15%) * pos_days_pct, "
+        "top-10 equal-weight 10%, top-50 hold buffer, monthly SPY>SMA200 gate, -25% disaster stop)."
     )
 
     def __init__(self) -> None:
@@ -396,7 +433,11 @@ class TrendMomentumStrategy(BaseStrategy):
         if not due_positions:
             return {}, set()
         hold_limit = int(
-            getattr(cfg, "rank_hold_limit", int(self.max_positions(cfg) * float(getattr(cfg, "rank_hold_mult", 3.0))))
+            getattr(cfg, "rank_hold_limit", int(self.max_positions(cfg) * float(getattr(cfg, "rank_hold_mult", 5.0))))
+        )
+        risk_off_action = str(getattr(cfg, "risk_off_action", "hold") or "hold").strip().lower()
+        regime_is_off = bool(
+            ranked_universe and all(not bool(c.get("regime_ok", True)) for c in ranked_universe)
         )
         rank_by_tk: dict[str, int] = {}
         for idx, cand in enumerate(ranked_universe, start=1):
@@ -411,6 +452,9 @@ class TrendMomentumStrategy(BaseStrategy):
             if not tk:
                 continue
             reviewed.add(tk)
+            if risk_off_action == "exit" and regime_is_off:
+                exits[tk] = "SPY_RISK_OFF_EXIT"
+                continue
             r = rank_by_tk.get(tk)
             if r is None:
                 exits[tk] = "TREND_BREAK_SMA200"
@@ -480,6 +524,7 @@ class TrendMomentumStrategy(BaseStrategy):
 
         sma_vals = rolling_mean(closes, sma_w)
         vol_vals = _compute_realized_vol_array(closes, vol_w)
+        pos_cs = _compute_pos_day_prefix_sum(closes)
         cum_split = _compute_cum_split_array(arrays.get("splits"), n)
 
         raw_dv = closes * vols
@@ -489,7 +534,7 @@ class TrendMomentumStrategy(BaseStrategy):
         np.cumsum(dv, out=dv_cs[1:])
 
         # Only index month-start bars where basic liquidity & non-zero volume hold.
-        # Full trend/momentum/score checks run dynamically in `evaluate_precomputed_entry`
+        # Full trend/momentum/vol-cap/score checks run dynamically in `evaluate_precomputed_entry`
         # so Attack 2 parameter plateau grids can vary lookback/skip/vol without re-indexing!
         breakouts: dict[int, float] = {}
         reb_indices = np.flatnonzero(mstart)
@@ -513,6 +558,7 @@ class TrendMomentumStrategy(BaseStrategy):
             "dates_d": dates_d,
             "sma200_vals": sma_vals,
             "vol_ann_vals": vol_vals,
+            "pos_day_cs": pos_cs,
             "cum_split_vals": cum_split,
             "cached_sma_w": sma_w,
             "cached_vol_w": vol_w,
@@ -583,8 +629,20 @@ class TrendMomentumStrategy(BaseStrategy):
                 vol_ann = float("nan")
         if not (math.isfinite(vol_ann) and vol_ann >= 0.0):
             return None
+        max_vol = float(getattr(cfg, "max_vol_ann", 0.60))
+        if max_vol > 0.0 and vol_ann > max_vol:
+            return None
 
-        score = _score_candidate(mom_12_1, vol_ann, cfg)
+        span_n = max(1, mom_lb - skip_b)
+        pos_cs = precomp.get("pos_day_cs")
+        if pos_cs is not None and (bar_idx - skip_b + 1) < len(pos_cs) and (bar_idx - mom_lb + 1) >= 0:
+            pos_count = float(pos_cs[bar_idx - skip_b + 1] - pos_cs[bar_idx - mom_lb + 1])
+            pos_frac = pos_count / float(span_n)
+        else:
+            seg_m = closes[bar_idx - mom_lb:bar_idx - skip_b + 1]
+            pos_frac = float(np.sum(seg_m[1:] > seg_m[:-1])) / float(span_n) if len(seg_m) > 1 else 0.5
+
+        score = _score_candidate(mom_12_1, vol_ann, cfg, pos_frac=pos_frac)
         dates_d = precomp["dates_d"]
         target_d = int(dates_d[bar_idx])
         regime_ok = _spy_regime_ok(bench_close, target_d, cfg)
@@ -596,6 +654,7 @@ class TrendMomentumStrategy(BaseStrategy):
             sma_val=sma_val,
             mom_12_1=mom_12_1,
             vol_ann=vol_ann,
+            pos_frac=pos_frac,
             score=score,
             regime_ok=regime_ok,
             sector=sector,
@@ -690,8 +749,15 @@ class TrendMomentumStrategy(BaseStrategy):
         vol_ann = float(np.std(lr, ddof=1) * math.sqrt(252.0))
         if not (math.isfinite(vol_ann) and vol_ann >= 0.0):
             return {"date": None}
+        max_vol = float(getattr(cfg, "max_vol_ann", 0.60))
+        if max_vol > 0.0 and vol_ann > max_vol:
+            return {"date": None}
 
-        score = _score_candidate(mom_12_1, vol_ann, cfg)
+        span_n = max(1, mom_lb - skip_b)
+        seg_m = closes[bar_idx - mom_lb:bar_idx - skip_b + 1]
+        pos_frac = float(np.sum(seg_m[1:] > seg_m[:-1])) / float(span_n) if len(seg_m) > 1 else 0.5
+
+        score = _score_candidate(mom_12_1, vol_ann, cfg, pos_frac=pos_frac)
         last_dt = to_naive_market_series(work["Date"]).iloc[-1]
         regime_ok = _spy_regime_ok(bench_close, to_day_i64(last_dt), cfg)
         return _build_candidate_dict(
@@ -702,6 +768,7 @@ class TrendMomentumStrategy(BaseStrategy):
             sma_val=sma_val,
             mom_12_1=mom_12_1,
             vol_ann=vol_ann,
+            pos_frac=pos_frac,
             score=score,
             regime_ok=regime_ok,
             sector=sector,
@@ -715,6 +782,7 @@ class TrendMomentumStrategy(BaseStrategy):
             "pattern_type": "TREND_MOMENTUM",
             "mom_12_1_pct": round(float(cand.get("mom_12_1_pct", 0.0)), 2),
             "vol_ann_pct": round(float(cand.get("vol_ann_pct", 0.0)), 2),
+            "pos_days_pct": round(float(cand.get("pos_days_pct", 50.0)), 2),
             "rank_score": round(float(cand.get("rank_score", 0.0)), 6),
             "sma200": round(float(cand.get("sma200", 0.0)), 2),
             "stop_distance_pct": round(float(cand.get("stop_distance_pct", 25.0)), 2),
