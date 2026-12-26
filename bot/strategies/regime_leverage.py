@@ -749,7 +749,7 @@ class TqqqQqqEmaStayRelVolStrategy(_RegimeLeverageBase):
     )
     _default_bull = "TQQQ"
     _default_mid = "QQQ"
-    _default_defensive = (("QQQ", 1.0),)
+    _default_defensive = (("TBIL", 1.0),)
     _default_ma_type = "ema"
     _default_rel_vol_window = 252
     _default_vol_cap = 1.0
