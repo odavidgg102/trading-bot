@@ -3,7 +3,7 @@
 > **Purpose of this document**: Complete architectural, operational, and code-level reference reflecting the exact implementation currently in the repo.
 
 ---
-
+ 
 ## 1. High-Level Architecture & Strict Decoupling
 
 This project contains **two completely decoupled components** that communicate **only via JSON state files** (`data/accounts/<strategy>/portfolio_state.json` / `test_*.json`). Neither shares runtime dependencies with the other:
