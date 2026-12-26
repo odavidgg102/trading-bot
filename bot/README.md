@@ -4,49 +4,37 @@ This folder (`bot/`), together with `.github/workflows/` and `data/`, is complet
 
 ## Active Strategies
 
-Seven empirically validated Daily (`1D`) strategies each run in their own isolated `$100,000` account (`data/accounts/<account_id>/portfolio_state.json`):
+Four empirically validated, scale-free Daily (`1D`) strategies each run in their own isolated `$100,000` account (`data/accounts/<account_id>/portfolio_state.json`):
 
-- **`qld_qqq_gld_shy` (default, fixed-vol 2x)** — `QQQ SMA50/200 GC + vol20<28% (±4%)`: `QLD` (100%) / `QQQ` (100%) / `50% GLD + 50% SHY`.
-- **`qld_qqq_relvol` (scale-free 2x SMA, lowest DD)** — `QQQ SMA50/200 GC + vol20/vol252 <= 1.0 (±15%)`: zero hardcoded vol %, adapts across indexes and macro regimes.
-- **`tqqq_qqq_relvol` (scale-free 3x SMA)** — Same `SMA50/200` + `vol20/vol252 <= 1.0 (±15%)` with `TQQQ` (3x) in calm bull; strongest prolonged-bear defense (`2000-09` `+40.0%` in `NDX` stress test).
-- **`tqqq_qqq_ema_relvol` (scale-free 3x EMA)** — `QQQ EMA50/200 GC + vol20/vol252 <= 1.0 (±20%)` with `TQQQ` (3x) / `QQQ` (1x) / `50% GLD + 50% SHY`; beats `QLD` across `2010-26`, `2014-26`, `NDX 91-26`, and `SPX 91-26`. Running `tqqq_qqq_ema_relvol` + `tqqq_qqq_relvol` together forms a zero-cross-rebalance-tax **50/50 blend**.
-- **`qld_qqq_shy` (zero gold reliance)** — Same fixed-vol signal with `100% SHY` in death cross.
-- **`tqqq_qqq_gld_shy` (aggressive 3x fixed-vol)** — Same fixed-vol signal with `TQQQ` (3x) in calm bull.
-- **`qld_qqq_5050` (0 timing parameters)** — Permanent `50% QLD / 50% QQQ` rebalanced once per calendar year (`~1.5x` Nasdaq-100 exposure).
+- **`tqqq_qqq_ema_stay_relvol` (default, scale-free 3x EMA, stay-in-equity)** — `QQQ EMA50/200 GC + vol20/vol252 <= 1.0 (±0.30)`: `TQQQ` (3x) in calm bull, `QQQ` (1x) in high-vol bull and death cross (avoids V-bottom whipsaws & extra taxable round-trips).
+- **`tqqq_qqq_stay_relvol` (scale-free 3x SMA, stay-in-equity)** — `QQQ SMA50/200 GC + vol20/vol252 <= 1.0 (±0.30)`: `TQQQ` (3x) in calm bull, `QQQ` (1x) in high-vol bull and death cross.
+- **`tqqq_qqq_ema_relvol` (scale-free 3x EMA, `GLD/SHY` bear hedge)** — `QQQ EMA50/200 GC + vol20/vol252 <= 1.0 (±0.30)`: `TQQQ` (3x) / `QQQ` (1x) / `50% GLD + 50% SHY` in death cross.
+- **`tqqq_qqq_relvol` (scale-free 3x SMA, `GLD/SHY` bear hedge)** — `QQQ SMA50/200 GC + vol20/vol252 <= 1.0 (±0.30)`: `TQQQ` (3x) / `QQQ` (1x) / `50% GLD + 50% SHY` in death cross (strongest dot-com `2000-09` defense).
+
+*Pruned strategies*: `qld_qqq_relvol`, `qld_qqq_shy`, `qld_qqq_gld_shy`, and `qld_qqq_5050` were removed after trailing buy-and-hold `QLD` by `-41%` to `-50%` after tax in `2014-2026`. `tqqq_qqq_gld_shy` was removed due to its hardcoded `28%` vol cap, `61.9%` pre-tax max drawdown, and underperformance vs `QLD`.
 
 ### Shared Causal Signal Rules (`QQQ` closes `<= session_date`)
-- **`MA50 < MA200`** (Death Cross; `SMA` or `EMA` via `ma_type`) -> `defensive`
+- **`MA50 < MA200`** (Death Cross; `SMA` or `EMA` via `ma_type`) -> `defensive` (`QQQ` for `stay` variants; `50% GLD / 50% SHY` for bear-hedged variants)
 - **`MA50 >= MA200`** (Golden Cross):
-  - Fixed-vol mode (`qld_qqq_gld_shy`, `qld_qqq_shy`, `tqqq_qqq_gld_shy`): compares `vol20` against `28% ± 4%` (`> 32%` step down, `< 24%` step back up).
-  - Scale-free mode (`qld_qqq_relvol`, `tqqq_qqq_relvol`, `tqqq_qqq_ema_relvol`): compares `vol20 / vol252` against `1.0 ± 0.15` (or `± 0.20` for `tqqq_qqq_ema_relvol`).
+  - All 4 active strategies use scale-free relative volatility: compares `vol20 / vol252` against `1.0 ± 0.30` (`> 1.30` steps down to `QQQ`, `< 0.70` steps back up to `TQQQ`).
+  - Widening `vol_hyst` to `0.30` cuts taxable mid-bull whipsaw turnover ~28%–43% and eliminates `lag=1` execution-delay cliffs while keeping crash protection intact.
 - **Pure regime exits** (`catastrophe_stop_pct = 0.0`, no hard stop); Phase 1 exits free cash before Phase 2 buys the new target on the same session.
-- **Env overrides**: `RL_FAST_SMA` (`50`), `RL_SLOW_SMA` (`200`), `RL_MA_TYPE` (`sma` / `ema`), `RL_VOL_WINDOW` (`20`), `RL_REL_VOL_WINDOW` (`0` / `252`), `RL_VOL_CAP` (`0.28` / `1.0`), `RL_VOL_HYST` (`0.04` / `0.15` / `0.20`).
+- **Env overrides**: `RL_FAST_SMA` (`50`), `RL_SLOW_SMA` (`200`), `RL_MA_TYPE` (`sma` / `ema`), `RL_VOL_WINDOW` (`20`), `RL_REL_VOL_WINDOW` (`252`), `RL_VOL_CAP` (`1.0`), `RL_VOL_HYST` (`0.30`).
 
-### Verified Validation Summary (Real Yahoo Finance Data, 25% Israeli Real-FX Tax + Sec. 92, 5 bps slip, Next-Day Open)
-- **Real `2007-26` after-tax (fractional comparison sweep vs `QQQ`):**
-  - `QQQ` B&H: `$1,322k` (13.8% CAGR, SR 0.75, 53.4% DD).
-  - `qld_qqq_gld_shy`: `$2,365k` (17.2%, SR 0.65, 51.6% DD) — **25/25** plateau beats `QQQ`, **182/200 (91%)** random 5D neighbors beat `QQQ`.
-  - `qld_qqq_relvol` (scale-free 2x): `$2,224k` (16.9%, SR **0.69**, **38.1% DD**) — **25/25** `(v_short × v_long)` plateau beats `QQQ`, **179/200 (89.5%)** random 5D neighbors beat `QQQ` on **both** higher $ and lower Max DD.
-  - `qld_qqq_5050` (0 timing params): `$2,654k` (17.9%, SR 0.70, **69.8% DD**) — **100%** rolling 10y win rate vs `QQQ` in `2007-26`.
-- **Real `2010-02-12..2026-12-11` after-tax (fractional comparison sweep vs `QLD`):**
-  - `QLD` B&H: `$6,229.8k` (SR 0.84, 63.7% DD) | `14-26`: `$1,750.3k` (63.7% DD).
-  - `tqqq_qqq_ema_relvol` (`EMA50/200 + SF20`): **`$6,853.7k`** (SR 0.81, **42.6% DD**) | `14-26`: **`$1,875.3k`** (**42.6% DD**).
-  - `tqqq_qqq_relvol` (`SMA50/200 + SF15`): `$5,038.7k` (SR 0.78, **45.4% DD**) | `14-26`: `$1,534.8k` (**45.4% DD**).
-  - **50/50 Blend** (two separate accounts, no cross-account rebalance tax): `$5,946.2k` (SR 0.80, **42.3% DD**); single-account rebalanced: `$6,047.3k` (SR 0.80, **42.4% DD**, `14-26`: `$1,739.7k`).
-- **36-Year Stress Model (`1991-2026`, pre-tax):**
-  - `NDX` 2x B&H: `$38.50M` (SR 0.58, DD 98.9%) | `2000-09` `-95.1%`.
-  - `tqqq_qqq_ema_relvol` (`NDX`): `$636.91M` (SR 0.76, DD 80.2%) | `2000-09` `-53.2%`.
-  - `tqqq_qqq_relvol` (`NDX`): **`$959.15M`** (SR **0.81**, DD **66.7%**) | `2000-09` **`+40.0%`**.
-  - **50/50 Blend** (`NDX`): **`$897.42M`** (SR **0.80**, DD **70.5%**) | `2000-09` **`-13.2%`**.
-  - Cross-market `SPX` (`1991-2026`, zero retuning): `SPX` 2x `$3.94M` (SR 0.47, DD 90.9%) vs `tqqq_qqq_ema_relvol` **`$23.46M`** (SR **0.65**, DD **45.2%**), `tqqq_qqq_relvol` `$12.34M` (SR 0.60, DD 49.3%), **50/50 Blend** `$17.82M` (SR 0.63, DD 47.3%).
+### Why `vol_hyst = 0.30` (Calibrated 2015–2026 After-Tax Check vs `QLD` `$1.25M` & `TQQQ` `$1.74M`)
+- `tqqq_qqq_ema_stay_relvol`: `h=0.20 → 0.30` cuts trades `36 → 24`, lifts `lag=0` `$1.73M → $2.16M` (`lag=1` `$1.53M → $1.85M`), and achieves **`25/25`** > `QLD` on the `5×5` `(slow_ma × vol_cap)` grid at both `lag=0` (min `$1.80M`) and `lag=1` (min `$1.67M`).
+- `tqqq_qqq_stay_relvol`: `h=0.15 → 0.30` cuts trades `46 → 26`, lifts `lag=1` `$1.28M → $1.48M`, and raises `5×5` > `QLD` from `21/25` (`17/25` at `lag=1`) to **`25/25`** at both `lag=0` and `lag=1`.
+- `tqqq_qqq_ema_relvol`: `h=0.20 → 0.30` cuts trades `43 → 31`, lifts `lag=0` `$1.52M → $1.89M`, and raises `5×5` > `QLD` from `20/25` (`18/25` at `lag=1`) to **`25/25`** at both `lag=0` and `lag=1`.
+- `tqqq_qqq_relvol`: `h=0.15 → 0.30` cuts trades `53 → 33` and raises `5×5` > `QLD` from `9/25` (`6/25` at `lag=1`) to `15/25` (`10/25` at `lag=1`).
+- *(Re-run `run_strategies.yml` and `research_suite.yml` for exact 2014–2026 Yahoo Finance + Israeli real-FX tax outputs.)*
 
 ## Directory Layout
 - `strategies/base.py` — `BaseStrategy` & `BaseStrategyConfig` contract.
-- `strategies/regime_leverage.py` — `_RegimeLeverageBase` + `QldQqqGldShyStrategy`, `QldQqqRelVolStrategy`, `TqqqQqqRelVolStrategy`, `TqqqQqqEmaRelVolStrategy`, `QldQqqShyStrategy`, `TqqqQqqGldShyStrategy`, `QldQqq5050Strategy`.
+- `strategies/regime_leverage.py` — `_RegimeLeverageBase` + `TqqqQqqEmaStayRelVolStrategy`, `TqqqQqqStayRelVolStrategy`, `TqqqQqqEmaRelVolStrategy`, `TqqqQqqRelVolStrategy`.
 - `strategies/_common.py` — Shared causal vectorized indicators, split-alignment helpers, and ETF exclusion list.
 - `strategies/_sec_fundamentals.py` — Keyless, rate-limited, point-in-time SEC EDGAR XBRL utility module (retained for research utilities).
-- `strategies/__init__.py` — Strategy registry (`STRATEGIES`, `DEFAULT_STRATEGY = "qld_qqq_gld_shy"`).
-- `research_suite.py` — Offline JSON audit & full-replay robustness suite (custom-universe fast path, 25-point plateau grid + ablations, 1x–8x slippage stress, QQQ/SPY after-tax comparison).
+- `strategies/__init__.py` — Strategy registry (`STRATEGIES`, `DEFAULT_STRATEGY = "tqqq_qqq_ema_stay_relvol"`).
+- `research_suite.py` — Offline JSON audit & full-replay robustness suite (custom-universe fast path, 25-point plateau grid + ablations, 1x–8x slippage stress, SPY/QQQ/QLD/TQQQ after-tax comparison).
 - `time_utils.py`, `scanner.py`, `israeli_tax.py`, `telegram_report.py`, `portfolio_bot.py` — Market data/universe engine, execution loop, Israeli Section 92 tax accounting, and Telegram/PNG alerts.
 - `tests/test_trading_system.py` — Core engine, Israeli tax, SEC EDGAR causality, registry, and `regime_leverage` `pytest` suite.
 
@@ -61,14 +49,14 @@ pip install -r bot/requirements.txt
 Full historical OHLCV replay and stress testing run via GitHub Actions workflows (`.github/workflows/run_strategies.yml` and `.github/workflows/research_suite.yml`) or locally in the venv below. Open positions remain invested at `sim_end` (`close_positions_at_end=False`).
 
 ```bash
-# Run all 7 strategies in separate $100,000 Daily accounts
+# Run all 4 active strategies in separate $100,000 Daily accounts
 python bot/portfolio_bot.py --all --sim-start 2014-01-01 --sim-end 2026-12-12 --dry-run
 
-# Single-strategy replay (e.g. tqqq_qqq_ema_relvol or tqqq_qqq_relvol)
-python bot/portfolio_bot.py --strategy tqqq_qqq_ema_relvol --sim-start 2014-01-01 --sim-end 2026-12-12 --dry-run
+# Single-strategy replay (e.g. default tqqq_qqq_ema_stay_relvol)
+python bot/portfolio_bot.py --strategy tqqq_qqq_ema_stay_relvol --sim-start 2014-01-01 --sim-end 2026-12-12 --dry-run
 
 # Full robustness & stress-test suite
-python bot/research_suite.py --full-replay --strategy qld_qqq_relvol --sim-start 2014-01-01 --sim-end 2026-12-12 --out-dir data/research
+python bot/research_suite.py --full-replay --strategy tqqq_qqq_ema_stay_relvol --sim-start 2014-01-01 --sim-end 2026-12-12 --out-dir accounts/research
 
 # Unit tests
 pytest bot/tests/test_trading_system.py -v

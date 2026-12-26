@@ -2,7 +2,7 @@
 """
 Quantitative Strategy Research & Stress-Testing Suite
 =====================================================
-Implements the full robustness audit framework on `qld_qqq_gld_shy` (and any
+Implements the full robustness audit framework on `tqqq_qqq_ema_stay_relvol` (and any
 other registered `BaseStrategy`), supporting both instant offline JSON
 auditing and full-replay OHLCV stress testing:
 
@@ -28,7 +28,7 @@ Usage:
       --out data/research/offline_audit.md
 
   # Full market-replay stress test (uses repo venv + market cache):
-  python bot/research_suite.py --full-replay --strategy qld_qqq_gld_shy \\
+  python bot/research_suite.py --full-replay --strategy tqqq_qqq_ema_stay_relvol \\
       --sim-start 2014-01-01 --sim-end 2026-12-12 \\
       --luck-runs 20 --out-dir data/research
 """
@@ -907,8 +907,8 @@ def run_full_replay_research(
                 combos.extend([
                     {"fast_sma": 40},
                     {"fast_sma": 60},
-                    {"vol_hyst": 0.10},
-                    {"vol_hyst": 0.25},
+                    {"vol_hyst": 0.20},
+                    {"vol_hyst": 0.40},
                 ])
             else:
                 # 5x5 = 25-point plateau grid across Golden Cross slow SMA & realized vol cap
@@ -1096,7 +1096,7 @@ def main() -> int:
     parser.add_argument("--out", default="", help="Optional path to save Markdown report (offline audit mode).")
     parser.add_argument("--json-out", default="", help="Optional path to save JSON report (offline audit mode).")
     parser.add_argument("--full-replay", action="store_true", help="Run full OHLCV replay attacks (luck, grid, costs, universes).")
-    parser.add_argument("--strategy", default="qld_qqq_gld_shy", help="Strategy name for --full-replay.")
+    parser.add_argument("--strategy", default="tqqq_qqq_ema_stay_relvol", help="Strategy name for --full-replay.")
     parser.add_argument("--sim-start", default="2014-01-01")
     parser.add_argument("--sim-end", default="2026-12-12")
     parser.add_argument("--luck-runs", type=int, default=20)

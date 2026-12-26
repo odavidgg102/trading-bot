@@ -471,23 +471,18 @@ def test_close_all_positions_at_test_period_end():
 
 def test_built_in_strategies_registry_and_single_timeframe_enforcement():
     expected = [
-        "qld_qqq_5050",
-        "qld_qqq_gld_shy",
-        "qld_qqq_relvol",
-        "qld_qqq_shy",
         "tqqq_qqq_ema_relvol",
         "tqqq_qqq_ema_stay_relvol",
-        "tqqq_qqq_gld_shy",
         "tqqq_qqq_relvol",
         "tqqq_qqq_stay_relvol",
     ]
-    assert DEFAULT_STRATEGY == "qld_qqq_gld_shy"
+    assert DEFAULT_STRATEGY == "tqqq_qqq_ema_stay_relvol"
     assert list_strategies() == expected
     assert [s.name for s in get_all_strategies("daily")] == expected
     assert get_all_strategies("weekly") == []
 
     strat = get_strategy()
-    assert strat.name == "qld_qqq_gld_shy"
+    assert strat.name == "tqqq_qqq_ema_stay_relvol"
     assert strat.timeframe == "daily"
     with pytest.raises(ValueError, match="locked to timeframe 'daily'"):
         strat.prepare_config("weekly")
@@ -2068,30 +2063,34 @@ def _make_regime_closes() -> tuple[np.ndarray, int, int, int, int]:
 
 def test_regime_leverage_defaults_and_universe_contracts():
     from strategies.regime_leverage import (
-        QldQqqGldShyStrategy,
-        QldQqqShyStrategy,
-        TqqqQqqGldShyStrategy,
+        TqqqQqqEmaRelVolStrategy,
+        TqqqQqqEmaStayRelVolStrategy,
+        TqqqQqqRelVolStrategy,
+        TqqqQqqStayRelVolStrategy,
     )
     from telegram_report import format_report_text
 
     cases = [
-        (QldQqqGldShyStrategy(), "qld_qqq_gld_shy", "QLD", "QQQ", (("GLD", 0.5), ("SHY", 0.5)), 2, ["QQQ", "QLD", "GLD", "SHY"]),
-        (QldQqqShyStrategy(), "qld_qqq_shy", "QLD", "QQQ", (("SHY", 1.0),), 1, ["QQQ", "QLD", "SHY"]),
-        (TqqqQqqGldShyStrategy(), "tqqq_qqq_gld_shy", "TQQQ", "QQQ", (("GLD", 0.5), ("SHY", 0.5)), 2, ["QQQ", "TQQQ", "GLD", "SHY"]),
+        (TqqqQqqEmaStayRelVolStrategy(), "tqqq_qqq_ema_stay_relvol", "ema", (("QQQ", 1.0),), 1, ["QQQ", "TQQQ"]),
+        (TqqqQqqStayRelVolStrategy(), "tqqq_qqq_stay_relvol", "sma", (("QQQ", 1.0),), 1, ["QQQ", "TQQQ"]),
+        (TqqqQqqEmaRelVolStrategy(), "tqqq_qqq_ema_relvol", "ema", (("GLD", 0.5), ("SHY", 0.5)), 2, ["QQQ", "TQQQ", "GLD", "SHY"]),
+        (TqqqQqqRelVolStrategy(), "tqqq_qqq_relvol", "sma", (("GLD", 0.5), ("SHY", 0.5)), 2, ["QQQ", "TQQQ", "GLD", "SHY"]),
     ]
-    for strat, exp_name, exp_bull, exp_mid, exp_def, exp_max_pos, exp_univ in cases:
+    for strat, exp_name, exp_ma, exp_def, exp_max_pos, exp_univ in cases:
         cfg = strat.prepare_config()
         assert strat.name == exp_name
         assert strat.timeframe == "daily"
         assert strat.universe_scope == "custom"
-        assert cfg.bull_ticker == exp_bull
-        assert cfg.mid_ticker == exp_mid
+        assert cfg.bull_ticker == "TQQQ"
+        assert cfg.mid_ticker == "QQQ"
         assert cfg.defensive_weights == exp_def
         assert cfg.fast_sma == 50
         assert cfg.slow_sma == 200
+        assert cfg.ma_type == exp_ma
         assert cfg.vol_window == 20
-        assert cfg.vol_cap == pytest.approx(0.28)
-        assert cfg.vol_hyst == pytest.approx(0.04)
+        assert cfg.rel_vol_window == 252
+        assert cfg.vol_cap == pytest.approx(1.0)
+        assert cfg.vol_hyst == pytest.approx(0.30)
         assert cfg.catastrophe_stop_pct == 0.0
         assert strat.max_positions(cfg) == exp_max_pos
         assert strat.max_position_weight(cfg) == pytest.approx(1.0)
@@ -2104,13 +2103,13 @@ def test_regime_leverage_defaults_and_universe_contracts():
         assert strat.initial_stop_price({"initial_stop": 0.0}) == 0.0
 
     # Target weights & sizing support both 100% bull and 50%/50% defensive slots
-    flagship = QldQqqGldShyStrategy()
-    cfg_f = flagship.prepare_config()
-    assert cfg_f.target_weights_for_state("calm_bull") == {"QLD": 1.0}
+    hedged = TqqqQqqEmaRelVolStrategy()
+    cfg_f = hedged.prepare_config()
+    assert cfg_f.target_weights_for_state("calm_bull") == {"TQQQ": 1.0}
     assert cfg_f.target_weights_for_state("high_vol_bull") == {"QQQ": 1.0}
     assert cfg_f.target_weights_for_state("defensive") == {"GLD": 0.5, "SHY": 0.5}
-    assert flagship.entry_notional_pct({"target_weight": 0.5}, cfg_f) == pytest.approx(0.5)
-    assert flagship.entry_notional_pct({}, cfg_f) == pytest.approx(1.0)
+    assert hedged.entry_notional_pct({"target_weight": 0.5}, cfg_f) == pytest.approx(0.5)
+    assert hedged.entry_notional_pct({}, cfg_f) == pytest.approx(1.0)
 
     shares_full, fill_full, _ = compute_shares_for_notional_pct(
         equity=100_000.0,
@@ -2118,13 +2117,13 @@ def test_regime_leverage_defaults_and_universe_contracts():
         raw_entry_price=100.0,
         target_pct=1.0,
         avg_dollar_volume=1_000_000_000.0,
-        max_position_weight=flagship.max_position_weight(cfg_f),
+        max_position_weight=hedged.max_position_weight(cfg_f),
     )
     assert shares_full > 990 and shares_full * fill_full <= 100_000.0
 
     # Report renders cleanly when initial_stop == 0.0 (pure regime exits)
     fake_state = {
-        "metadata": {"strategy": "qld_qqq_gld_shy", "account_id": "qld_qqq_gld_shy", "timeframe": "daily", "mode": "backtest", "max_positions": 2, "last_processed_date": "2026-12-11"},
+        "metadata": {"strategy": "tqqq_qqq_ema_stay_relvol", "account_id": "tqqq_qqq_ema_stay_relvol", "timeframe": "daily", "mode": "backtest", "max_positions": 1, "last_processed_date": "2026-12-11"},
         "summary": {
             "total_equity": 100_000.0, "cash": 0.0, "invested_value": 100_000.0,
             "total_profit_usd": 0.0, "total_return_pct": 0.0, "win_rate_pct": 0.0,
@@ -2136,7 +2135,7 @@ def test_regime_leverage_defaults_and_universe_contracts():
             "paid_tax_usd": 0.0, "paid_tax_ils": 0.0, "active_loss_carryforward_ils": 0.0,
         },
         "open_positions": [{
-            "ticker": "QLD", "shares": 1000, "entry_date": "2026-12-01",
+            "ticker": "TQQQ", "shares": 1000, "entry_date": "2026-12-01",
             "entry_price": 100.0, "current_price": 105.0,
             "unrealized_pnl_pct": 5.0, "unrealized_pnl_usd": 5000.0,
             "current_stop": 0.0, "initial_stop": 0.0,
@@ -2144,7 +2143,7 @@ def test_regime_leverage_defaults_and_universe_contracts():
         "closed_trades": [], "equity_curve": [], "last_run_report": {},
     }
     txt = format_report_text(fake_state)
-    assert "QLD" in txt
+    assert "TQQQ" in txt
 
 
 def test_regime_leverage_state_machine_hysteresis_and_causality(monkeypatch):
@@ -2152,7 +2151,7 @@ def test_regime_leverage_state_machine_hysteresis_and_causality(monkeypatch):
         STATE_CALM_BULL,
         STATE_DEFENSIVE,
         STATE_HIGH_VOL_BULL,
-        QldQqqGldShyStrategy,
+        TqqqQqqEmaStayRelVolStrategy,
         _compute_regime_state,
     )
 
@@ -2191,17 +2190,21 @@ def test_regime_leverage_state_machine_hysteresis_and_causality(monkeypatch):
     assert st_bear == STATE_DEFENSIVE
 
     # Parity between evaluate_entry, evaluate_precomputed_entry, and zero lookahead
-    strat = QldQqqGldShyStrategy()
+    strat = TqqqQqqEmaStayRelVolStrategy()
+    monkeypatch.setenv("RL_REL_VOL_WINDOW", "0")
+    monkeypatch.setenv("RL_MA_TYPE", "sma")
+    monkeypatch.setenv("RL_VOL_CAP", "0.28")
+    monkeypatch.setenv("RL_VOL_HYST", "0.04")
     cfg = strat.prepare_config()
     dates = pd.bdate_range("2023-01-02", periods=len(closes))
     qqq_df = _build_etf_df("QQQ", closes, dates=dates)
-    qld_df = _build_etf_df("QLD", closes * 0.5, dates=dates)
+    tqqq_df = _build_etf_df("TQQQ", closes * 0.5, dates=dates)
     strat.set_qqq_data(qqq_df)
 
     as_of = dates[idx_calm]
-    pre = strat.precompute_history(qld_df, dates[-1], cfg)
+    pre = strat.precompute_history(tqqq_df, dates[-1], cfg)
     assert pre is not None
-    sig_live = strat.evaluate_entry(qld_df.iloc[: idx_calm + 1], as_of, cfg)
+    sig_live = strat.evaluate_entry(tqqq_df.iloc[: idx_calm + 1], as_of, cfg)
     sig_pre = strat.evaluate_precomputed_entry(pre, idx_calm, cfg)
     assert sig_live["date"] == as_of.strftime("%Y-%m-%d")
     assert sig_pre is not None and sig_pre["date"] == sig_live["date"]
@@ -2221,30 +2224,35 @@ def test_regime_leverage_state_machine_hysteresis_and_causality(monkeypatch):
     monkeypatch.setenv("RL_FAST_SMA", "40")
     monkeypatch.setenv("RL_SLOW_SMA", "180")
     monkeypatch.setenv("RL_VOL_WINDOW", "15")
+    monkeypatch.setenv("RL_REL_VOL_WINDOW", "180")
     monkeypatch.setenv("RL_VOL_CAP", "0.25")
     monkeypatch.setenv("RL_VOL_HYST", "0.02")
     cfg_env = strat.prepare_config()
     assert cfg_env.fast_sma == 40
     assert cfg_env.slow_sma == 180
     assert cfg_env.vol_window == 15
+    assert cfg_env.rel_vol_window == 180
     assert cfg_env.vol_cap == pytest.approx(0.25)
     assert cfg_env.vol_hyst == pytest.approx(0.02)
 
 
-def test_regime_leverage_manage_position_exit_reasons():
-    from strategies.regime_leverage import QldQqqGldShyStrategy
+def test_regime_leverage_manage_position_exit_reasons(monkeypatch):
+    from strategies.regime_leverage import TqqqQqqRelVolStrategy
 
     closes, idx_calm, _, idx_high_vol, idx_bear = _make_regime_closes()
     dates = pd.bdate_range("2023-01-02", periods=len(closes))
     qqq_df = _build_etf_df("QQQ", closes, dates=dates)
-    strat = QldQqqGldShyStrategy()
+    monkeypatch.setenv("RL_REL_VOL_WINDOW", "0")
+    monkeypatch.setenv("RL_VOL_CAP", "0.28")
+    monkeypatch.setenv("RL_VOL_HYST", "0.04")
+    strat = TqqqQqqRelVolStrategy()
     cfg = strat.prepare_config()
     strat.set_qqq_data(qqq_df)
 
-    # Holding QLD during calm bull -> HOLD
-    assert strat.manage_position({"ticker": "QLD"}, pd.DataFrame(), dates[idx_calm], cfg) is None
-    # Holding QLD during high-vol bull -> EXIT to QQQ
-    ex_hv = strat.manage_position({"ticker": "QLD"}, pd.DataFrame(), dates[idx_high_vol], cfg)
+    # Holding TQQQ during calm bull -> HOLD
+    assert strat.manage_position({"ticker": "TQQQ"}, pd.DataFrame(), dates[idx_calm], cfg) is None
+    # Holding TQQQ during high-vol bull -> EXIT to QQQ
+    ex_hv = strat.manage_position({"ticker": "TQQQ"}, pd.DataFrame(), dates[idx_high_vol], cfg)
     assert ex_hv == {"exit": True, "exit_reason": "REGIME_TO_QQQ"}
     # Holding QQQ during high-vol bull -> HOLD
     assert strat.manage_position({"ticker": "QQQ"}, pd.DataFrame(), dates[idx_high_vol], cfg) is None
@@ -2259,7 +2267,7 @@ def test_regime_leverage_manage_position_exit_reasons():
 def test_compact_v2_portfolio_state_round_trip(tmp_path):
     from portfolio_bot import create_empty_portfolio_state, load_portfolio_state, save_portfolio_state
 
-    state = create_empty_portfolio_state("daily", strategy_name="qld_qqq_gld_shy", account_id="qld_qqq_gld_shy")
+    state = create_empty_portfolio_state("daily", strategy_name="tqqq_qqq_ema_stay_relvol", account_id="tqqq_qqq_ema_stay_relvol")
     state["equity_curve"] = [
         {
             "date": f"2025-01-{d:02d}",
@@ -2308,7 +2316,7 @@ def test_compact_v2_portfolio_state_round_trip(tmp_path):
     # Original in-memory state must not be mutated
     assert isinstance(state["equity_curve"], list)
 
-    loaded = load_portfolio_state(str(compact_path), "daily", strategy_name="qld_qqq_gld_shy")
+    loaded = load_portfolio_state(str(compact_path), "daily", strategy_name="tqqq_qqq_ema_stay_relvol")
     assert isinstance(loaded["equity_curve"], list)
     assert len(loaded["equity_curve"]) == 20
     assert loaded["equity_curve"][0]["date"] == "2025-01-01"
@@ -2323,13 +2331,13 @@ def test_compact_v2_portfolio_state_round_trip(tmp_path):
     legacy_raw["equity_curve"]["r"] = [row[:11] for row in legacy_raw["equity_curve"]["r"]]
     legacy_path = tmp_path / "legacy_11col.json"
     legacy_path.write_text(json.dumps(legacy_raw), encoding="utf-8")
-    loaded_legacy = load_portfolio_state(str(legacy_path), "daily", strategy_name="qld_qqq_gld_shy")
+    loaded_legacy = load_portfolio_state(str(legacy_path), "daily", strategy_name="tqqq_qqq_ema_stay_relvol")
     assert len(loaded_legacy["equity_curve"]) == 20
     assert "benchmark_qld_norm" not in loaded_legacy["equity_curve"][0]
 
 
-def test_regime_leverage_step_portfolio_session_rotations():
-    from strategies.regime_leverage import QldQqqGldShyStrategy
+def test_regime_leverage_step_portfolio_session_rotations(monkeypatch):
+    from strategies.regime_leverage import TqqqQqqRelVolStrategy
 
     closes, idx_calm, _, idx_high_vol, idx_bear = _make_regime_closes()
     dates = pd.bdate_range("2023-01-02", periods=len(closes))
@@ -2337,7 +2345,10 @@ def test_regime_leverage_step_portfolio_session_rotations():
         preload_history=False,
         static_rates={d.strftime("%Y-%m-%d"): 3.60 for d in dates},
     )
-    strat = QldQqqGldShyStrategy()
+    monkeypatch.setenv("RL_REL_VOL_WINDOW", "0")
+    monkeypatch.setenv("RL_VOL_CAP", "0.28")
+    monkeypatch.setenv("RL_VOL_HYST", "0.04")
+    strat = TqqqQqqRelVolStrategy()
     cfg = strat.prepare_config()
     tickers, sector_map = strat.custom_universe(cfg)
 
@@ -2346,7 +2357,7 @@ def test_regime_leverage_step_portfolio_session_rotations():
         sub_c = closes[: end_idx + 1]
         mkt = {
             "QQQ": _build_etf_df("QQQ", sub_c, dates=sub_dates),
-            "QLD": _build_etf_df("QLD", sub_c * 0.5, dates=sub_dates),
+            "TQQQ": _build_etf_df("TQQQ", sub_c * 0.5, dates=sub_dates),
             "GLD": _build_etf_df("GLD", np.full(len(sub_c), 200.0), dates=sub_dates),
             "SHY": _build_etf_df("SHY", np.full(len(sub_c), 80.0), dates=sub_dates),
         }
@@ -2354,7 +2365,7 @@ def test_regime_leverage_step_portfolio_session_rotations():
         qqq_df = mkt["QQQ"][["Date", "Close"]].copy()
         return mkt, spy_df, qqq_df
 
-    # 1) Calm bull -> allocates ~100% to QLD with initial_stop == 0.0
+    # 1) Calm bull -> allocates ~100% to TQQQ with initial_stop == 0.0
     state = create_empty_portfolio_state("daily", strategy_name=strat.name, account_id=strat.name)
     mkt_1, spy_1, qqq_1 = _market_slice(idx_calm)
     out_calm = step_portfolio_session(
@@ -2372,10 +2383,10 @@ def test_regime_leverage_step_portfolio_session_rotations():
         strategy=strat,
         qqq_bars=qqq_1,
     )
-    assert [p["ticker"] for p in out_calm["open_positions"]] == ["QLD"]
+    assert [p["ticker"] for p in out_calm["open_positions"]] == ["TQQQ"]
     assert out_calm["open_positions"][0]["initial_stop"] == 0.0
 
-    # 2) High-vol bull -> exits QLD and rotates same session into QQQ (1x)
+    # 2) High-vol bull -> exits TQQQ and rotates same session into QQQ (1x)
     mkt_2, spy_2, qqq_2 = _market_slice(idx_high_vol)
     out_hv = step_portfolio_session(
         state=out_calm,
@@ -2393,7 +2404,7 @@ def test_regime_leverage_step_portfolio_session_rotations():
         qqq_bars=qqq_2,
     )
     assert [p["ticker"] for p in out_hv["open_positions"]] == ["QQQ"]
-    assert any(t["ticker"] == "QLD" and t["exit_reason"] == "REGIME_TO_QQQ" for t in out_hv["closed_trades"])
+    assert any(t["ticker"] == "TQQQ" and t["exit_reason"] == "REGIME_TO_QQQ" for t in out_hv["closed_trades"])
 
     # 3) Death cross -> exits QQQ and rotates same session into 50% GLD / 50% SHY
     mkt_3, spy_3, qqq_3 = _market_slice(idx_bear)
@@ -2414,59 +2425,7 @@ def test_regime_leverage_step_portfolio_session_rotations():
     )
     assert set(p["ticker"] for p in out_def["open_positions"]) == {"GLD", "SHY"}
     assert any(t["ticker"] == "QQQ" and t["exit_reason"] == "REGIME_TO_DEFENSIVE" for t in out_def["closed_trades"])
-    assert all(tk in tickers for tk in ["QQQ", "QLD", "GLD", "SHY"])
-
-
-def test_qld_qqq_relvol_scale_free_ratio_and_env(monkeypatch):
-    from strategies.regime_leverage import (
-        STATE_CALM_BULL,
-        STATE_DEFENSIVE,
-        STATE_HIGH_VOL_BULL,
-        QldQqqRelVolStrategy,
-        _compute_regime_state,
-    )
-
-    strat = QldQqqRelVolStrategy()
-    cfg = strat.prepare_config()
-    assert strat.name == "qld_qqq_relvol"
-    assert cfg.rel_vol_window == 252
-    assert cfg.vol_cap == pytest.approx(1.0)
-    assert cfg.vol_hyst == pytest.approx(0.15)
-    assert strat.custom_universe(cfg)[0] == ["QQQ", "QLD", "GLD", "SHY"]
-
-    # Too short for trailing 252d vol baseline -> None
-    short_closes = np.array([100.0 * (1.001 ** i) for i in range(252)], dtype=float)
-    assert _compute_regime_state(short_closes, rel_vol_window=252)[0] is None
-
-    # First 250 bars slightly noisier baseline, last 20 bars calmer -> ratio < 0.85 (calm_bull)
-    closes = [100.0]
-    for i in range(250):
-        r = 0.012 if i % 2 == 0 else -0.010
-        closes.append(closes[-1] * math.exp(r))
-    for i in range(20):
-        r = 0.007 if i % 2 == 0 else -0.005
-        closes.append(closes[-1] * math.exp(r))
-    arr_calm = np.asarray(closes, dtype=float)
-    st_c, d_c = _compute_regime_state(arr_calm, rel_vol_window=252, vol_cap=1.0, vol_hyst=0.15)
-    assert st_c == STATE_CALM_BULL
-    assert d_c["vol_ratio"] < 0.85
-
-    # Inject 20 high-vol alternating bars (~40% vol -> ratio > 1.15) while SMA50 >= SMA200
-    for i in range(20):
-        r = 0.025 if i % 2 == 0 else -0.024
-        closes.append(closes[-1] * math.exp(r))
-    st_hv, d_hv = _compute_regime_state(np.asarray(closes, dtype=float), rel_vol_window=252, vol_cap=1.0, vol_hyst=0.15)
-    assert st_hv == STATE_HIGH_VOL_BULL
-    assert d_hv["vol_ratio"] > 1.15
-
-    # Sustained selloff drives SMA50 < SMA200 -> defensive
-    for _ in range(110):
-        closes.append(closes[-1] * 0.992)
-    st_d, _ = _compute_regime_state(np.asarray(closes, dtype=float), rel_vol_window=252, vol_cap=1.0, vol_hyst=0.15)
-    assert st_d == STATE_DEFENSIVE
-
-    monkeypatch.setenv("RL_REL_VOL_WINDOW", "180")
-    assert strat.prepare_config().rel_vol_window == 180
+    assert all(tk in tickers for tk in ["QQQ", "TQQQ", "GLD", "SHY"])
 
 
 def test_tqqq_qqq_ema_and_sma_relvol_strategies(monkeypatch):
@@ -2488,7 +2447,7 @@ def test_tqqq_qqq_ema_and_sma_relvol_strategies(monkeypatch):
     assert ema_cfg.ma_type == "ema"
     assert ema_cfg.rel_vol_window == 252
     assert ema_cfg.vol_cap == pytest.approx(1.0)
-    assert ema_cfg.vol_hyst == pytest.approx(0.20)
+    assert ema_cfg.vol_hyst == pytest.approx(0.30)
     assert ema_cfg.bull_ticker == "TQQQ"
     assert ema_cfg.mid_ticker == "QQQ"
     assert ema_strat.custom_universe(ema_cfg)[0] == ["QQQ", "TQQQ", "GLD", "SHY"]
@@ -2497,11 +2456,15 @@ def test_tqqq_qqq_ema_and_sma_relvol_strategies(monkeypatch):
     assert sma_cfg.ma_type == "sma"
     assert sma_cfg.rel_vol_window == 252
     assert sma_cfg.vol_cap == pytest.approx(1.0)
-    assert sma_cfg.vol_hyst == pytest.approx(0.15)
+    assert sma_cfg.vol_hyst == pytest.approx(0.30)
     assert sma_cfg.bull_ticker == "TQQQ"
     assert sma_strat.custom_universe(sma_cfg)[0] == ["QQQ", "TQQQ", "GLD", "SHY"]
 
-    # Build noisy baseline -> calm 20 bars -> high-vol 20 bars -> sharp drop where EMA crosses < 0 before SMA
+    # Too short for trailing 252d vol baseline -> None
+    short_closes = np.array([100.0 * (1.001 ** i) for i in range(252)], dtype=float)
+    assert _compute_regime_state(short_closes, rel_vol_window=252)[0] is None
+
+    # Build noisy baseline -> calm 20 bars -> high-vol 20 bars -> sharp drop
     closes = [100.0]
     for i in range(250):
         r = 0.012 if i % 2 == 0 else -0.010
@@ -2510,9 +2473,9 @@ def test_tqqq_qqq_ema_and_sma_relvol_strategies(monkeypatch):
         r = 0.007 if i % 2 == 0 else -0.005
         closes.append(closes[-1] * math.exp(r))
     arr_calm = np.asarray(closes, dtype=float)
-    st_ec, d_ec = _compute_regime_state(arr_calm, rel_vol_window=252, vol_cap=1.0, vol_hyst=0.20, ma_type="ema")
+    st_ec, d_ec = _compute_regime_state(arr_calm, rel_vol_window=252, vol_cap=1.0, vol_hyst=0.30, ma_type="ema")
     assert st_ec == STATE_CALM_BULL
-    assert d_ec["vol_ratio"] < 0.80
+    assert d_ec["vol_ratio"] < 0.70
 
     # Verify exact recursive EMA definition matches ewm(span=50, adjust=False)
     expected_ef = float(arr_calm[0])
@@ -2525,15 +2488,15 @@ def test_tqqq_qqq_ema_and_sma_relvol_strategies(monkeypatch):
         r = 0.025 if i % 2 == 0 else -0.024
         closes.append(closes[-1] * math.exp(r))
     st_ehv, d_ehv = _compute_regime_state(
-        np.asarray(closes, dtype=float), rel_vol_window=252, vol_cap=1.0, vol_hyst=0.20, ma_type="ema"
+        np.asarray(closes, dtype=float), rel_vol_window=252, vol_cap=1.0, vol_hyst=0.30, ma_type="ema"
     )
     assert st_ehv == STATE_HIGH_VOL_BULL
-    assert d_ehv["vol_ratio"] > 1.20
+    assert d_ehv["vol_ratio"] > 1.30
 
     for _ in range(110):
         closes.append(closes[-1] * 0.992)
     st_ed, _ = _compute_regime_state(
-        np.asarray(closes, dtype=float), rel_vol_window=252, vol_cap=1.0, vol_hyst=0.20, ma_type="ema"
+        np.asarray(closes, dtype=float), rel_vol_window=252, vol_cap=1.0, vol_hyst=0.30, ma_type="ema"
     )
     assert st_ed == STATE_DEFENSIVE
 
@@ -2550,8 +2513,8 @@ def test_tqqq_stay_relvol_holds_qqq_across_death_cross():
     from strategies.regime_leverage import TqqqQqqEmaStayRelVolStrategy, TqqqQqqStayRelVolStrategy
 
     for cls, expected_name, expected_ma, expected_hyst in [
-        (TqqqQqqStayRelVolStrategy, "tqqq_qqq_stay_relvol", "sma", 0.15),
-        (TqqqQqqEmaStayRelVolStrategy, "tqqq_qqq_ema_stay_relvol", "ema", 0.20),
+        (TqqqQqqStayRelVolStrategy, "tqqq_qqq_stay_relvol", "sma", 0.30),
+        (TqqqQqqEmaStayRelVolStrategy, "tqqq_qqq_ema_stay_relvol", "ema", 0.30),
     ]:
         strat = cls()
         cfg = strat.prepare_config("daily")
@@ -2581,40 +2544,6 @@ def test_tqqq_stay_relvol_holds_qqq_across_death_cross():
         assert st == STATE_DEFENSIVE
         assert strat.manage_position({"ticker": "QQQ"}, qqq_df, dates[-1], cfg) is None
         assert strat.manage_position({"ticker": "TQQQ"}, qqq_df, dates[-1], cfg)["exit"] is True
-
-
-def test_qld_qqq_5050_entries_and_annual_rebalance():
-    from strategies.regime_leverage import QldQqq5050Strategy
-
-    strat = QldQqq5050Strategy()
-    cfg = strat.prepare_config()
-    assert strat.name == "qld_qqq_5050"
-    assert strat.max_positions(cfg) == 2
-    assert strat.custom_universe(cfg)[0] == ["QLD", "QQQ"]
-
-    dates = pd.bdate_range("2025-12-20", periods=10)
-    qld_df = _build_etf_df("QLD", np.full(10, 100.0), dates=dates)
-    qqq_df = _build_etf_df("QQQ", np.full(10, 500.0), dates=dates)
-    c_qld = strat.evaluate_entry(qld_df, dates[-1], cfg)
-    c_qqq = strat.evaluate_entry(qqq_df, dates[-1], cfg)
-    assert c_qld["target_weight"] == pytest.approx(0.5)
-    assert c_qqq["target_weight"] == pytest.approx(0.5)
-    assert c_qld["initial_stop"] == 0.0
-
-    # Same calendar year -> no rebalance
-    pos_qld = {"ticker": "QLD", "shares": 650, "current_price": 100.0, "entry_date": "2025-01-02", "last_rebal_year": "2025"}
-    pos_qqq = {"ticker": "QQQ", "shares": 70, "current_price": 500.0, "entry_date": "2025-01-02", "last_rebal_year": "2025"}
-    assert strat.manage_position(pos_qld, qld_df, pd.Timestamp("2025-12-31"), cfg, portfolio_equity=100_000.0) is None
-
-    # New calendar year -> trims overweight QLD (65% -> 50%) and adds underweight QQQ (35% -> 50%)
-    res_qld = strat.manage_position(pos_qld, qld_df, pd.Timestamp("2026-01-02"), cfg, portfolio_equity=100_000.0)
-    res_qqq = strat.manage_position(pos_qqq, qqq_df, pd.Timestamp("2026-01-02"), cfg, portfolio_equity=100_000.0)
-    assert res_qld is not None and res_qld["trim_pct"] == pytest.approx(0.15)
-    assert res_qld["trim_reason"] == "ANNUAL_REBALANCE"
-    assert res_qld["update_fields"]["last_rebal_year"] == "2026"
-    assert res_qqq is not None and res_qqq["add_pct"] == pytest.approx(0.15)
-    assert res_qqq["add_reason"] == "ANNUAL_REBALANCE"
-    assert res_qqq["update_fields"]["last_rebal_year"] == "2026"
 
 
 

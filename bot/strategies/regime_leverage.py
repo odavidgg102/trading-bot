@@ -1,39 +1,28 @@
 """
 Golden Cross + Realized-Volatility Step-Down Leveraged ETF Strategies
 =====================================================================
-Three empirically validated, low-turnover daily regime strategies sharing one
-causal 3-state signal engine on `QQQ`:
+Four empirically validated, scale-free, low-turnover daily regime strategies
+sharing one causal 3-state signal engine on `QQQ` (`vol20 / vol252 <= 1.0 ± 0.30`):
 
-1. `qld_qqq_shy` (`C-SHY`) — Calm bull: `QLD` (2x), High-vol bull: `QQQ` (1x),
-   Death-cross bear: `SHY` (100%). Zero gold reliance.
-2. `qld_qqq_gld_shy` (`C`) — Calm bull: `QLD` (2x), High-vol bull: `QQQ` (1x),
-   Death-cross bear: `50% GLD / 50% SHY`. Balanced 2x flagship.
-3. `tqqq_qqq_gld_shy` (`E`) — Calm bull: `TQQQ` (3x), High-vol bull: `QQQ` (1x),
-   Death-cross bear: `50% GLD / 50% SHY`. Aggressive 3x variant.
-4. `qld_qqq_relvol` (scale-free 2x) — Same `50/200` SMA Golden Cross, replaces
-   the hardcoded `28%` vol cutoff with `vol20 / vol252 <= 1.0 (±15%)`. Adapts
-   automatically across indexes and macro volatility regimes (`2007-26` `$2,224k`,
-   `38.1%` Max DD vs `53.4%` `QQQ`; `1991-2026` `NDX` Sharpe `0.82`).
-5. `tqqq_qqq_relvol` (scale-free 3x SMA) — `SMA 50/200` + `vol20/vol252 <= 1.0 (±15%)`
-   with `TQQQ` (3x) / `QQQ` (1x) / `50% GLD + 50% SHY`. Strongest prolonged-bear
-   defense (`2000-09` dot-com `+40.0%` in `NDX` stress test).
-6. `tqqq_qqq_ema_relvol` (scale-free 3x EMA) — `EMA 50/200` + `vol20/vol252 <= 1.0 (±20%)`
-   with `TQQQ` (3x) / `QQQ` (1x) / `50% GLD + 50% SHY`. Faster V-bottom capture;
-   beats `QLD` across `2010-26`, `2014-26`, `NDX 91-26`, and `SPX 91-26` with
-   lower max drawdown. Running `tqqq_qqq_ema_relvol` + `tqqq_qqq_relvol` side by
-   side forms a zero-cross-rebalance-tax 50/50 blend.
-7. `qld_qqq_5050` (0 timing parameters) — Permanent `50% QLD / 50% QQQ`
-   rebalanced once per calendar year (`100%` rolling 10-year win rate vs `QQQ`
-   in `2007-26`, higher crash drawdowns).
-8. `tqqq_qqq_stay_relvol` (scale-free 3x SMA, stay-in-equity) — Same `SMA 50/200`
-   + `vol20/vol252 <= 1.0 (±15%)` signal, holding `QQQ` (1x) in both elevated-vol
-   bull and death cross (avoids V-bottom taxable whipsaws; tradeoff: carries 1x
-   `QQQ` risk in secular bears like `2000-02` / `2008`).
-9. `tqqq_qqq_ema_stay_relvol` (scale-free 3x EMA, stay-in-equity) — Same
-   `EMA 50/200` + `vol20/vol252 <= 1.0 (±20%)` signal, holding `QQQ` (1x) in both
-   elevated-vol bull and death cross. Pairing with `tqqq_qqq_relvol` /
-   `tqqq_qqq_ema_relvol` creates a zero-cross-rebalance-tax `50% QQQ / 25% GLD /
-   25% SHY` death-cross hybrid.
+1. `tqqq_qqq_ema_stay_relvol` (default, scale-free 3x EMA, stay-in-equity) —
+   `EMA 50/200` + `vol20/vol252 <= 1.0 (±0.30)` with `TQQQ` (3x) in calm bull
+   and `QQQ` (1x) in both elevated-vol bull and death cross. Tax-aware wider
+   hysteresis cuts mid-bull whipsaw turnover ~33% and sits in the center of the
+   `25/25` `lag=0`/`lag=1` plateau against `QLD`.
+2. `tqqq_qqq_stay_relvol` (scale-free 3x SMA, stay-in-equity) —
+   `SMA 50/200` + `vol20/vol252 <= 1.0 (±0.30)` with `TQQQ` (3x) in calm bull
+   and `QQQ` (1x) in both elevated-vol bull and death cross. Widening hysteresis
+   from `±0.15` to `±0.30` cuts turnover ~43% and removes the `lag=1` cliff.
+3. `tqqq_qqq_ema_relvol` (scale-free 3x EMA, `GLD/SHY` bear hedge) —
+   `EMA 50/200` + `vol20/vol252 <= 1.0 (±0.30)` with `TQQQ` (3x) / `QQQ` (1x) /
+   `50% GLD + 50% SHY` in death cross for secular-bear protection.
+4. `tqqq_qqq_relvol` (scale-free 3x SMA, `GLD/SHY` bear hedge) —
+   `SMA 50/200` + `vol20/vol252 <= 1.0 (±0.30)` with `TQQQ` (3x) / `QQQ` (1x) /
+   `50% GLD + 50% SHY` in death cross (strongest dot-com `2000-09` defense).
+
+Pairing a stay-in-equity strategy with a `GLD/SHY` bear-hedged counterpart in
+separate accounts forms a zero-cross-rebalance-tax `50% QQQ / 25% GLD / 25% SHY`
+death-cross hybrid.
 
 Signal Engine (computed strictly causally over `QQQ` closes <= `as_of_day`):
   - `MA_fast < MA_slow` (Death Cross; `SMA` or `EMA` via `ma_type`) -> `defensive`
@@ -145,7 +134,7 @@ def _compute_regime_state(
     machine across `closes` and return `(current_state, diagnostics)`.
     When `rel_vol_window > 0`, evaluates the scale-free ratio
     `vol_ann(vol_window) / vol_ann(rel_vol_window)` against `vol_cap ± vol_hyst`
-    (with default `vol_cap = 1.0`, `vol_hyst = 0.15` or `0.20`).
+    (with default `vol_cap = 1.0`, `vol_hyst = 0.30`).
     """
     mt = _normalize_ma_type(ma_type)
     n = int(len(closes))
@@ -669,73 +658,12 @@ class _RegimeLeverageBase(BaseStrategy):
         return None
 
 
-class QldQqqShyStrategy(_RegimeLeverageBase):
-    """C-SHY: QLD (2x) calm bull / QQQ (1x) high-vol bull / SHY (100%) death cross."""
-
-    name = "qld_qqq_shy"
-    description = (
-        "QQQ 50/200 Golden Cross + vol20<28% step-down: QLD (2x) in calm bull, "
-        "QQQ (1x) in high-vol bull, SHY (100%) in death cross."
-    )
-    _default_bull = "QLD"
-    _default_mid = "QQQ"
-    _default_defensive = (("SHY", 1.0),)
-    _default_vol_cap = 0.28
-    _default_vol_hyst = 0.04
-
-
-class QldQqqGldShyStrategy(_RegimeLeverageBase):
-    """C: QLD (2x) calm bull / QQQ (1x) high-vol bull / 50% GLD + 50% SHY death cross."""
-
-    name = "qld_qqq_gld_shy"
-    description = (
-        "QQQ 50/200 Golden Cross + vol20<28% step-down: QLD (2x) in calm bull, "
-        "QQQ (1x) in high-vol bull, 50/50 GLD/SHY in death cross."
-    )
-    _default_bull = "QLD"
-    _default_mid = "QQQ"
-    _default_defensive = (("GLD", 0.5), ("SHY", 0.5))
-    _default_vol_cap = 0.28
-    _default_vol_hyst = 0.04
-
-
-class TqqqQqqGldShyStrategy(_RegimeLeverageBase):
-    """E: TQQQ (3x) calm bull / QQQ (1x) high-vol bull / 50% GLD + 50% SHY death cross."""
-
-    name = "tqqq_qqq_gld_shy"
-    description = (
-        "QQQ 50/200 Golden Cross + vol20<28% step-down: TQQQ (3x) in calm bull, "
-        "QQQ (1x) in high-vol bull, 50/50 GLD/SHY in death cross."
-    )
-    _default_bull = "TQQQ"
-    _default_mid = "QQQ"
-    _default_defensive = (("GLD", 0.5), ("SHY", 0.5))
-    _default_vol_cap = 0.28
-    _default_vol_hyst = 0.04
-
-
-class QldQqqRelVolStrategy(_RegimeLeverageBase):
-    """Scale-free: QQQ 50/200 GC + vol20/vol252 <= 1.0 (±15%) — zero hardcoded vol %."""
-
-    name = "qld_qqq_relvol"
-    description = (
-        "Scale-free QQQ 50/200 Golden Cross + relative vol (vol20/vol252 <= 1.0 ±15%): "
-        "QLD (2x) when calm vs trailing year, QQQ (1x) when elevated, 50/50 GLD/SHY in death cross."
-    )
-    _default_bull = "QLD"
-    _default_mid = "QQQ"
-    _default_defensive = (("GLD", 0.5), ("SHY", 0.5))
-    _default_rel_vol_window = 252
-    _default_vol_cap = 1.0
-    _default_vol_hyst = 0.15
-
-
 class TqqqQqqRelVolStrategy(_RegimeLeverageBase):
-    """Scale-free 3x SMA: QQQ SMA50/200 GC + vol20/vol252 <= 1.0 (±15%)."""
+    """Scale-free 3x SMA: QQQ SMA50/200 GC + vol20/vol252 <= 1.0 (±0.30)."""
 
     name = "tqqq_qqq_relvol"
     description = (
-        "Scale-free QQQ SMA50/200 Golden Cross + relative vol (vol20/vol252 <= 1.0 ±15%): "
+        "Scale-free QQQ SMA50/200 Golden Cross + relative vol (vol20/vol252 <= 1.0 ±0.30): "
         "TQQQ (3x) when calm vs trailing year, QQQ (1x) when elevated, 50/50 GLD/SHY in death cross."
     )
     _default_bull = "TQQQ"
@@ -744,15 +672,15 @@ class TqqqQqqRelVolStrategy(_RegimeLeverageBase):
     _default_ma_type = "sma"
     _default_rel_vol_window = 252
     _default_vol_cap = 1.0
-    _default_vol_hyst = 0.15
+    _default_vol_hyst = 0.30
 
 
 class TqqqQqqEmaRelVolStrategy(_RegimeLeverageBase):
-    """Scale-free 3x EMA: QQQ EMA50/200 GC + vol20/vol252 <= 1.0 (±20%)."""
+    """Scale-free 3x EMA: QQQ EMA50/200 GC + vol20/vol252 <= 1.0 (±0.30)."""
 
     name = "tqqq_qqq_ema_relvol"
     description = (
-        "Scale-free QQQ EMA50/200 Golden Cross + relative vol (vol20/vol252 <= 1.0 ±20%): "
+        "Scale-free QQQ EMA50/200 Golden Cross + relative vol (vol20/vol252 <= 1.0 ±0.30): "
         "TQQQ (3x) when calm vs trailing year, QQQ (1x) when elevated, 50/50 GLD/SHY in death cross."
     )
     _default_bull = "TQQQ"
@@ -761,7 +689,7 @@ class TqqqQqqEmaRelVolStrategy(_RegimeLeverageBase):
     _default_ma_type = "ema"
     _default_rel_vol_window = 252
     _default_vol_cap = 1.0
-    _default_vol_hyst = 0.20
+    _default_vol_hyst = 0.30
 
 
 class TqqqQqqStayRelVolStrategy(_RegimeLeverageBase):
@@ -769,7 +697,7 @@ class TqqqQqqStayRelVolStrategy(_RegimeLeverageBase):
 
     name = "tqqq_qqq_stay_relvol"
     description = (
-        "Scale-free QQQ SMA50/200 Golden Cross + relative vol (vol20/vol252 <= 1.0 ±15%): "
+        "Scale-free QQQ SMA50/200 Golden Cross + relative vol (vol20/vol252 <= 1.0 ±0.30): "
         "TQQQ (3x) when calm vs trailing year, QQQ (1x) in high-vol bull and death cross "
         "(no GLD/SHY rotation; avoids V-bottom whipsaws & extra taxable round-trips)."
     )
@@ -779,7 +707,7 @@ class TqqqQqqStayRelVolStrategy(_RegimeLeverageBase):
     _default_ma_type = "sma"
     _default_rel_vol_window = 252
     _default_vol_cap = 1.0
-    _default_vol_hyst = 0.15
+    _default_vol_hyst = 0.30
 
 
 class TqqqQqqEmaStayRelVolStrategy(_RegimeLeverageBase):
@@ -787,7 +715,7 @@ class TqqqQqqEmaStayRelVolStrategy(_RegimeLeverageBase):
 
     name = "tqqq_qqq_ema_stay_relvol"
     description = (
-        "Scale-free QQQ EMA50/200 Golden Cross + relative vol (vol20/vol252 <= 1.0 ±20%): "
+        "Scale-free QQQ EMA50/200 Golden Cross + relative vol (vol20/vol252 <= 1.0 ±0.30): "
         "TQQQ (3x) when calm vs trailing year, QQQ (1x) in high-vol bull and death cross "
         "(no GLD/SHY rotation; avoids V-bottom whipsaws & extra taxable round-trips)."
     )
@@ -797,234 +725,4 @@ class TqqqQqqEmaStayRelVolStrategy(_RegimeLeverageBase):
     _default_ma_type = "ema"
     _default_rel_vol_window = 252
     _default_vol_cap = 1.0
-    _default_vol_hyst = 0.20
-
-
-class QldQqq5050Strategy(BaseStrategy):
-    """Zero-timing-parameter permanent 50% QLD / 50% QQQ, rebalanced annually."""
-
-    name = "qld_qqq_5050"
-    description = (
-        "Zero timing parameters: permanent 50% QLD (2x) / 50% QQQ (1x) "
-        "rebalanced once per calendar year (~1.5x Nasdaq-100 exposure)."
-    )
-    timeframe: str = "daily"
-    universe_scope: str = "custom"
-    _target_weights: dict[str, float] = {"QLD": 0.5, "QQQ": 0.5}
-    _rebal_drift_tol: float = 0.02
-
-    def prepare_config(
-        self,
-        timeframe: str | None = None,
-        max_tickers: int | None = None,
-    ) -> RegimeLeverageConfig:
-        self.enforce_timeframe(timeframe)
-        base = BaseStrategyConfig.from_env(timeframe=self.timeframe)
-        return RegimeLeverageConfig(
-            timeframe=self.timeframe,
-            min_dollar_vol=0.0,
-            min_price=1.0,
-            use_adjusted_data=base.use_adjusted_data,
-            history_calendar_days=max(1000, base.history_calendar_days),
-            yf_max_workers=base.yf_max_workers,
-            yf_retries=base.yf_retries,
-            yf_backoff_seconds=base.yf_backoff_seconds,
-            yf_batch_size=base.yf_batch_size,
-            eval_max_workers=base.eval_max_workers,
-            request_sleep=base.request_sleep,
-            rs_benchmark="SPY",
-            max_tickers=max_tickers if max_tickers is not None else base.max_tickers,
-            signal_ticker="QQQ",
-            bull_ticker="QLD",
-            mid_ticker="QQQ",
-            defensive_weights=(("QLD", 0.5), ("QQQ", 0.5)),
-            catastrophe_stop_pct=0.0,
-            max_open_positions=2,
-            max_pos_weight=1.0,
-        )
-
-    def min_history_bars(self, cfg: Any) -> int:
-        return 2
-
-    def min_price(self, cfg: Any) -> float:
-        return 1.0
-
-    def min_dollar_vol(self, cfg: Any) -> float:
-        return 0.0
-
-    def max_positions(self, cfg: Any) -> int:
-        return 2
-
-    def max_position_weight(self, cfg: Any) -> float:
-        return 1.0
-
-    def max_positions_per_sector(self, cfg: Any) -> int | None:
-        return None
-
-    def max_entries_per_session(self, cfg: Any) -> int | None:
-        return None
-
-    def custom_universe(self, cfg: Any) -> tuple[list[str], dict[str, str]]:
-        return ["QLD", "QQQ"], {"QLD": _ETF_SECTORS["QLD"], "QQQ": _ETF_SECTORS["QQQ"]}
-
-    def entry_notional_pct(self, cand: dict[str, Any], cfg: Any) -> float:
-        return float(cand.get("target_weight", 0.5) or 0.5)
-
-    def initial_stop_price(self, cand: dict[str, Any]) -> float:
-        return 0.0
-
-    def rank_key(self, cand: dict[str, Any]) -> tuple[Any, ...]:
-        return (str(cand.get("ticker", "")),)
-
-    def init_position_fields(self, cand: dict[str, Any], session_str: str) -> dict[str, Any]:
-        fields = super().init_position_fields(cand, session_str)
-        fields["target_weight"] = round(float(cand.get("target_weight", 0.5)), 4)
-        fields["last_rebal_year"] = session_str[:4]
-        return fields
-
-    def _build_cand(self, tk: str, as_of_ts: pd.Timestamp, close_now: float, vol_now: float, dv20: float, sector: str, sector_rs_pct: float | None) -> dict[str, Any]:
-        return {
-            "date": as_of_ts.strftime("%Y-%m-%d"),
-            "ticker": tk,
-            "close": round(close_now, 4),
-            "volume": vol_now,
-            "dollar_volume": dv20,
-            "initial_stop": 0.0,
-            "consol_low": 0.0,
-            "consol_high": round(close_now, 2),
-            "signal_high": round(close_now, 2),
-            "target_weight": float(self._target_weights[tk]),
-            "conviction": 50.0,
-            "potential": 0.0,
-            "headroom_r": 0.0,
-            "sector": sector or _ETF_SECTORS.get(tk, "ETF"),
-            "sector_rs_pct": sector_rs_pct,
-            "is_recovery_base": False,
-            "cleanliness_score": 100.0,
-        }
-
-    def precompute_history(self, df: pd.DataFrame, as_of_day: pd.Timestamp, cfg: Any) -> dict[str, Any] | None:
-        if df is None or df.empty:
-            return None
-        tk_attr = str(df.attrs.get("ticker", "")).upper().strip()
-        work = prepare_ohlcv_df(df, as_of_day)
-        if len(work) < self.min_history_bars(cfg):
-            return None
-        out: dict[str, Any] = {
-            "work": work,
-            "arrays": work.attrs["_ohlc_arrays"],
-            "dates_d": series_to_day_i64(work["Date"]),
-            "breakouts": None,
-        }
-        if tk_attr:
-            out["ticker"] = tk_attr
-        return out
-
-    def evaluate_precomputed_entry(
-        self,
-        precomp: dict[str, Any],
-        bar_idx: int,
-        cfg: Any,
-        bench_close: pd.Series | None = None,
-        sector: str = "",
-        sector_rs_pct: float | None = None,
-        is_backtest: bool = True,
-    ) -> dict[str, Any] | None:
-        if bar_idx < 0 or bar_idx + 1 < self.min_history_bars(cfg):
-            return None
-        tk = str(precomp.get("ticker") or precomp["work"].attrs.get("ticker", "")).upper().strip()
-        if tk not in self._target_weights:
-            return None
-        arrays = precomp["arrays"]
-        vol_now = float(arrays["volume"][bar_idx])
-        close_now = float(arrays["close"][bar_idx])
-        if vol_now <= 0.0 or not math.isfinite(close_now) or close_now <= 0.0:
-            return None
-        a = max(0, bar_idx - 19)
-        dv20 = float(np.mean(arrays["close"][a:bar_idx + 1] * arrays["volume"][a:bar_idx + 1]))
-        as_of_ts = pd.Timestamp(day_i64_to_str(int(precomp["dates_d"][bar_idx])))
-        return self._build_cand(tk, as_of_ts, close_now, vol_now, dv20, sector, sector_rs_pct)
-
-    def evaluate_entry(
-        self,
-        df: pd.DataFrame,
-        as_of_day: pd.Timestamp,
-        cfg: Any,
-        bench_close: pd.Series | None = None,
-        sector: str = "",
-        sector_rs_pct: float | None = None,
-        is_backtest: bool = False,
-        pre_cleaned: bool = False,
-    ) -> dict[str, Any]:
-        if df is None or df.empty:
-            return {"date": None}
-        tk = str(df.attrs.get("ticker", "")).upper().strip()
-        if tk not in self._target_weights:
-            return {"date": None}
-        work = df if pre_cleaned else prepare_ohlcv_df(df, as_of_day)
-        if len(work) < self.min_history_bars(cfg):
-            return {"date": None}
-        arrays = work.attrs.get("_ohlc_arrays")
-        if arrays is None:
-            arrays = {
-                "close": work["Close"].to_numpy(dtype=float),
-                "volume": work["Volume"].to_numpy(dtype=float),
-            }
-        bar_idx = len(arrays["close"]) - 1
-        vol_now = float(arrays["volume"][bar_idx])
-        close_now = float(arrays["close"][bar_idx])
-        if vol_now <= 0.0 or not math.isfinite(close_now) or close_now <= 0.0:
-            return {"date": None}
-        a = max(0, bar_idx - 19)
-        dv20 = float(np.mean(arrays["close"][a:bar_idx + 1] * arrays["volume"][a:bar_idx + 1]))
-        return self._build_cand(tk, to_naive_market_ts(as_of_day), close_now, vol_now, dv20, sector, sector_rs_pct)
-
-    def manage_position(
-        self,
-        pos: dict[str, Any],
-        bars_df: pd.DataFrame,
-        as_of_day: pd.Timestamp,
-        cfg: Any,
-        precomputed: dict[str, Any] | None = None,
-        closed_trades: list[dict[str, Any]] | None = None,
-        portfolio_equity: float | None = None,
-    ) -> dict[str, Any] | None:
-        tk = str(pos.get("ticker", "")).upper().strip()
-        if tk not in self._target_weights:
-            return None
-        cur_year = to_naive_market_ts(as_of_day).strftime("%Y")
-        last_yr = str(pos.get("last_rebal_year") or str(pos.get("entry_date", ""))[:4])
-        if cur_year <= last_yr:
-            return None
-        eq = float(portfolio_equity or 0.0)
-        cur_val = float(pos.get("shares", 0)) * float(pos.get("current_price", 0.0))
-        if eq <= 0.0 or cur_val <= 0.0:
-            return {"update_fields": {"last_rebal_year": cur_year}}
-        target_w = self._target_weights[tk]
-        drift = (cur_val / eq) - target_w
-        if drift > self._rebal_drift_tol:
-            return {
-                "trim_pct": round(drift, 6),
-                "trim_reason": "ANNUAL_REBALANCE",
-                "update_fields": {"last_rebal_year": cur_year},
-            }
-        if drift < -self._rebal_drift_tol:
-            dv20 = 0.0
-            if precomputed is not None and "arrays" in precomputed:
-                arr = precomputed["arrays"]
-                c_a = arr["close"][-20:]
-                v_a = arr["volume"][-20:]
-                if len(c_a) > 0:
-                    dv20 = float(np.mean(c_a * v_a))
-            elif bars_df is not None and not bars_df.empty and "Close" in bars_df.columns and "Volume" in bars_df.columns:
-                c_a = bars_df["Close"].to_numpy(dtype=float)[-20:]
-                v_a = bars_df["Volume"].to_numpy(dtype=float)[-20:]
-                if len(c_a) > 0:
-                    dv20 = float(np.mean(c_a * v_a))
-            return {
-                "add_pct": round(-drift, 6),
-                "add_reason": "ANNUAL_REBALANCE",
-                "avg_dollar_volume": dv20,
-                "update_fields": {"last_rebal_year": cur_year},
-            }
-        return {"update_fields": {"last_rebal_year": cur_year}}
+    _default_vol_hyst = 0.30

@@ -1,28 +1,18 @@
 """
 Strategy Registry (Per-Timeframe, Separate Accounts)
 ====================================================
-Registers the seven empirically validated strategies, each running inside its
-own isolated $100,000 Daily (1D) account
+Registers the four empirically validated, scale-free `TQQQ` strategies, each
+running inside its own isolated $100,000 Daily (1D) account
 (`data/accounts/<account_id>/portfolio_state.json`):
 
-- `qld_qqq_5050` — Zero timing parameters: permanent `50% QLD / 50% QQQ`,
-  rebalanced once per calendar year.
-- `qld_qqq_relvol` — Scale-free `QQQ SMA50/200 Golden Cross + vol20/vol252 <= 1.0 (±15%)`:
-  `QLD` (2x) calm / `QQQ` (1x) elevated / `50% GLD + 50% SHY` death cross.
-- `tqqq_qqq_relvol` — Scale-free `QQQ SMA50/200 Golden Cross + vol20/vol252 <= 1.0 (±15%)`:
-  `TQQQ` (3x) calm / `QQQ` (1x) elevated / `50% GLD + 50% SHY` death cross.
-- `tqqq_qqq_ema_relvol` — Scale-free `QQQ EMA50/200 Golden Cross + vol20/vol252 <= 1.0 (±20%)`:
-  `TQQQ` (3x) calm / `QQQ` (1x) elevated / `50% GLD + 50% SHY` death cross.
-- `tqqq_qqq_ema_stay_relvol` — Scale-free `QQQ EMA50/200 Golden Cross + vol20/vol252 <= 1.0 (±20%)`:
+- `tqqq_qqq_ema_stay_relvol` (default) — Scale-free `QQQ EMA50/200 Golden Cross + vol20/vol252 <= 1.0 (±0.30)`:
   `TQQQ` (3x) calm / `QQQ` (1x) elevated & death cross (no GLD/SHY exit).
-- `tqqq_qqq_stay_relvol` — Scale-free `QQQ SMA50/200 Golden Cross + vol20/vol252 <= 1.0 (±15%)`:
+- `tqqq_qqq_stay_relvol` — Scale-free `QQQ SMA50/200 Golden Cross + vol20/vol252 <= 1.0 (±0.30)`:
   `TQQQ` (3x) calm / `QQQ` (1x) elevated & death cross (no GLD/SHY exit).
-- `qld_qqq_shy` (`C-SHY`) — `QLD` (2x) calm bull / `QQQ` (1x) high-vol bull /
-  `SHY` (100%) death-cross defensive (zero gold reliance).
-- `qld_qqq_gld_shy` (`C`, default) — `QLD` (2x) calm bull / `QQQ` (1x) high-vol
-  bull / `50% GLD + 50% SHY` death-cross defensive (balanced flagship).
-- `tqqq_qqq_gld_shy` (`E`) — `TQQQ` (3x) calm bull / `QQQ` (1x) high-vol bull /
-  `50% GLD + 50% SHY` death-cross defensive (aggressive 3x variant).
+- `tqqq_qqq_ema_relvol` — Scale-free `QQQ EMA50/200 Golden Cross + vol20/vol252 <= 1.0 (±0.30)`:
+  `TQQQ` (3x) calm / `QQQ` (1x) elevated / `50% GLD + 50% SHY` death cross.
+- `tqqq_qqq_relvol` — Scale-free `QQQ SMA50/200 Golden Cross + vol20/vol252 <= 1.0 (±0.30)`:
+  `TQQQ` (3x) calm / `QQQ` (1x) elevated / `50% GLD + 50% SHY` death cross.
 """
 
 from __future__ import annotations
@@ -31,30 +21,20 @@ import os
 
 from strategies.base import VALID_TIMEFRAMES, BaseStrategy, BaseStrategyConfig
 from strategies.regime_leverage import (
-    QldQqq5050Strategy,
-    QldQqqGldShyStrategy,
-    QldQqqRelVolStrategy,
-    QldQqqShyStrategy,
     TqqqQqqEmaRelVolStrategy,
     TqqqQqqEmaStayRelVolStrategy,
-    TqqqQqqGldShyStrategy,
     TqqqQqqRelVolStrategy,
     TqqqQqqStayRelVolStrategy,
 )
 
 STRATEGIES: dict[str, type[BaseStrategy]] = {
-    QldQqq5050Strategy.name: QldQqq5050Strategy,
-    QldQqqRelVolStrategy.name: QldQqqRelVolStrategy,
-    QldQqqShyStrategy.name: QldQqqShyStrategy,
-    QldQqqGldShyStrategy.name: QldQqqGldShyStrategy,
     TqqqQqqEmaRelVolStrategy.name: TqqqQqqEmaRelVolStrategy,
     TqqqQqqEmaStayRelVolStrategy.name: TqqqQqqEmaStayRelVolStrategy,
-    TqqqQqqGldShyStrategy.name: TqqqQqqGldShyStrategy,
     TqqqQqqRelVolStrategy.name: TqqqQqqRelVolStrategy,
     TqqqQqqStayRelVolStrategy.name: TqqqQqqStayRelVolStrategy,
 }
 
-DEFAULT_STRATEGY: str | None = QldQqqGldShyStrategy.name
+DEFAULT_STRATEGY: str | None = TqqqQqqEmaStayRelVolStrategy.name
 
 
 def register_strategy(strategy_cls: type[BaseStrategy], name: str | None = None) -> None:
