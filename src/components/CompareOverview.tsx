@@ -120,34 +120,56 @@ export function CompareOverview({ accounts }: CompareOverviewProps) {
   const runnerUp = rankedByAfterTax[1];
   const spyAfterTax = leader.state.summary.spy_after_tax_equity;
   const qqqAfterTax = leader.state.summary.qqq_after_tax_equity;
+  const qldAfterTax = leader.state.summary.qld_after_tax_equity;
+  const tqqqAfterTax = leader.state.summary.tqqq_after_tax_equity;
   const hasSpy = typeof spyAfterTax === 'number' && Number.isFinite(spyAfterTax);
   const hasQqq = typeof qqqAfterTax === 'number' && Number.isFinite(qqqAfterTax);
+  const hasQld = typeof qldAfterTax === 'number' && Number.isFinite(qldAfterTax);
+  const hasTqqq = typeof tqqqAfterTax === 'number' && Number.isFinite(tqqqAfterTax);
 
   const yearlyComparison = useMemo(() => {
     const allYears = new Set<number>();
     const perAccountYear = accounts.map((acct) => {
-      const lastByYear = new Map<number, { eq: number; spy: number; qqq: number | null }>();
+      const lastByYear = new Map<
+        number,
+        { eq: number; spy: number; qqq: number | null; qld: number | null; tqqq: number | null }
+      >();
       let hasQqqCurve = false;
+      let hasQldCurve = false;
+      let hasTqqqCurve = false;
       for (const pt of acct.equity_curve) {
         const yr = Number(pt.date.slice(0, 4));
         if (!Number.isFinite(yr) || yr < 1990) continue;
         allYears.add(yr);
         const qVal = typeof pt.benchmark_qqq_norm === 'number' ? pt.benchmark_qqq_norm : null;
+        const qldVal = typeof pt.benchmark_qld_norm === 'number' ? pt.benchmark_qld_norm : null;
+        const tqqqVal = typeof pt.benchmark_tqqq_norm === 'number' ? pt.benchmark_tqqq_norm : null;
         if (qVal !== null && qVal > 0) hasQqqCurve = true;
-        lastByYear.set(yr, { eq: pt.equity, spy: pt.benchmark_spy_norm, qqq: qVal });
+        if (qldVal !== null && qldVal > 0) hasQldCurve = true;
+        if (tqqqVal !== null && tqqqVal > 0) hasTqqqCurve = true;
+        lastByYear.set(yr, { eq: pt.equity, spy: pt.benchmark_spy_norm, qqq: qVal, qld: qldVal, tqqq: tqqqVal });
       }
-      return { lastByYear, hasQqqCurve, initial: acct.summary.initial_capital || 100000 };
+      return {
+        lastByYear,
+        hasQqqCurve,
+        hasQldCurve,
+        hasTqqqCurve,
+        initial: acct.summary.initial_capital || 100000,
+      };
     });
 
     const years = Array.from(allYears).sort((a, b) => a - b);
     const prevEq = perAccountYear.map((p) => p.initial);
-    let prevSpy = perAccountYear[0]?.initial ?? 100000;
-    let prevQqq: number | null = perAccountYear.some((p) => p.hasQqqCurve)
-      ? (perAccountYear[0]?.initial ?? 100000)
-      : null;
+    const initBench = perAccountYear[0]?.initial ?? 100000;
+    let prevSpy = initBench;
+    let prevQqq: number | null = perAccountYear.some((p) => p.hasQqqCurve) ? initBench : null;
+    let prevQld: number | null = perAccountYear.some((p) => p.hasQldCurve) ? initBench : null;
+    let prevTqqq: number | null = perAccountYear.some((p) => p.hasTqqqCurve) ? initBench : null;
 
     return {
       hasQqq: perAccountYear.some((p) => p.hasQqqCurve),
+      hasQld: perAccountYear.some((p) => p.hasQldCurve),
+      hasTqqq: perAccountYear.some((p) => p.hasTqqqCurve),
       rows: years.map((year) => {
         const stratReturns = perAccountYear.map((p, idx) => {
           const entry = p.lastByYear.get(year);
@@ -159,11 +181,15 @@ export function CompareOverview({ accounts }: CompareOverviewProps) {
 
         let spyVal: number | null = null;
         let qqqVal: number | null = null;
+        let qldVal: number | null = null;
+        let tqqqVal: number | null = null;
         for (const p of perAccountYear) {
           const entry = p.lastByYear.get(year);
           if (!entry) continue;
           if (spyVal === null && Number.isFinite(entry.spy)) spyVal = entry.spy;
           if (qqqVal === null && entry.qqq !== null) qqqVal = entry.qqq;
+          if (qldVal === null && entry.qld !== null) qldVal = entry.qld;
+          if (tqqqVal === null && entry.tqqq !== null) tqqqVal = entry.tqqq;
         }
         const spyPct = spyVal !== null && prevSpy > 0 ? ((spyVal - prevSpy) / prevSpy) * 100 : null;
         if (spyVal !== null) prevSpy = spyVal;
@@ -172,8 +198,18 @@ export function CompareOverview({ accounts }: CompareOverviewProps) {
             ? ((qqqVal - prevQqq) / prevQqq) * 100
             : null;
         if (qqqVal !== null) prevQqq = qqqVal;
+        const qldPct =
+          qldVal !== null && prevQld !== null && prevQld > 0
+            ? ((qldVal - prevQld) / prevQld) * 100
+            : null;
+        if (qldVal !== null) prevQld = qldVal;
+        const tqqqPct =
+          tqqqVal !== null && prevTqqq !== null && prevTqqq > 0
+            ? ((tqqqVal - prevTqqq) / prevTqqq) * 100
+            : null;
+        if (tqqqVal !== null) prevTqqq = tqqqVal;
 
-        return { year, stratReturns, spyPct, qqqPct };
+        return { year, stratReturns, spyPct, qqqPct, qldPct, tqqqPct };
       }),
     };
   }, [accounts]);
@@ -337,6 +373,20 @@ export function CompareOverview({ accounts }: CompareOverviewProps) {
           : '—',
     },
     {
+      label: 'QLD Benchmark (After-Tax)',
+      render: (st) =>
+        typeof st.summary.qld_after_tax_equity === 'number'
+          ? `${fmtUsd(st.summary.qld_after_tax_equity)} (${fmtSignedPct(st.summary.qld_after_tax_return_pct ?? 0)})`
+          : '—',
+    },
+    {
+      label: 'TQQQ Benchmark (After-Tax)',
+      render: (st) =>
+        typeof st.summary.tqqq_after_tax_equity === 'number'
+          ? `${fmtUsd(st.summary.tqqq_after_tax_equity)} (${fmtSignedPct(st.summary.tqqq_after_tax_return_pct ?? 0)})`
+          : '—',
+    },
+    {
       label: 'Active Open Positions',
       render: (st, attr) =>
         attr.sweepOpenCount > 0
@@ -378,6 +428,8 @@ export function CompareOverview({ accounts }: CompareOverviewProps) {
           </p>
           <p className="mt-2 text-xs font-mono tabular-nums text-slate-500">
             vs QQQ: {hasQqq ? fmtUsd(leader.attr.afterTaxEquity - qqqAfterTax, true, 0) : '—'}
+            {hasQld ? ` · vs QLD: ${fmtUsd(leader.attr.afterTaxEquity - qldAfterTax, true, 0)}` : ''}
+            {hasTqqq ? ` · vs TQQQ: ${fmtUsd(leader.attr.afterTaxEquity - tqqqAfterTax, true, 0)}` : ''}
           </p>
         </div>
 
@@ -487,7 +539,15 @@ export function CompareOverview({ accounts }: CompareOverviewProps) {
               Calendar Year Returns Comparison
             </h3>
             <p className="text-xs text-slate-500 mt-0.5">
-              Pre-exit-tax annual equity returns across every loaded strategy vs SPY{yearlyComparison.hasQqq ? ' and QQQ' : ''}
+              Pre-exit-tax annual equity returns across every loaded strategy vs SPY
+              {[
+                yearlyComparison.hasQqq ? 'QQQ' : '',
+                yearlyComparison.hasQld ? 'QLD' : '',
+                yearlyComparison.hasTqqq ? 'TQQQ' : '',
+              ]
+                .filter(Boolean)
+                .map((tk) => ` / ${tk}`)
+                .join('')}
             </p>
           </div>
           <div className="overflow-x-auto">
@@ -503,6 +563,12 @@ export function CompareOverview({ accounts }: CompareOverviewProps) {
                   <th className="text-right font-medium py-2.5 px-4">SPY</th>
                   {yearlyComparison.hasQqq && (
                     <th className="text-right font-medium py-2.5 px-4">QQQ</th>
+                  )}
+                  {yearlyComparison.hasQld && (
+                    <th className="text-right font-medium py-2.5 px-4">QLD</th>
+                  )}
+                  {yearlyComparison.hasTqqq && (
+                    <th className="text-right font-medium py-2.5 px-4">TQQQ</th>
                   )}
                   {hasPair && (
                     <th className="text-right font-medium py-2.5 px-5 whitespace-nowrap">Δ Strategies</th>
@@ -537,6 +603,16 @@ export function CompareOverview({ accounts }: CompareOverviewProps) {
                       {yearlyComparison.hasQqq && (
                         <td className="py-2.5 px-4 text-right text-slate-600">
                           {row.qqqPct !== null ? fmtSignedPct(row.qqqPct, 1) : '—'}
+                        </td>
+                      )}
+                      {yearlyComparison.hasQld && (
+                        <td className="py-2.5 px-4 text-right text-slate-600">
+                          {row.qldPct !== null ? fmtSignedPct(row.qldPct, 1) : '—'}
+                        </td>
+                      )}
+                      {yearlyComparison.hasTqqq && (
+                        <td className="py-2.5 px-4 text-right text-slate-600">
+                          {row.tqqqPct !== null ? fmtSignedPct(row.tqqqPct, 1) : '—'}
                         </td>
                       )}
                       {hasPair && (

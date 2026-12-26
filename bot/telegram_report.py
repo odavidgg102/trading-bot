@@ -170,6 +170,18 @@ def format_report_text(state: dict[str, Any], report_kind: str = "daily") -> str
             f"({float(summary.get('qqq_after_tax_return_pct') or 0.0):+.2f}%) | "
             f"Pre-Tax ${float(summary.get('qqq_pre_tax_equity') or 0.0):,.2f}"
         )
+    if summary.get("qld_after_tax_equity") is not None:
+        lines.append(
+            f"• QLD Benchmark ($100k): After-Tax ${float(summary['qld_after_tax_equity']):,.2f} "
+            f"({float(summary.get('qld_after_tax_return_pct') or 0.0):+.2f}%) | "
+            f"Pre-Tax ${float(summary.get('qld_pre_tax_equity') or 0.0):,.2f}"
+        )
+    if summary.get("tqqq_after_tax_equity") is not None:
+        lines.append(
+            f"• TQQQ Benchmark ($100k): After-Tax ${float(summary['tqqq_after_tax_equity']):,.2f} "
+            f"({float(summary.get('tqqq_after_tax_return_pct') or 0.0):+.2f}%) | "
+            f"Pre-Tax ${float(summary.get('tqqq_pre_tax_equity') or 0.0):,.2f}"
+        )
 
     entries = last_run.get("new_entries", [])
     exits = last_run.get("new_exits", [])
@@ -271,33 +283,44 @@ def render_equity_chart_png(state: dict[str, Any]) -> bytes | None:
         p.get("benchmark_spy_after_tax") is not None or p.get("equity_after_exit_tax") is not None
         for p in curve
     )
+    def _extract_bench(key: str) -> tuple[bool, list[float]]:
+        norm_k = f"benchmark_{key}_norm"
+        tax_k = f"benchmark_{key}_after_tax"
+        if has_after_tax:
+            present = any(p.get(tax_k) is not None or p.get(norm_k) is not None for p in curve)
+            vals = [
+                float(p[tax_k])
+                if p.get(tax_k) is not None
+                else (float(p[norm_k]) if p.get(norm_k) is not None else float("nan"))
+                for p in curve
+            ]
+        else:
+            present = any(p.get(norm_k) is not None for p in curve)
+            vals = [
+                float(p[norm_k]) if p.get(norm_k) is not None else float("nan")
+                for p in curve
+            ]
+        return present, vals
+
+    has_qqq, qqq_vals = _extract_bench("qqq")
+    has_qld, qld_vals = _extract_bench("qld")
+    has_tqqq, tqqq_vals = _extract_bench("tqqq")
     if has_after_tax:
         equities = [float(p.get("equity_after_exit_tax", p["equity"])) for p in curve]
         spy_vals = [float(p.get("benchmark_spy_after_tax", p.get("benchmark_spy_norm", equities[0]))) for p in curve]
-        has_qqq = any(
-            p.get("benchmark_qqq_after_tax") is not None or p.get("benchmark_qqq_norm") is not None
-            for p in curve
-        )
-        qqq_vals = [
-            float(p["benchmark_qqq_after_tax"])
-            if p.get("benchmark_qqq_after_tax") is not None
-            else (float(p["benchmark_qqq_norm"]) if p.get("benchmark_qqq_norm") is not None else float("nan"))
-            for p in curve
-        ]
         eq_label = "Portfolio (After-Exit-Tax)"
         spy_label = "SPY After-Tax ($100k)"
         qqq_label = "QQQ After-Tax ($100k)"
+        qld_label = "QLD After-Tax ($100k)"
+        tqqq_label = "TQQQ After-Tax ($100k)"
     else:
         equities = [float(p["equity"]) for p in curve]
         spy_vals = [float(p.get("benchmark_spy_norm", equities[0])) for p in curve]
-        has_qqq = any(p.get("benchmark_qqq_norm") is not None for p in curve)
-        qqq_vals = [
-            float(p["benchmark_qqq_norm"]) if p.get("benchmark_qqq_norm") is not None else float("nan")
-            for p in curve
-        ]
         eq_label = "Portfolio Equity (After Tax)"
         spy_label = "SPY Benchmark ($100k)"
         qqq_label = "QQQ Benchmark ($100k)"
+        qld_label = "QLD Benchmark ($100k)"
+        tqqq_label = "TQQQ Benchmark ($100k)"
     drawdowns = [-abs(float(p["drawdown_pct"])) for p in curve]
 
     with _CHART_RENDER_LOCK:
@@ -312,6 +335,10 @@ def render_equity_chart_png(state: dict[str, Any]) -> bytes | None:
         ax1.plot(dates, spy_vals, color="#94A3B8", linewidth=1.2, linestyle="--", label=spy_label)
         if has_qqq:
             ax1.plot(dates, qqq_vals, color="#0284C7", linewidth=1.2, linestyle=":", label=qqq_label)
+        if has_qld:
+            ax1.plot(dates, qld_vals, color="#EA580C", linewidth=1.2, linestyle="-.", label=qld_label)
+        if has_tqqq:
+            ax1.plot(dates, tqqq_vals, color="#C026D3", linewidth=1.1, linestyle=":", label=tqqq_label)
         ax1.fill_between(dates, equities, min(equities), color="#2563EB", alpha=0.07)
         meta = state["metadata"]
         tf_title = "Weekly (1W)" if meta["timeframe"] == "weekly" else "Daily (1D)"

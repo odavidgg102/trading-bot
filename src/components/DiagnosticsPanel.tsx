@@ -126,13 +126,19 @@ export function DiagnosticsPanel({ state }: DiagnosticsPanelProps) {
       })
       .sort((a, b) => b.count - a.count);
 
-    // Calendar year returns vs SPY / QQQ + cohort entry performance
+    // Calendar year returns vs SPY / QQQ / QLD / TQQQ + cohort entry performance
     const yearLastPoint = new Map<
       number,
-      { eq: number; spy: number; qqq: number | null }
+      { eq: number; spy: number; qqq: number | null; qld: number | null; tqqq: number | null }
     >();
     const hasQqqCurve = state.equity_curve.some(
       (pt) => typeof pt.benchmark_qqq_norm === 'number' && pt.benchmark_qqq_norm > 0,
+    );
+    const hasQldCurve = state.equity_curve.some(
+      (pt) => typeof pt.benchmark_qld_norm === 'number' && pt.benchmark_qld_norm > 0,
+    );
+    const hasTqqqCurve = state.equity_curve.some(
+      (pt) => typeof pt.benchmark_tqqq_norm === 'number' && pt.benchmark_tqqq_norm > 0,
     );
     for (const pt of state.equity_curve) {
       const yr = Number(pt.date.slice(0, 4));
@@ -141,6 +147,8 @@ export function DiagnosticsPanel({ state }: DiagnosticsPanelProps) {
         eq: pt.equity,
         spy: pt.benchmark_spy_norm,
         qqq: typeof pt.benchmark_qqq_norm === 'number' ? pt.benchmark_qqq_norm : null,
+        qld: typeof pt.benchmark_qld_norm === 'number' ? pt.benchmark_qld_norm : null,
+        tqqq: typeof pt.benchmark_tqqq_norm === 'number' ? pt.benchmark_tqqq_norm : null,
       });
     }
     const entryByYear = new Map<number, ClosedTrade[]>();
@@ -157,6 +165,8 @@ export function DiagnosticsPanel({ state }: DiagnosticsPanelProps) {
     let prevEq = initialCap;
     let prevSpy = initialCap;
     let prevQqq: number | null = hasQqqCurve ? initialCap : null;
+    let prevQld: number | null = hasQldCurve ? initialCap : null;
+    let prevTqqq: number | null = hasTqqqCurve ? initialCap : null;
     const yearlyRows = years.map((year) => {
       const pt = yearLastPoint.get(year)!;
       const stratPct = prevEq > 0 ? ((pt.eq - prevEq) / prevEq) * 100 : 0;
@@ -165,9 +175,19 @@ export function DiagnosticsPanel({ state }: DiagnosticsPanelProps) {
         prevQqq !== null && prevQqq > 0 && pt.qqq !== null
           ? ((pt.qqq - prevQqq) / prevQqq) * 100
           : null;
+      const qldPct =
+        prevQld !== null && prevQld > 0 && pt.qld !== null
+          ? ((pt.qld - prevQld) / prevQld) * 100
+          : null;
+      const tqqqPct =
+        prevTqqq !== null && prevTqqq > 0 && pt.tqqq !== null
+          ? ((pt.tqqq - prevTqqq) / prevTqqq) * 100
+          : null;
       prevEq = pt.eq;
       prevSpy = pt.spy;
       if (pt.qqq !== null) prevQqq = pt.qqq;
+      if (pt.qld !== null) prevQld = pt.qld;
+      if (pt.tqqq !== null) prevTqqq = pt.tqqq;
 
       const cohort = entryByYear.get(year) ?? [];
       const cohortWins = cohort.filter((t) => t.net_usd_gain > 0).length;
@@ -177,6 +197,8 @@ export function DiagnosticsPanel({ state }: DiagnosticsPanelProps) {
         spyPct,
         alphaSpy: stratPct - spyPct,
         qqqPct,
+        qldPct,
+        tqqqPct,
         entries: cohort.length,
         winRate: cohort.length > 0 ? (cohortWins / cohort.length) * 100 : null,
         avgR: cohort.length > 0 ? mean(cohort.map((t) => t.r_multiple)) : null,
@@ -262,6 +284,8 @@ export function DiagnosticsPanel({ state }: DiagnosticsPanelProps) {
       sweepShareOfClosed,
       exitReasons,
       hasQqqCurve,
+      hasQldCurve,
+      hasTqqqCurve,
       yearlyRows,
       stopBuckets,
       sectors,
@@ -435,7 +459,15 @@ export function DiagnosticsPanel({ state }: DiagnosticsPanelProps) {
               Calendar Year Returns vs Benchmarks
             </h3>
             <p className="text-xs text-slate-500 mt-0.5">
-              Year-end equity return compared to SPY{stats.hasQqqCurve ? ' and QQQ' : ''}, alongside closed stock entry-cohort expectancy
+              Year-end equity return compared to SPY
+              {[
+                stats.hasQqqCurve ? 'QQQ' : '',
+                stats.hasQldCurve ? 'QLD' : '',
+                stats.hasTqqqCurve ? 'TQQQ' : '',
+              ]
+                .filter(Boolean)
+                .map((tk) => ` / ${tk}`)
+                .join('')}, alongside closed stock entry-cohort expectancy
             </p>
           </div>
           <div className="overflow-x-auto">
@@ -448,6 +480,12 @@ export function DiagnosticsPanel({ state }: DiagnosticsPanelProps) {
                   <th className="text-right font-medium py-2.5 px-4">Δ vs SPY</th>
                   {stats.hasQqqCurve && (
                     <th className="text-right font-medium py-2.5 px-4">QQQ</th>
+                  )}
+                  {stats.hasQldCurve && (
+                    <th className="text-right font-medium py-2.5 px-4">QLD</th>
+                  )}
+                  {stats.hasTqqqCurve && (
+                    <th className="text-right font-medium py-2.5 px-4">TQQQ</th>
                   )}
                   <th className="text-right font-medium py-2.5 px-4">Entries</th>
                   <th className="text-right font-medium py-2.5 px-4">Win Rate</th>
@@ -478,6 +516,16 @@ export function DiagnosticsPanel({ state }: DiagnosticsPanelProps) {
                     {stats.hasQqqCurve && (
                       <td className="py-2.5 px-4 text-right text-slate-600">
                         {row.qqqPct !== null ? fmtSignedPct(row.qqqPct) : '—'}
+                      </td>
+                    )}
+                    {stats.hasQldCurve && (
+                      <td className="py-2.5 px-4 text-right text-slate-600">
+                        {row.qldPct !== null ? fmtSignedPct(row.qldPct) : '—'}
+                      </td>
+                    )}
+                    {stats.hasTqqqCurve && (
+                      <td className="py-2.5 px-4 text-right text-slate-600">
+                        {row.tqqqPct !== null ? fmtSignedPct(row.tqqqPct) : '—'}
                       </td>
                     )}
                     <td className="py-2.5 px-4 text-right text-slate-700">{row.entries}</td>

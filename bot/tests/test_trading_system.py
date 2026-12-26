@@ -881,6 +881,8 @@ def test_good_friday_week_final_trading_day_and_dual_spy_qqq_benchmarks():
 
     spy_df = _df(450.0, 540.0, "SPY")
     qqq_df = _df(400.0, 520.0, "QQQ")
+    qld_df = _df(50.0, 80.0, "QLD")
+    tqqq_df = _df(30.0, 60.0, "TQQQ")
     aa_df = _df(100.0, 120.0, "AAA")
     strat.set_reference_data({"SPY": spy_df}, cfg=cfg)
     fx = FxRateProvider(
@@ -896,6 +898,8 @@ def test_good_friday_week_final_trading_day_and_dual_spy_qqq_benchmarks():
             sector_map={"AAA": "Technology"},
             spy_bars=spy_df,
             qqq_bars=qqq_df,
+            qld_bars=qld_df,
+            tqqq_bars=tqqq_df,
             sector_rs_map={},
             fx_provider=fx,
             cfg=cfg,
@@ -909,7 +913,11 @@ def test_good_friday_week_final_trading_day_and_dual_spy_qqq_benchmarks():
     assert len(st["equity_curve"]) == 2
     assert st["equity_curve"][0]["benchmark_spy_norm"] == 100_000.0
     assert st["equity_curve"][0]["benchmark_qqq_norm"] == 100_000.0
+    assert st["equity_curve"][0]["benchmark_qld_norm"] == 100_000.0
+    assert st["equity_curve"][0]["benchmark_tqqq_norm"] == 100_000.0
     assert st["equity_curve"][1]["benchmark_qqq_norm"] > 100_000.0
+    assert st["equity_curve"][1]["benchmark_qld_norm"] > 100_000.0
+    assert st["equity_curve"][1]["benchmark_tqqq_norm"] > 100_000.0
 
     png_bytes = render_equity_chart_png(st)
     assert png_bytes is not None and png_bytes.startswith(b"\x89PNG")
@@ -1355,6 +1363,10 @@ def test_after_tax_benchmarks_exit_tax_and_report_entry_dates():
             "benchmark_spy_after_tax": 100_000.0,
             "benchmark_qqq_norm": 100_000.0,
             "benchmark_qqq_after_tax": 100_000.0,
+            "benchmark_qld_norm": 100_000.0,
+            "benchmark_qld_after_tax": 100_000.0,
+            "benchmark_tqqq_norm": 100_000.0,
+            "benchmark_tqqq_after_tax": 100_000.0,
         },
         {
             "date": "2025-01-02",
@@ -1368,6 +1380,10 @@ def test_after_tax_benchmarks_exit_tax_and_report_entry_dates():
             "benchmark_spy_after_tax": 115_000.0,
             "benchmark_qqq_norm": 140_000.0,
             "benchmark_qqq_after_tax": 130_000.0,
+            "benchmark_qld_norm": 180_000.0,
+            "benchmark_qld_after_tax": 160_000.0,
+            "benchmark_tqqq_norm": 220_000.0,
+            "benchmark_tqqq_after_tax": 190_000.0,
         },
     ]
     summary = compute_portfolio_summary(
@@ -1386,6 +1402,8 @@ def test_after_tax_benchmarks_exit_tax_and_report_entry_dates():
     assert summary["after_exit_tax_equity"] < summary["total_equity"]
     assert summary["spy_after_tax_equity"] == 115_000.0
     assert summary["qqq_after_tax_equity"] == 130_000.0
+    assert summary["qld_after_tax_equity"] == 160_000.0
+    assert summary["tqqq_after_tax_equity"] == 190_000.0
     assert summary["cagr_pct"] > 0.0
 
     state = create_empty_portfolio_state("daily", mode="backtest", max_positions=3, strategy_name="test_strategy", account_id="test_strategy")
@@ -1397,6 +1415,8 @@ def test_after_tax_benchmarks_exit_tax_and_report_entry_dates():
     assert "Entered 2020-04-06 @ $100.00" in txt
     assert "SPY Benchmark ($100k): After-Tax $115,000.00" in txt
     assert "QQQ Benchmark ($100k): After-Tax $130,000.00" in txt
+    assert "QLD Benchmark ($100k): After-Tax $160,000.00" in txt
+    assert "TQQQ Benchmark ($100k): After-Tax $190,000.00" in txt
     assert "After-Exit-Tax Equity:" in txt
     assert "(no-stop; 10% notional basis)" in txt
     assert "CAGR:" in txt and "Calmar:" in txt
@@ -2253,6 +2273,10 @@ def test_compact_v2_portfolio_state_round_trip(tmp_path):
             "benchmark_spy_after_tax": 100_000.0 + d * 40.0,
             "benchmark_qqq_norm": None,
             "benchmark_qqq_after_tax": None,
+            "benchmark_qld_norm": None,
+            "benchmark_qld_after_tax": None,
+            "benchmark_tqqq_norm": None,
+            "benchmark_tqqq_after_tax": None,
         }
         for d in range(1, 21)
     ]
@@ -2290,6 +2314,18 @@ def test_compact_v2_portfolio_state_round_trip(tmp_path):
     assert loaded["equity_curve"][0]["date"] == "2025-01-01"
     assert loaded["equity_curve"][0]["equity"] == pytest.approx(100_123.46)
     assert "benchmark_qqq_norm" not in loaded["equity_curve"][0]
+    assert "benchmark_qld_norm" not in loaded["equity_curve"][0]
+    assert "benchmark_tqqq_norm" not in loaded["equity_curve"][0]
+
+    # Legacy 11-column compact file still loads cleanly without new QLD/TQQQ columns
+    legacy_raw = json.loads(compact_path.read_text(encoding="utf-8"))
+    legacy_raw["equity_curve"]["c"] = legacy_raw["equity_curve"]["c"][:11]
+    legacy_raw["equity_curve"]["r"] = [row[:11] for row in legacy_raw["equity_curve"]["r"]]
+    legacy_path = tmp_path / "legacy_11col.json"
+    legacy_path.write_text(json.dumps(legacy_raw), encoding="utf-8")
+    loaded_legacy = load_portfolio_state(str(legacy_path), "daily", strategy_name="qld_qqq_gld_shy")
+    assert len(loaded_legacy["equity_curve"]) == 20
+    assert "benchmark_qld_norm" not in loaded_legacy["equity_curve"][0]
 
 
 def test_regime_leverage_step_portfolio_session_rotations():

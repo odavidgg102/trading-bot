@@ -123,6 +123,10 @@ export interface EquityPoint {
   benchmark_spy_after_tax?: number;
   benchmark_qqq_norm?: number;
   benchmark_qqq_after_tax?: number;
+  benchmark_qld_norm?: number;
+  benchmark_qld_after_tax?: number;
+  benchmark_tqqq_norm?: number;
+  benchmark_tqqq_after_tax?: number;
 }
 
 export interface TaxLedgerSnapshot {
@@ -163,6 +167,12 @@ export interface PortfolioSummary {
   qqq_pre_tax_equity?: number | null;
   qqq_after_tax_equity?: number | null;
   qqq_after_tax_return_pct?: number | null;
+  qld_pre_tax_equity?: number | null;
+  qld_after_tax_equity?: number | null;
+  qld_after_tax_return_pct?: number | null;
+  tqqq_pre_tax_equity?: number | null;
+  tqqq_after_tax_equity?: number | null;
+  tqqq_after_tax_return_pct?: number | null;
   total_trades: number;
   closed_trades_count?: number;
   open_positions_count?: number;
@@ -458,6 +468,10 @@ export function normalizePortfolioState(raw: unknown): PortfolioState {
       const spyAfterTax = optionalFiniteNum(pt.benchmark_spy_after_tax);
       const qqqVal = optionalFiniteNum(pt.benchmark_qqq_norm);
       const qqqAfterTax = optionalFiniteNum(pt.benchmark_qqq_after_tax);
+      const qldVal = optionalFiniteNum(pt.benchmark_qld_norm);
+      const qldAfterTax = optionalFiniteNum(pt.benchmark_qld_after_tax);
+      const tqqqVal = optionalFiniteNum(pt.benchmark_tqqq_norm);
+      const tqqqAfterTax = optionalFiniteNum(pt.benchmark_tqqq_after_tax);
       return {
         date: String(pt.date ?? ''),
         equity: finiteNum(pt.equity, 0),
@@ -470,6 +484,10 @@ export function normalizePortfolioState(raw: unknown): PortfolioState {
         ...(spyAfterTax !== undefined ? { benchmark_spy_after_tax: spyAfterTax } : {}),
         ...(qqqVal !== undefined ? { benchmark_qqq_norm: qqqVal } : {}),
         ...(qqqAfterTax !== undefined ? { benchmark_qqq_after_tax: qqqAfterTax } : {}),
+        ...(qldVal !== undefined ? { benchmark_qld_norm: qldVal } : {}),
+        ...(qldAfterTax !== undefined ? { benchmark_qld_after_tax: qldAfterTax } : {}),
+        ...(tqqqVal !== undefined ? { benchmark_tqqq_norm: tqqqVal } : {}),
+        ...(tqqqAfterTax !== undefined ? { benchmark_tqqq_after_tax: tqqqAfterTax } : {}),
       };
     }),
     summary: {
@@ -490,6 +508,12 @@ export function normalizePortfolioState(raw: unknown): PortfolioState {
       ...(sumRaw.qqq_pre_tax_equity !== undefined ? { qqq_pre_tax_equity: optionalFiniteNum(sumRaw.qqq_pre_tax_equity) ?? null } : {}),
       ...(sumRaw.qqq_after_tax_equity !== undefined ? { qqq_after_tax_equity: optionalFiniteNum(sumRaw.qqq_after_tax_equity) ?? null } : {}),
       ...(sumRaw.qqq_after_tax_return_pct !== undefined ? { qqq_after_tax_return_pct: optionalFiniteNum(sumRaw.qqq_after_tax_return_pct) ?? null } : {}),
+      ...(sumRaw.qld_pre_tax_equity !== undefined ? { qld_pre_tax_equity: optionalFiniteNum(sumRaw.qld_pre_tax_equity) ?? null } : {}),
+      ...(sumRaw.qld_after_tax_equity !== undefined ? { qld_after_tax_equity: optionalFiniteNum(sumRaw.qld_after_tax_equity) ?? null } : {}),
+      ...(sumRaw.qld_after_tax_return_pct !== undefined ? { qld_after_tax_return_pct: optionalFiniteNum(sumRaw.qld_after_tax_return_pct) ?? null } : {}),
+      ...(sumRaw.tqqq_pre_tax_equity !== undefined ? { tqqq_pre_tax_equity: optionalFiniteNum(sumRaw.tqqq_pre_tax_equity) ?? null } : {}),
+      ...(sumRaw.tqqq_after_tax_equity !== undefined ? { tqqq_after_tax_equity: optionalFiniteNum(sumRaw.tqqq_after_tax_equity) ?? null } : {}),
+      ...(sumRaw.tqqq_after_tax_return_pct !== undefined ? { tqqq_after_tax_return_pct: optionalFiniteNum(sumRaw.tqqq_after_tax_return_pct) ?? null } : {}),
       total_trades: finiteNum(sumRaw.total_trades, 0),
       closed_trades_count: finiteNum(sumRaw.closed_trades_count, finiteNum(sumRaw.total_trades, 0)),
       open_positions_count: finiteNum(sumRaw.open_positions_count, obj.open_positions.length),

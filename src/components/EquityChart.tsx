@@ -24,6 +24,8 @@ export function EquityChart({ series }: EquityChartProps) {
   const [hoverIndex, setHoverIndex] = useState<number | null>(null);
   const [showSpy, setShowSpy] = useState(true);
   const [showQqq, setShowQqq] = useState(true);
+  const [showQld, setShowQld] = useState(true);
+  const [showTqqq, setShowTqqq] = useState(true);
   const [taxBasis, setTaxBasis] = useState<'after' | 'pre'>('after');
   const [selectedDdId, setSelectedDdId] = useState<string>('');
 
@@ -47,6 +49,8 @@ export function EquityChart({ series }: EquityChartProps) {
           (pt) =>
             (typeof pt.benchmark_spy_after_tax === 'number' && Number.isFinite(pt.benchmark_spy_after_tax)) ||
             (typeof pt.benchmark_qqq_after_tax === 'number' && Number.isFinite(pt.benchmark_qqq_after_tax)) ||
+            (typeof pt.benchmark_qld_after_tax === 'number' && Number.isFinite(pt.benchmark_qld_after_tax)) ||
+            (typeof pt.benchmark_tqqq_after_tax === 'number' && Number.isFinite(pt.benchmark_tqqq_after_tax)) ||
             (typeof pt.equity_after_exit_tax === 'number' && Number.isFinite(pt.equity_after_exit_tax))
         )
       ),
@@ -60,6 +64,28 @@ export function EquityChart({ series }: EquityChartProps) {
       nonEmptySeries.some((s) =>
         s.curve.some((pt) => {
           const val = useAfterTax ? pt.benchmark_qqq_after_tax ?? pt.benchmark_qqq_norm : pt.benchmark_qqq_norm;
+          return typeof val === 'number' && Number.isFinite(val);
+        })
+      ),
+    [nonEmptySeries, useAfterTax]
+  );
+
+  const hasQldData = useMemo(
+    () =>
+      nonEmptySeries.some((s) =>
+        s.curve.some((pt) => {
+          const val = useAfterTax ? pt.benchmark_qld_after_tax ?? pt.benchmark_qld_norm : pt.benchmark_qld_norm;
+          return typeof val === 'number' && Number.isFinite(val);
+        })
+      ),
+    [nonEmptySeries, useAfterTax]
+  );
+
+  const hasTqqqData = useMemo(
+    () =>
+      nonEmptySeries.some((s) =>
+        s.curve.some((pt) => {
+          const val = useAfterTax ? pt.benchmark_tqqq_after_tax ?? pt.benchmark_tqqq_norm : pt.benchmark_tqqq_norm;
           return typeof val === 'number' && Number.isFinite(val);
         })
       ),
@@ -119,56 +145,50 @@ export function EquityChart({ series }: EquityChartProps) {
       const val = useAfterTax ? pt.benchmark_qqq_after_tax ?? pt.benchmark_qqq_norm : pt.benchmark_qqq_norm;
       return typeof val === 'number' && Number.isFinite(val) ? val : null;
     };
+    const pickQldVal = (pt: EquityPoint): number | null => {
+      const val = useAfterTax ? pt.benchmark_qld_after_tax ?? pt.benchmark_qld_norm : pt.benchmark_qld_norm;
+      return typeof val === 'number' && Number.isFinite(val) ? val : null;
+    };
+    const pickTqqqVal = (pt: EquityPoint): number | null => {
+      const val = useAfterTax ? pt.benchmark_tqqq_after_tax ?? pt.benchmark_tqqq_norm : pt.benchmark_tqqq_norm;
+      return typeof val === 'number' && Number.isFinite(val) ? val : null;
+    };
 
-    // Resolve SPY & QQQ benchmarks across ALL series on exact date matches first,
+    const resolveBenchmarkTimeline = (picker: (pt: EquityPoint) => number | null): Array<number | null> => {
+      let lastVal: number | null = null;
+      const out: Array<number | null> = [];
+      for (let i = 0; i < timeline.length; i += 1) {
+        const d = timeline[i];
+        let exactVal: number | null = null;
+        for (const item of rawMaps) {
+          const pt = item.exactByDate.get(d);
+          if (!pt) continue;
+          if (exactVal === null) exactVal = picker(pt);
+        }
+        if (exactVal === null) {
+          for (const s of alignedSeries) {
+            const pt = s.points[i];
+            if (pt) {
+              const v = picker(pt);
+              if (v !== null) {
+                exactVal = v;
+                break;
+              }
+            }
+          }
+        }
+        if (exactVal !== null) lastVal = exactVal;
+        out.push(exactVal ?? lastVal);
+      }
+      return out;
+    };
+
+    // Resolve SPY, QQQ, QLD & TQQQ benchmarks across ALL series on exact date matches first,
     // avoiding stale forward-fill gaps when Compare mode mixes daily & weekly curves.
-    let lastSpy: number | null = null;
-    let lastQqq: number | null = null;
-    const spyValues: Array<number | null> = [];
-    const qqqValues: Array<number | null> = [];
-
-    for (let i = 0; i < timeline.length; i += 1) {
-      const d = timeline[i];
-      let exactSpy: number | null = null;
-      let exactQqq: number | null = null;
-
-      for (const item of rawMaps) {
-        const pt = item.exactByDate.get(d);
-        if (!pt) continue;
-        if (exactSpy === null) exactSpy = pickSpyVal(pt);
-        if (exactQqq === null) exactQqq = pickQqqVal(pt);
-      }
-
-      if (exactSpy === null) {
-        for (const s of alignedSeries) {
-          const pt = s.points[i];
-          if (pt) {
-            const v = pickSpyVal(pt);
-            if (v !== null) {
-              exactSpy = v;
-              break;
-            }
-          }
-        }
-      }
-      if (exactQqq === null) {
-        for (const s of alignedSeries) {
-          const pt = s.points[i];
-          if (pt) {
-            const v = pickQqqVal(pt);
-            if (v !== null) {
-              exactQqq = v;
-              break;
-            }
-          }
-        }
-      }
-
-      if (exactSpy !== null) lastSpy = exactSpy;
-      if (exactQqq !== null) lastQqq = exactQqq;
-      spyValues.push(exactSpy ?? lastSpy);
-      qqqValues.push(exactQqq ?? lastQqq);
-    }
+    const spyValues = resolveBenchmarkTimeline(pickSpyVal);
+    const qqqValues = resolveBenchmarkTimeline(pickQqqVal);
+    const qldValues = resolveBenchmarkTimeline(pickQldVal);
+    const tqqqValues = resolveBenchmarkTimeline(pickTqqqVal);
 
     const eqValues: number[] = [];
     const ddValues: number[] = [];
@@ -188,6 +208,16 @@ export function EquityChart({ series }: EquityChartProps) {
     }
     if (showQqq && hasQqqData) {
       for (const v of qqqValues) {
+        if (v !== null) eqValues.push(v);
+      }
+    }
+    if (showQld && hasQldData) {
+      for (const v of qldValues) {
+        if (v !== null) eqValues.push(v);
+      }
+    }
+    if (showTqqq && hasTqqqData) {
+      for (const v of tqqqValues) {
         if (v !== null) eqValues.push(v);
       }
     }
@@ -257,8 +287,12 @@ export function EquityChart({ series }: EquityChartProps) {
       }),
       spyValues,
       qqqValues,
+      qldValues,
+      tqqqValues,
       spyPath: buildSeriesPath(spyValues),
       qqqPath: hasQqqData ? buildSeriesPath(qqqValues) : '',
+      qldPath: hasQldData ? buildSeriesPath(qldValues) : '',
+      tqqqPath: hasTqqqData ? buildSeriesPath(tqqqValues) : '',
       ddSeriesObj,
       ddAreaPath,
       ddLinePath,
@@ -267,7 +301,7 @@ export function EquityChart({ series }: EquityChartProps) {
       xAt,
       yEqAt,
     };
-  }, [nonEmptySeries, showSpy, showQqq, hasQqqData, effectiveDdId, useAfterTax]);
+  }, [nonEmptySeries, showSpy, showQqq, showQld, showTqqq, hasQqqData, hasQldData, hasTqqqData, effectiveDdId, useAfterTax]);
 
   if (!chartStats || chartStats.timeline.length === 0) {
     return (
@@ -286,6 +320,8 @@ export function EquityChart({ series }: EquityChartProps) {
   const ddActive = chartStats.ddSeriesObj.points[activeIdx];
   const activeSpy = chartStats.spyValues[activeIdx];
   const activeQqq = chartStats.qqqValues[activeIdx];
+  const activeQld = chartStats.qldValues[activeIdx];
+  const activeTqqq = chartStats.tqqqValues[activeIdx];
 
   const handleSvgMouseMove = (e: MouseEvent<SVGSVGElement>) => {
     const len = chartStats.timeline.length;
@@ -330,6 +366,18 @@ export function EquityChart({ series }: EquityChartProps) {
               <span>
                 {' · '}
                 {useAfterTax ? 'QQQ (After-Tax)' : 'QQQ'}: ${activeQqq.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+              </span>
+            ) : null}
+            {showQld && hasQldData && activeQld !== null ? (
+              <span>
+                {' · '}
+                {useAfterTax ? 'QLD (After-Tax)' : 'QLD'}: ${activeQld.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+              </span>
+            ) : null}
+            {showTqqq && hasTqqqData && activeTqqq !== null ? (
+              <span>
+                {' · '}
+                {useAfterTax ? 'TQQQ (After-Tax)' : 'TQQQ'}: ${activeTqqq.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
               </span>
             ) : null}
             {ddActive ? (
@@ -408,6 +456,32 @@ export function EquityChart({ series }: EquityChartProps) {
           >
             {hasQqqData ? (showQqq ? 'QQQ On' : 'QQQ Off') : 'QQQ N/A'}
           </button>
+          <button
+            type="button"
+            disabled={!hasQldData}
+            onClick={() => setShowQld((q) => !q)}
+            title={hasQldData ? undefined : 'No QLD benchmark points in this snapshot'}
+            className={`px-3 py-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
+              hasQldData && showQld
+                ? 'bg-orange-600 text-white border-orange-600'
+                : 'bg-white text-slate-600 border-slate-200 hover:text-slate-900'
+            }`}
+          >
+            {hasQldData ? (showQld ? 'QLD On' : 'QLD Off') : 'QLD N/A'}
+          </button>
+          <button
+            type="button"
+            disabled={!hasTqqqData}
+            onClick={() => setShowTqqq((q) => !q)}
+            title={hasTqqqData ? undefined : 'No TQQQ benchmark points in this snapshot'}
+            className={`px-3 py-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
+              hasTqqqData && showTqqq
+                ? 'bg-fuchsia-700 text-white border-fuchsia-700'
+                : 'bg-white text-slate-600 border-slate-200 hover:text-slate-900'
+            }`}
+          >
+            {hasTqqqData ? (showTqqq ? 'TQQQ On' : 'TQQQ Off') : 'TQQQ N/A'}
+          </button>
         </div>
       </div>
 
@@ -460,6 +534,26 @@ export function EquityChart({ series }: EquityChartProps) {
               />
             )}
 
+            {showQld && hasQldData && chartStats.qldPath && (
+              <path
+                d={chartStats.qldPath}
+                fill="none"
+                stroke="#EA580C"
+                strokeWidth="1.5"
+                strokeDasharray="6 3 2 3"
+              />
+            )}
+
+            {showTqqq && hasTqqqData && chartStats.tqqqPath && (
+              <path
+                d={chartStats.tqqqPath}
+                fill="none"
+                stroke="#C026D3"
+                strokeWidth="1.4"
+                strokeDasharray="3 2"
+              />
+            )}
+
             {chartStats.alignedSeries.map((s, idx) =>
               s.path ? (
                 <path
@@ -498,6 +592,26 @@ export function EquityChart({ series }: EquityChartProps) {
                 cy={chartStats.yEqAt(activeQqq)}
                 r="3.2"
                 fill="#0284C7"
+                stroke="#FFFFFF"
+                strokeWidth="1.2"
+              />
+            )}
+            {showQld && hasQldData && activeQld !== null && (
+              <circle
+                cx={chartStats.xAt(activeIdx)}
+                cy={chartStats.yEqAt(activeQld)}
+                r="3.2"
+                fill="#EA580C"
+                stroke="#FFFFFF"
+                strokeWidth="1.2"
+              />
+            )}
+            {showTqqq && hasTqqqData && activeTqqq !== null && (
+              <circle
+                cx={chartStats.xAt(activeIdx)}
+                cy={chartStats.yEqAt(activeTqqq)}
+                r="3.2"
+                fill="#C026D3"
                 stroke="#FFFFFF"
                 strokeWidth="1.2"
               />
@@ -595,6 +709,18 @@ export function EquityChart({ series }: EquityChartProps) {
           <span className="inline-flex items-center gap-2">
             <span className="w-3 h-0.5 border-t border-dotted border-sky-600 inline-block" />
             <span>{useAfterTax ? 'QQQ After-Tax ($100k Normalized)' : 'QQQ Benchmark ($100k Normalized)'}</span>
+          </span>
+        )}
+        {showQld && hasQldData && (
+          <span className="inline-flex items-center gap-2">
+            <span className="w-3 h-0.5 border-t border-dashed border-orange-600 inline-block" />
+            <span>{useAfterTax ? 'QLD After-Tax ($100k Normalized)' : 'QLD Benchmark ($100k Normalized)'}</span>
+          </span>
+        )}
+        {showTqqq && hasTqqqData && (
+          <span className="inline-flex items-center gap-2">
+            <span className="w-3 h-0.5 border-t border-dotted border-fuchsia-600 inline-block" />
+            <span>{useAfterTax ? 'TQQQ After-Tax ($100k Normalized)' : 'TQQQ Benchmark ($100k Normalized)'}</span>
           </span>
         )}
         <span className="inline-flex items-center gap-2">

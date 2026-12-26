@@ -223,7 +223,16 @@ def audit_portfolio_state(
     p0, z0 = probabilistic_sharpe(sr_daily, 0.0, len(rets), skew, kurt)
 
     bench_tests: dict[str, Any] = {}
-    for bk in ("benchmark_spy_norm", "benchmark_spy_after_tax", "benchmark_qqq_norm", "benchmark_qqq_after_tax"):
+    for bk in (
+        "benchmark_spy_norm",
+        "benchmark_spy_after_tax",
+        "benchmark_qqq_norm",
+        "benchmark_qqq_after_tax",
+        "benchmark_qld_norm",
+        "benchmark_qld_after_tax",
+        "benchmark_tqqq_norm",
+        "benchmark_tqqq_after_tax",
+    ):
         if ec and bk in ec[0]:
             _, br = _daily_rets(ec, bk)
             if len(br) >= 10:
@@ -540,6 +549,10 @@ def _replay_once(
         )
         qqq_bars_sim = finalized_ref_bars.get("QQQ")
         qqq_dates_d, qqq_close_arr = finalized_etfs.get("QQQ", (None, None))
+        qld_bars_sim = finalized_ref_bars.get("QLD")
+        qld_dates_d, qld_close_arr = finalized_etfs.get("QLD", (None, None))
+        tqqq_bars_sim = finalized_ref_bars.get("TQQQ")
+        tqqq_dates_d, tqqq_close_arr = finalized_etfs.get("TQQQ", (None, None))
         has_unindexed = False
         b_by_day = breakouts_by_day
         b_tickers = breakout_tickers
@@ -698,6 +711,12 @@ def _replay_once(
                 qqq_bars=qqq_bars_sim,
                 qqq_dates_d=qqq_dates_d,
                 qqq_close_arr=qqq_close_arr,
+                qld_bars=qld_bars_sim,
+                qld_dates_d=qld_dates_d,
+                qld_close_arr=qld_close_arr,
+                tqqq_bars=tqqq_bars_sim,
+                tqqq_dates_d=tqqq_dates_d,
+                tqqq_close_arr=tqqq_close_arr,
             )
         return state
     finally:
@@ -748,7 +767,7 @@ def run_full_replay_research(
         sp500_set = set(sp500_u) & universe_set
     strategy.prepare_universe_metadata(universe, end_ts, cfg=base_cfg, sector_map=sector_map)
 
-    ref_etf_tickers = sorted(set(pb.SECTOR_TO_ETF.values()) | set(strategy.extra_reference_tickers(base_cfg)) | {"QQQ"})
+    ref_etf_tickers = sorted(set(pb.SECTOR_TO_ETF.values()) | set(strategy.extra_reference_tickers(base_cfg)) | set(pb._BENCHMARK_TICKERS))
     sim_span_days = max(3000, int((end_ts - start_ts).days) + 450)
     spy_raw = pb.fetch_single_symbol_daily("SPY", end_ts, lookback_days=sim_span_days, auto_adjust=base_cfg.use_adjusted_data)
     etf_raw = pb.fetch_daily_raw_batch(ref_etf_tickers, end_ts, base_cfg, extra_calendar_days=400, label="sector/reference ETFs", use_cache=True)
@@ -837,6 +856,8 @@ def run_full_replay_research(
     base_eq = float(base_state["summary"]["total_equity"])
     spy_at = float(base_state["summary"].get("spy_after_tax_equity", 0.0))
     qqq_at = float(base_state["summary"].get("qqq_after_tax_equity", 0.0))
+    qld_at = float(base_state["summary"].get("qld_after_tax_equity", 0.0))
+    tqqq_at = float(base_state["summary"].get("tqqq_after_tax_equity", 0.0))
 
     sections: list[str] = []
     report_data: dict[str, Any] = {"strategy": strategy.name, "window": f"{sim_start} -> {sim_end}"}
@@ -947,14 +968,20 @@ def run_full_replay_research(
         n_prof = sum(1 for r in grid_rows if r["equity"] > 100_000.0)
         n_beat_spy = sum(1 for r in grid_rows if r["after_exit_tax"] > spy_at)
         n_beat_qqq = sum(1 for r in grid_rows if qqq_at > 0.0 and r["after_exit_tax"] > qqq_at)
+        n_beat_qld = sum(1 for r in grid_rows if qld_at > 0.0 and r["after_exit_tax"] > qld_at)
+        n_beat_tqqq = sum(1 for r in grid_rows if tqqq_at > 0.0 and r["after_exit_tax"] > tqqq_at)
         grid_eqs = sorted(r["equity"] for r in grid_rows)
         report_data["attack_2_grid"] = {
             "combos": len(grid_rows),
             "pct_profitable": round(n_prof / len(grid_rows) * 100.0, 1),
             "pct_beat_spy_after_tax": round(n_beat_spy / len(grid_rows) * 100.0, 1),
             "pct_beat_qqq_after_tax": round(n_beat_qqq / len(grid_rows) * 100.0, 1) if qqq_at > 0.0 else None,
+            "pct_beat_qld_after_tax": round(n_beat_qld / len(grid_rows) * 100.0, 1) if qld_at > 0.0 else None,
+            "pct_beat_tqqq_after_tax": round(n_beat_tqqq / len(grid_rows) * 100.0, 1) if tqqq_at > 0.0 else None,
             "spy_after_tax_equity": round(spy_at, 2),
             "qqq_after_tax_equity": round(qqq_at, 2) if qqq_at > 0.0 else None,
+            "qld_after_tax_equity": round(qld_at, 2) if qld_at > 0.0 else None,
+            "tqqq_after_tax_equity": round(tqqq_at, 2) if tqqq_at > 0.0 else None,
             "worst_equity": round(grid_eqs[0], 2),
             "median_equity": round(statistics.median(grid_eqs), 2),
             "best_equity": round(grid_eqs[-1], 2),
@@ -965,11 +992,21 @@ def run_full_replay_research(
             if qqq_at > 0.0
             else ""
         )
+        qld_note = (
+            f"**{n_beat_qld}/{len(grid_rows)}** beat after-tax QLD (${qld_at:,.0f}) | "
+            if qld_at > 0.0
+            else ""
+        )
+        tqqq_note = (
+            f"**{n_beat_tqqq}/{len(grid_rows)}** beat after-tax TQQQ (${tqqq_at:,.0f}) | "
+            if tqqq_at > 0.0
+            else ""
+        )
         sections.extend([
             "### Attack 2 — Parameter Plateau Grid",
             f"- **{n_prof}/{len(grid_rows)}** profitable ({n_prof / len(grid_rows) * 100:.1f}%) | "
             f"**{n_beat_spy}/{len(grid_rows)}** beat after-tax SPY (${spy_at:,.0f}) | "
-            f"{qqq_note}"
+            f"{qqq_note}{qld_note}{tqqq_note}"
             f"Worst **${grid_eqs[0]:,.0f}** / Median **${statistics.median(grid_eqs):,.0f}** / Best **${grid_eqs[-1]:,.0f}**.",
             "",
         ])
@@ -1027,7 +1064,11 @@ def run_full_replay_research(
         report_data["attack_4_universes"] = u_rows
         sections.append("### Attack 4 — Alternative Market Cross-Test")
         if qqq_at > 0.0:
-            sections.append(f"- Benchmarks (after-exit-tax): SPY **${spy_at:,.0f}** | QQQ **${qqq_at:,.0f}**.")
+            extra_bm = "".join([
+                f" | QLD **${qld_at:,.0f}**" if qld_at > 0.0 else "",
+                f" | TQQQ **${tqqq_at:,.0f}**" if tqqq_at > 0.0 else "",
+            ])
+            sections.append(f"- Benchmarks (after-exit-tax): SPY **${spy_at:,.0f}** | QQQ **${qqq_at:,.0f}**{extra_bm}.")
         sections.append("| Universe | Equity | After-Exit-Tax | CAGR | Sharpe | Max DD |")
         sections.append("|---|---:|---:|---:|---:|---:|")
         for r in u_rows:

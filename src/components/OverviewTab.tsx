@@ -44,7 +44,9 @@ function BenchmarkComparisonCard({ state }: { state: PortfolioState }) {
 
   const hasSpy = s.spy_pre_tax_equity !== undefined || s.spy_after_tax_equity !== undefined;
   const hasQqq = s.qqq_pre_tax_equity !== undefined || s.qqq_after_tax_equity !== undefined;
-  if (!hasSpy && !hasQqq) return null;
+  const hasQld = s.qld_pre_tax_equity !== undefined || s.qld_after_tax_equity !== undefined;
+  const hasTqqq = s.tqqq_pre_tax_equity !== undefined || s.tqqq_after_tax_equity !== undefined;
+  if (!hasSpy && !hasQqq && !hasQld && !hasTqqq) return null;
 
   const rows: Array<{
     name: string;
@@ -99,6 +101,44 @@ function BenchmarkComparisonCard({ state }: { state: PortfolioState }) {
       afterTax: qqqAfter,
       afterTaxRet: qqqRet,
       deltaVsStrat: qqqAfter !== null ? stratAfterTax - qqqAfter : null,
+    });
+  }
+
+  if (hasQld) {
+    const qldAfter = typeof s.qld_after_tax_equity === 'number' ? s.qld_after_tax_equity : null;
+    const qldPre = typeof s.qld_pre_tax_equity === 'number' ? s.qld_pre_tax_equity : null;
+    const qldRet =
+      typeof s.qld_after_tax_return_pct === 'number'
+        ? s.qld_after_tax_return_pct
+        : qldAfter !== null
+          ? ((qldAfter - initial) / Math.max(1, initial)) * 100
+          : null;
+    rows.push({
+      name: 'QLD Benchmark',
+      role: '2x Nasdaq-100 ETF',
+      preTax: qldPre,
+      afterTax: qldAfter,
+      afterTaxRet: qldRet,
+      deltaVsStrat: qldAfter !== null ? stratAfterTax - qldAfter : null,
+    });
+  }
+
+  if (hasTqqq) {
+    const tqqqAfter = typeof s.tqqq_after_tax_equity === 'number' ? s.tqqq_after_tax_equity : null;
+    const tqqqPre = typeof s.tqqq_pre_tax_equity === 'number' ? s.tqqq_pre_tax_equity : null;
+    const tqqqRet =
+      typeof s.tqqq_after_tax_return_pct === 'number'
+        ? s.tqqq_after_tax_return_pct
+        : tqqqAfter !== null
+          ? ((tqqqAfter - initial) / Math.max(1, initial)) * 100
+          : null;
+    rows.push({
+      name: 'TQQQ Benchmark',
+      role: '3x Nasdaq-100 ETF',
+      preTax: tqqqPre,
+      afterTax: tqqqAfter,
+      afterTaxRet: tqqqRet,
+      deltaVsStrat: tqqqAfter !== null ? stratAfterTax - tqqqAfter : null,
     });
   }
 

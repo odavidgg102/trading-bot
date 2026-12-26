@@ -511,6 +511,26 @@ def compute_portfolio_summary(
         if last_pt and last_pt.get("benchmark_qqq_after_tax") is not None
         else None
     )
+    qld_pre_eq = (
+        float(last_pt["benchmark_qld_norm"])
+        if last_pt and last_pt.get("benchmark_qld_norm") is not None
+        else None
+    )
+    qld_tax_eq = (
+        float(last_pt["benchmark_qld_after_tax"])
+        if last_pt and last_pt.get("benchmark_qld_after_tax") is not None
+        else None
+    )
+    tqqq_pre_eq = (
+        float(last_pt["benchmark_tqqq_norm"])
+        if last_pt and last_pt.get("benchmark_tqqq_norm") is not None
+        else None
+    )
+    tqqq_tax_eq = (
+        float(last_pt["benchmark_tqqq_after_tax"])
+        if last_pt and last_pt.get("benchmark_tqqq_after_tax") is not None
+        else None
+    )
 
     out: dict[str, Any] = {
         "initial_capital": round(initial_capital, 2),
@@ -537,6 +557,20 @@ def compute_portfolio_summary(
         "qqq_after_tax_return_pct": (
             round(((qqq_tax_eq / initial_capital) - 1.0) * 100.0, 2)
             if qqq_tax_eq is not None and initial_capital
+            else None
+        ),
+        "qld_pre_tax_equity": round(qld_pre_eq, 2) if qld_pre_eq is not None else None,
+        "qld_after_tax_equity": round(qld_tax_eq, 2) if qld_tax_eq is not None else None,
+        "qld_after_tax_return_pct": (
+            round(((qld_tax_eq / initial_capital) - 1.0) * 100.0, 2)
+            if qld_tax_eq is not None and initial_capital
+            else None
+        ),
+        "tqqq_pre_tax_equity": round(tqqq_pre_eq, 2) if tqqq_pre_eq is not None else None,
+        "tqqq_after_tax_equity": round(tqqq_tax_eq, 2) if tqqq_tax_eq is not None else None,
+        "tqqq_after_tax_return_pct": (
+            round(((tqqq_tax_eq / initial_capital) - 1.0) * 100.0, 2)
+            if tqqq_tax_eq is not None and initial_capital
             else None
         ),
         "total_trades": total_trades,
@@ -641,6 +675,10 @@ _EQUITY_CURVE_COLS: tuple[str, ...] = (
     "benchmark_spy_after_tax",
     "benchmark_qqq_norm",
     "benchmark_qqq_after_tax",
+    "benchmark_qld_norm",
+    "benchmark_qld_after_tax",
+    "benchmark_tqqq_norm",
+    "benchmark_tqqq_after_tax",
 )
 
 _OMIT_ZERO_TRADE_FIELDS: frozenset[str] = frozenset({
@@ -1365,6 +1403,83 @@ def _sweep_idle_cash_to_etf(
     return cash
 
 
+_BENCHMARK_TICKERS: tuple[str, ...] = ("QQQ", "QLD", "TQQQ")
+
+
+def _resolve_benchmark_close_series(
+    ticker: str,
+    bars: pd.DataFrame | None,
+    dates_d: np.ndarray | None,
+    close_arr: np.ndarray | None,
+    raw_market_data: dict[str, pd.DataFrame] | None,
+    session_date: pd.Timestamp,
+    session_day_i64: int,
+    cfg: BaseStrategyConfig,
+    is_backtest: bool,
+    bars_pre_finalized: bool,
+) -> tuple[pd.DataFrame | None, pd.Series]:
+    if bars_pre_finalized and dates_d is not None and close_arr is not None and bars is not None:
+        end_idx = int(np.searchsorted(dates_d, session_day_i64, side="right"))
+        sub_df = bars.iloc[:end_idx]
+        return sub_df, pd.Series(close_arr[:end_idx], index=pd.DatetimeIndex(sub_df["Date"]))
+    if bars is not None and not bars.empty:
+        if bars_pre_finalized:
+            sub_df = bars[bars["Date"] <= session_date]
+        else:
+            work = bars.copy()
+            work["Date"] = to_naive_market_series(work["Date"])
+            sub_df = work[work["Date"] <= session_date].sort_values("Date")
+        return sub_df, pd.Series(sub_df["Close"].to_numpy(dtype=float), index=pd.DatetimeIndex(sub_df["Date"]))
+    if raw_market_data and ticker in raw_market_data and raw_market_data[ticker] is not None and not raw_market_data[ticker].empty:
+        raw_df = raw_market_data[ticker]
+        resolved = raw_df if bars_pre_finalized else finalize_bars(raw_df, cfg, is_backtest=is_backtest)
+        if not bars_pre_finalized:
+            resolved = resolved.copy()
+            resolved["Date"] = to_naive_market_series(resolved["Date"])
+        sub_df = resolved[resolved["Date"] <= session_date].sort_values("Date")
+        return sub_df, pd.Series(sub_df["Close"].to_numpy(dtype=float), index=pd.DatetimeIndex(sub_df["Date"]))
+    return None, pd.Series(dtype=float)
+
+
+def _update_benchmark_point(
+    meta: dict[str, Any],
+    key: str,
+    close_ser: pd.Series,
+    session_date: pd.Timestamp,
+    session_fx: float,
+    initial_capital: float,
+    tax_rate: float,
+    has_curve: bool,
+) -> tuple[float | None, float | None]:
+    base_px_k = f"{key}_base_price"
+    base_fx_k = f"{key}_base_fx"
+    last_px_k = f"{key}_last_price"
+    raw_val = close_ser.asof(session_date) if not close_ser.empty else np.nan
+    if raw_val is not None and np.isfinite(float(raw_val)):
+        val_now = float(raw_val)
+        base_px = float(meta.get(base_px_k) or val_now) if has_curve else val_now
+        base_fx = float(meta.get(base_fx_k) or session_fx) if has_curve else session_fx
+        meta[base_px_k] = base_px
+        meta[base_fx_k] = base_fx
+        meta[last_px_k] = val_now
+    elif meta.get(last_px_k) and meta.get(base_px_k):
+        val_now = float(meta[last_px_k])
+        base_px = float(meta[base_px_k])
+        base_fx = float(meta.get(base_fx_k) or session_fx)
+    else:
+        return None, None
+    norm = round(initial_capital * (val_now / base_px), 2) if base_px > 0 else initial_capital
+    after_tax = _compute_benchmark_after_tax(
+        base_price=base_px,
+        cur_price=val_now,
+        base_fx=base_fx,
+        cur_fx=session_fx,
+        initial_capital=initial_capital,
+        tax_rate=tax_rate,
+    )
+    return norm, after_tax
+
+
 def step_portfolio_session(
     state: dict[str, Any],
     session_date: pd.Timestamp,
@@ -1390,6 +1505,12 @@ def step_portfolio_session(
     qqq_bars: pd.DataFrame | None = None,
     qqq_dates_d: np.ndarray | None = None,
     qqq_close_arr: np.ndarray | None = None,
+    qld_bars: pd.DataFrame | None = None,
+    qld_dates_d: np.ndarray | None = None,
+    qld_close_arr: np.ndarray | None = None,
+    tqqq_bars: pd.DataFrame | None = None,
+    tqqq_dates_d: np.ndarray | None = None,
+    tqqq_close_arr: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """
     Advance `state` by one completed trading session (`session_date`).
@@ -1449,29 +1570,18 @@ def step_portfolio_session(
         spy_close_ser = pd.Series(spy_sub["Close"].to_numpy(dtype=float), index=pd.DatetimeIndex(spy_sub["Date"]))
     _ = spy_close_ser.index.is_monotonic_increasing
 
-    if bars_pre_finalized and qqq_dates_d is not None and qqq_close_arr is not None and qqq_bars is not None:
-        qqq_end = int(np.searchsorted(qqq_dates_d, session_day_i64, side="right"))
-        q_sub_df = qqq_bars.iloc[:qqq_end]
-        qqq_close_ser = pd.Series(qqq_close_arr[:qqq_end], index=pd.DatetimeIndex(q_sub_df["Date"]))
-    elif qqq_bars is not None and not qqq_bars.empty:
-        if bars_pre_finalized:
-            q_sub_df = qqq_bars[qqq_bars["Date"] <= session_date]
-        else:
-            q_work = qqq_bars.copy()
-            q_work["Date"] = to_naive_market_series(q_work["Date"])
-            q_sub_df = q_work[q_work["Date"] <= session_date].sort_values("Date")
-        qqq_close_ser = pd.Series(q_sub_df["Close"].to_numpy(dtype=float), index=pd.DatetimeIndex(q_sub_df["Date"]))
-    elif raw_market_data and "QQQ" in raw_market_data and raw_market_data["QQQ"] is not None and not raw_market_data["QQQ"].empty:
-        q_raw = raw_market_data["QQQ"]
-        q_bars_resolved = q_raw if bars_pre_finalized else finalize_bars(q_raw, cfg, is_backtest=is_backtest)
-        if not bars_pre_finalized:
-            q_bars_resolved = q_bars_resolved.copy()
-            q_bars_resolved["Date"] = to_naive_market_series(q_bars_resolved["Date"])
-        q_sub_df = q_bars_resolved[q_bars_resolved["Date"] <= session_date].sort_values("Date")
-        qqq_close_ser = pd.Series(q_sub_df["Close"].to_numpy(dtype=float), index=pd.DatetimeIndex(q_sub_df["Date"]))
-    else:
-        q_sub_df = None
-        qqq_close_ser = pd.Series(dtype=float)
+    q_sub_df, qqq_close_ser = _resolve_benchmark_close_series(
+        "QQQ", qqq_bars, qqq_dates_d, qqq_close_arr, raw_market_data,
+        session_date, session_day_i64, cfg, is_backtest, bars_pre_finalized,
+    )
+    _, qld_close_ser = _resolve_benchmark_close_series(
+        "QLD", qld_bars, qld_dates_d, qld_close_arr, raw_market_data,
+        session_date, session_day_i64, cfg, is_backtest, bars_pre_finalized,
+    )
+    _, tqqq_close_ser = _resolve_benchmark_close_series(
+        "TQQQ", tqqq_bars, tqqq_dates_d, tqqq_close_arr, raw_market_data,
+        session_date, session_day_i64, cfg, is_backtest, bars_pre_finalized,
+    )
 
     strategy.set_qqq_data(q_sub_df)
 
@@ -2464,38 +2574,19 @@ def step_portfolio_session(
         tax_rate=tax_ledger.tax_rate,
     )
 
-    raw_qqq_val = qqq_close_ser.asof(session_date) if not qqq_close_ser.empty else np.nan
-    qqq_norm: float | None = None
-    qqq_after_tax: float | None = None
-    if raw_qqq_val is not None and np.isfinite(float(raw_qqq_val)):
-        qqq_val_now = float(raw_qqq_val)
-        qqq_base = float(state["metadata"].get("qqq_base_price") or qqq_val_now) if equity_curve else qqq_val_now
-        qqq_base_fx = float(state["metadata"].get("qqq_base_fx") or session_fx) if equity_curve else session_fx
-        state["metadata"]["qqq_base_price"] = qqq_base
-        state["metadata"]["qqq_base_fx"] = qqq_base_fx
-        state["metadata"]["qqq_last_price"] = qqq_val_now
-        qqq_norm = round(INITIAL_CAPITAL * (qqq_val_now / qqq_base), 2) if qqq_base > 0 else INITIAL_CAPITAL
-        qqq_after_tax = _compute_benchmark_after_tax(
-            base_price=qqq_base,
-            cur_price=qqq_val_now,
-            base_fx=qqq_base_fx,
-            cur_fx=session_fx,
-            initial_capital=INITIAL_CAPITAL,
-            tax_rate=tax_ledger.tax_rate,
-        )
-    elif state["metadata"].get("qqq_last_price") and state["metadata"].get("qqq_base_price"):
-        qqq_val_now = float(state["metadata"]["qqq_last_price"])
-        qqq_base = float(state["metadata"]["qqq_base_price"])
-        qqq_base_fx = float(state["metadata"].get("qqq_base_fx") or session_fx)
-        qqq_norm = round(INITIAL_CAPITAL * (qqq_val_now / qqq_base), 2) if qqq_base > 0 else INITIAL_CAPITAL
-        qqq_after_tax = _compute_benchmark_after_tax(
-            base_price=qqq_base,
-            cur_price=qqq_val_now,
-            base_fx=qqq_base_fx,
-            cur_fx=session_fx,
-            initial_capital=INITIAL_CAPITAL,
-            tax_rate=tax_ledger.tax_rate,
-        )
+    has_curve = bool(equity_curve)
+    qqq_norm, qqq_after_tax = _update_benchmark_point(
+        state["metadata"], "qqq", qqq_close_ser, session_date, session_fx,
+        INITIAL_CAPITAL, tax_ledger.tax_rate, has_curve,
+    )
+    qld_norm, qld_after_tax = _update_benchmark_point(
+        state["metadata"], "qld", qld_close_ser, session_date, session_fx,
+        INITIAL_CAPITAL, tax_ledger.tax_rate, has_curve,
+    )
+    tqqq_norm, tqqq_after_tax = _update_benchmark_point(
+        state["metadata"], "tqqq", tqqq_close_ser, session_date, session_fx,
+        INITIAL_CAPITAL, tax_ledger.tax_rate, has_curve,
+    )
 
     pt_split_factors = {
         str(p.get("ticker", "")).upper().strip(): _split_factor_after_day(
@@ -2525,10 +2616,15 @@ def step_portfolio_session(
         "benchmark_spy_norm": spy_norm,
         "benchmark_spy_after_tax": spy_after_tax,
     }
-    if qqq_norm is not None:
-        curve_pt["benchmark_qqq_norm"] = qqq_norm
-    if qqq_after_tax is not None:
-        curve_pt["benchmark_qqq_after_tax"] = qqq_after_tax
+    for key, norm_val, tax_val in (
+        ("qqq", qqq_norm, qqq_after_tax),
+        ("qld", qld_norm, qld_after_tax),
+        ("tqqq", tqqq_norm, tqqq_after_tax),
+    ):
+        if norm_val is not None:
+            curve_pt[f"benchmark_{key}_norm"] = norm_val
+        if tax_val is not None:
+            curve_pt[f"benchmark_{key}_after_tax"] = tax_val
     equity_curve.append(curve_pt)
 
     state["cash"] = cash
@@ -2733,10 +2829,10 @@ def run_historical_simulation(
     extra_ref_set = set(strategy.extra_reference_tickers(cfg))
     if sweep_ref:
         extra_ref_set.add(str(sweep_ref).upper().strip())
-    ref_etf_tickers = sorted(set(SECTOR_TO_ETF.values()) | extra_ref_set | {"QQQ"})
+    ref_etf_tickers = sorted(set(SECTOR_TO_ETF.values()) | extra_ref_set | set(_BENCHMARK_TICKERS))
     _log(
         "sim",
-        f"[{strategy.account_id}] Step 2/5: Downloading SPY/QQQ, {len(ref_etf_tickers)} reference ETFs, "
+        f"[{strategy.account_id}] Step 2/5: Downloading SPY/QQQ/QLD/TQQQ, {len(ref_etf_tickers)} reference ETFs, "
         f"and historical OHLCV for {len(universe)} symbols...",
     )
     sim_span_days = max(3000, int((end_ts - start_ts).days) + 450)
@@ -2746,12 +2842,13 @@ def run_historical_simulation(
     etf_raw = fetch_daily_raw_batch(
         ref_etf_tickers, end_ts, cfg, extra_calendar_days=400, label="sector/reference ETFs", use_cache=True
     )
-    if etf_raw.get("QQQ") is None or etf_raw["QQQ"].empty:
-        qqq_fb = fetch_single_symbol_daily(
-            "QQQ", end_ts, lookback_days=sim_span_days, auto_adjust=cfg.use_adjusted_data
-        )
-        if qqq_fb is not None and not qqq_fb.empty:
-            etf_raw["QQQ"] = qqq_fb
+    for b_tk in _BENCHMARK_TICKERS:
+        if etf_raw.get(b_tk) is None or etf_raw[b_tk].empty:
+            b_fb = fetch_single_symbol_daily(
+                b_tk, end_ts, lookback_days=sim_span_days, auto_adjust=cfg.use_adjusted_data
+            )
+            if b_fb is not None and not b_fb.empty:
+                etf_raw[b_tk] = b_fb
     missing_from_etf = [tk for tk in universe if tk not in etf_raw or etf_raw[tk] is None]
     raw_data: dict[str, pd.DataFrame] = {
         tk: etf_raw[tk] for tk in universe if tk in etf_raw and etf_raw[tk] is not None
@@ -2883,6 +2980,10 @@ def run_historical_simulation(
 
     qqq_bars_sim = finalized_ref_bars.get("QQQ")
     qqq_dates_d, qqq_close_arr = finalized_etfs.get("QQQ", (None, None))
+    qld_bars_sim = finalized_ref_bars.get("QLD")
+    qld_dates_d, qld_close_arr = finalized_etfs.get("QLD", (None, None))
+    tqqq_bars_sim = finalized_ref_bars.get("TQQQ")
+    tqqq_dates_d, tqqq_close_arr = finalized_etfs.get("TQQQ", (None, None))
 
     sessions = spy_bars[(spy_bars["Date"] >= start_ts) & (spy_bars["Date"] <= end_ts)]["Date"].tolist()
 
@@ -2951,6 +3052,12 @@ def run_historical_simulation(
             qqq_bars=qqq_bars_sim,
             qqq_dates_d=qqq_dates_d,
             qqq_close_arr=qqq_close_arr,
+            qld_bars=qld_bars_sim,
+            qld_dates_d=qld_dates_d,
+            qld_close_arr=qld_close_arr,
+            tqqq_bars=tqqq_bars_sim,
+            tqqq_dates_d=tqqq_dates_d,
+            tqqq_close_arr=tqqq_close_arr,
         )
         lr = state.get("last_run_report", {})
         sm = state["summary"]
@@ -3215,16 +3322,17 @@ def run_single_strategy_session(
         sweep_ref_live = strategy.cash_sweep_ticker(cfg)
         if sweep_ref_live and str(sweep_ref_live).upper().strip() not in extra_refs:
             extra_refs.append(str(sweep_ref_live).upper().strip())
-        ref_tickers = sorted(set(SECTOR_TO_ETF.values()) | set(extra_refs) | {"QQQ"})
+        ref_tickers = sorted(set(SECTOR_TO_ETF.values()) | set(extra_refs) | set(_BENCHMARK_TICKERS))
         etf_raw_cache = fetch_daily_raw_batch(
             ref_tickers, as_of_day, cfg, label="sector/reference ETFs", use_cache=is_backtest
         )
-        if etf_raw_cache.get("QQQ") is None or etf_raw_cache["QQQ"].empty:
-            qqq_fb = fetch_single_symbol_daily(
-                "QQQ", as_of_day, lookback_days=cfg.history_calendar_days, auto_adjust=cfg.use_adjusted_data
-            )
-            if qqq_fb is not None and not qqq_fb.empty:
-                etf_raw_cache["QQQ"] = qqq_fb
+        for b_tk in _BENCHMARK_TICKERS:
+            if etf_raw_cache.get(b_tk) is None or etf_raw_cache[b_tk].empty:
+                b_fb = fetch_single_symbol_daily(
+                    b_tk, as_of_day, lookback_days=cfg.history_calendar_days, auto_adjust=cfg.use_adjusted_data
+                )
+                if b_fb is not None and not b_fb.empty:
+                    etf_raw_cache[b_tk] = b_fb
         if extra_refs:
             ref_bars_live: dict[str, pd.DataFrame] = {}
             for rtk in extra_refs:
@@ -3237,10 +3345,15 @@ def run_single_strategy_session(
                         ref_bars_live[rtk] = rb
             strategy.set_reference_data(ref_bars_live, cfg=cfg)
 
-        qqq_live_bars: pd.DataFrame | None = None
-        if etf_raw_cache.get("QQQ") is not None and not etf_raw_cache["QQQ"].empty:
-            qqq_live_bars = finalize_bars(etf_raw_cache["QQQ"], cfg, is_backtest=is_backtest)
-            qqq_live_bars["Date"] = to_naive_market_series(qqq_live_bars["Date"])
+        live_bench_bars: dict[str, pd.DataFrame | None] = {}
+        for b_tk in _BENCHMARK_TICKERS:
+            raw_b = etf_raw_cache.get(b_tk)
+            if raw_b is not None and not raw_b.empty:
+                b_bars = finalize_bars(raw_b, cfg, is_backtest=is_backtest)
+                b_bars["Date"] = to_naive_market_series(b_bars["Date"])
+                live_bench_bars[b_tk] = b_bars
+            else:
+                live_bench_bars[b_tk] = None
 
         sec_rs = _compute_sector_rs_map(
             latest_spy_date, cfg, spy_ser, raw_etf_cache=etf_raw_cache, use_cache=is_backtest, strategy=strategy
@@ -3260,7 +3373,9 @@ def run_single_strategy_session(
             log_verbose=True,
             strategy=strategy,
             reference_data_ready=bool(extra_refs),
-            qqq_bars=qqq_live_bars,
+            qqq_bars=live_bench_bars["QQQ"],
+            qld_bars=live_bench_bars["QLD"],
+            tqqq_bars=live_bench_bars["TQQQ"],
         )
 
         _log("bot", f"[{strategy.account_id}] Step 5/6: Persisting account state...")
