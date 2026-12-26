@@ -4,12 +4,14 @@ on:
   workflow_dispatch:
     inputs:
       strategy:
-        description: 'Strategy to stress-test (trend_momentum)'
+        description: 'Strategy to stress-test'
         required: true
-        default: trend_momentum
+        default: qld_qqq_gld_shy
         type: choice
         options:
-          - trend_momentum
+          - qld_qqq_gld_shy
+          - qld_qqq_shy
+          - tqqq_qqq_gld_shy
       sim_start:
         description: 'Simulation start date (YYYY-MM-DD)'
         required: true

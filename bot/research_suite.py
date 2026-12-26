@@ -2,7 +2,7 @@
 """
 Quantitative Strategy Research & Stress-Testing Suite
 =====================================================
-Implements the full robustness audit framework on `trend_momentum` (and any
+Implements the full robustness audit framework on `qld_qqq_gld_shy` (and any
 other registered `BaseStrategy`), supporting both instant offline JSON
 auditing and full-replay OHLCV stress testing:
 
@@ -28,7 +28,7 @@ Usage:
       --out data/research/offline_audit.md
 
   # Full market-replay stress test (uses repo venv + market cache):
-  python bot/research_suite.py --full-replay --strategy trend_momentum \\
+  python bot/research_suite.py --full-replay --strategy qld_qqq_gld_shy \\
       --sim-start 2014-01-01 --sim-end 2026-12-12 \\
       --luck-runs 20 --out-dir data/research
 """
@@ -725,12 +725,21 @@ def run_full_replay_research(
     t0 = time.monotonic()
 
     print(f"[research] Loading universe & OHLCV once for {strategy.name} ({sim_start} -> {sim_end})...", flush=True)
-    universe, pit_snapshots, sector_map = pb.get_historical_window_snapshots_with_sectors(start_ts, end_ts)
-    if base_cfg.max_tickers:
-        universe = universe[: base_cfg.max_tickers]
-    universe_set = set(universe)
-    sp500_u, sp500_pit_snaps, _ = pb.get_historical_sp500_window_snapshots(start_ts, end_ts)
-    sp500_set = set(sp500_u) & universe_set
+    custom_u = strategy.custom_universe(base_cfg)
+    is_custom_scope = custom_u is not None
+    if is_custom_scope:
+        universe, sector_map = custom_u
+        pit_snapshots = [(start_ts, set(universe))]
+        sp500_u, sp500_pit_snaps = list(universe), list(pit_snapshots)
+        universe_set = set(universe)
+        sp500_set = set(universe)
+    else:
+        universe, pit_snapshots, sector_map = pb.get_historical_window_snapshots_with_sectors(start_ts, end_ts)
+        if base_cfg.max_tickers:
+            universe = universe[: base_cfg.max_tickers]
+        universe_set = set(universe)
+        sp500_u, sp500_pit_snaps, _ = pb.get_historical_sp500_window_snapshots(start_ts, end_ts)
+        sp500_set = set(sp500_u) & universe_set
     strategy.prepare_universe_metadata(universe, end_ts, cfg=base_cfg, sector_map=sector_map)
 
     ref_etf_tickers = sorted(set(pb.SECTOR_TO_ETF.values()) | set(strategy.extra_reference_tickers(base_cfg)) | {"QQQ"})
@@ -816,7 +825,7 @@ def run_full_replay_research(
         )
         return st
 
-    print(f"[research] Baseline replay ({'sp500' if is_sp500_scope else 'all'}, {time.monotonic() - t0:.1f}s setup)...", flush=True)
+    print(f"[research] Baseline replay ({'custom' if is_custom_scope else ('sp500' if is_sp500_scope else 'all')}, {time.monotonic() - t0:.1f}s setup)...", flush=True)
     base_state = _run("BASELINE")
     base_sr = float(base_state["summary"].get("sharpe_ratio", 0.0))
     base_eq = float(base_state["summary"]["total_equity"])
@@ -826,8 +835,8 @@ def run_full_replay_research(
     sections: list[str] = []
     report_data: dict[str, Any] = {"strategy": strategy.name, "window": f"{sim_start} -> {sim_end}"}
 
-    # Attack 1: Random-Entry Luck Control
-    if luck_runs > 0:
+    # Attack 1: Random-Entry Luck Control (applicable to stock-selection strategies)
+    if luck_runs > 0 and not is_custom_scope:
         print(f"[research] Attack 1: Random-entry placebo ({luck_runs} runs)...", flush=True)
         n_stock_entries = max(10, sum(1 for t in base_state.get("closed_trades", []) if not t.get("is_cash_sweep")))
         target_p = min(1.0, max(0.05, n_stock_entries / max(1.0, len(sessions) * 1.5)))
@@ -861,7 +870,19 @@ def run_full_replay_research(
         print("[research] Attack 2: Parameter plateau grid...", flush=True)
         grid_rows = []
         combos = []
-        if hasattr(base_cfg, "mom_lookback"):
+        if hasattr(base_cfg, "slow_sma") and hasattr(base_cfg, "vol_cap"):
+            # 5x5 = 25-point plateau grid across Golden Cross slow SMA & realized vol cap
+            for sw in (150, 175, 200, 225, 250):
+                for vc in (0.20, 0.24, 0.28, 0.32, 0.36):
+                    combos.append({"slow_sma": sw, "vol_cap": vc})
+            # Fast-SMA & hysteresis ablations
+            combos.extend([
+                {"fast_sma": 40},
+                {"fast_sma": 60},
+                {"vol_hyst": 0.02},
+                {"vol_hyst": 0.06},
+            ])
+        elif hasattr(base_cfg, "mom_lookback"):
             # 3x3x3 = 27-point plateau grid across the core momentum parameters
             for mom_lb in (189, 252, 315):
                 for skip_b in (0, 21, 42):
@@ -958,8 +979,8 @@ def run_full_replay_research(
             sections.append(f"| {r['mult']} | {r['slippage_bps']:.0f} bps | ${r['equity']:,.0f} | ${r['after_exit_tax']:,.0f} | {r['sharpe']:.2f} |")
         sections.append("")
 
-    # Attack 4: Alternative Market / Universe Cross-Testing
-    if run_universes:
+    # Attack 4: Alternative Market / Universe Cross-Testing (stock-selection strategies)
+    if run_universes and not is_custom_scope:
         print("[research] Attack 4: Universe cross-testing...", flush=True)
         univ_tests = [
             ("sp500_only", sp500_set, None, sp500_pit_elig),
@@ -1015,7 +1036,7 @@ def main() -> int:
     parser.add_argument("--out", default="", help="Optional path to save Markdown report (offline audit mode).")
     parser.add_argument("--json-out", default="", help="Optional path to save JSON report (offline audit mode).")
     parser.add_argument("--full-replay", action="store_true", help="Run full OHLCV replay attacks (luck, grid, costs, universes).")
-    parser.add_argument("--strategy", default="trend_momentum", help="Strategy name for --full-replay.")
+    parser.add_argument("--strategy", default="qld_qqq_gld_shy", help="Strategy name for --full-replay.")
     parser.add_argument("--sim-start", default="2014-01-01")
     parser.add_argument("--sim-end", default="2026-12-12")
     parser.add_argument("--luck-runs", type=int, default=20)

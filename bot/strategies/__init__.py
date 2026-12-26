@@ -1,14 +1,16 @@
 """
-Strategy Registry (Per-Timeframe, Separate Account)
-===================================================
-Registers the single active `BaseStrategy` implementation:
-- `trend_momentum` (Daily 1D) — Monthly 12-1 risk-adjusted cross-sectional
-  momentum (`close > SMA200`, `mom_12_1 > 0`, ranked by `mom_12_1 / max(vol_126, 0.15)`,
-  equal-weight top-10 `10%` target / `12%` initial cap, wide top-30 hold buffer,
-  monthly `SPY > SMA200` new-entry gate, `-25%` catastrophe stop, no cash-sweep churn).
+Strategy Registry (Per-Timeframe, Separate Accounts)
+====================================================
+Registers the three empirically validated Golden Cross + volatility step-down
+strategies, each running inside its own isolated $100,000 Daily (1D) account
+(`data/accounts/<account_id>/portfolio_state.json`):
 
-Runs on its fixed native timeframe inside its isolated $100,000 account
-(`data/accounts/<account_id>/portfolio_state.json`).
+- `qld_qqq_shy` (`C-SHY`) — `QLD` (2x) calm bull / `QQQ` (1x) high-vol bull /
+  `SHY` (100%) death-cross defensive (zero gold reliance).
+- `qld_qqq_gld_shy` (`C`, default) — `QLD` (2x) calm bull / `QQQ` (1x) high-vol
+  bull / `50% GLD + 50% SHY` death-cross defensive (balanced flagship).
+- `tqqq_qqq_gld_shy` (`E`) — `TQQQ` (3x) calm bull / `QQQ` (1x) high-vol bull /
+  `50% GLD + 50% SHY` death-cross defensive (aggressive 3x variant).
 """
 
 from __future__ import annotations
@@ -16,13 +18,19 @@ from __future__ import annotations
 import os
 
 from strategies.base import VALID_TIMEFRAMES, BaseStrategy, BaseStrategyConfig
-from strategies.trend_momentum import TrendMomentumStrategy
+from strategies.regime_leverage import (
+    QldQqqGldShyStrategy,
+    QldQqqShyStrategy,
+    TqqqQqqGldShyStrategy,
+)
 
 STRATEGIES: dict[str, type[BaseStrategy]] = {
-    TrendMomentumStrategy.name: TrendMomentumStrategy,
+    QldQqqShyStrategy.name: QldQqqShyStrategy,
+    QldQqqGldShyStrategy.name: QldQqqGldShyStrategy,
+    TqqqQqqGldShyStrategy.name: TqqqQqqGldShyStrategy,
 }
 
-DEFAULT_STRATEGY: str | None = TrendMomentumStrategy.name
+DEFAULT_STRATEGY: str | None = QldQqqGldShyStrategy.name
 
 
 def register_strategy(strategy_cls: type[BaseStrategy], name: str | None = None) -> None:

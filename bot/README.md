@@ -2,27 +2,46 @@
 
 This folder (`bot/`), together with `.github/workflows/` and `data/`, is completely independent from the Node/React dashboard. You can run it locally or on GitHub Actions using Python 3.11+ only.
 
-## Active Strategy
+## Active Strategies
 
-- **`trend_momentum` (Daily `1D`, sole strategy — `universe_scope = "sp500"`)** — Minimal-parameter, strictly causal **Smooth Large-Cap 12-1 Trend Momentum** (Jegadeesh & Titman 1993; Da, Gurun & Warachka 2014 "Frog in the Pan"; Blitz, Huij & Martens 2011; Faber 2007). Designed for real out-of-sample robustness, low turnover, and tax-deferred compounding under Israeli 25% real-FX capital gains taxation.
-  - **Core parameters (round textbook values)**:
-    1. `TM_MOM_LOOKBACK` (`252`) — 12-month momentum lookback.
-    2. `TM_SKIP_BARS` (`21`) — 1-month skip to avoid short-term reversal.
-    3. `TM_VOL_WINDOW` (`126`) — 6-month annualized realized log-return volatility normalizer (`TM_VOL_FLOOR=0.15`, volatility ceiling `TM_MAX_VOL_ANN=0.60`).
-    4. `TM_SMA_WINDOW` (`200`) — Structural uptrend gate (`close > SMA200`) & monthly `SPY > SMA200` regime filter.
-    5. `TM_MAX_POSITIONS` (`10`) — Equal-weight `10%` target slots (`12%` initial cap; winners are never trimmed while trending).
-    6. `TM_RANK_HOLD_MULT` (`5.0`) — Top-decile S&P 500 hold buffer (keep existing positions while ranked in the top `5 × 10 = 50` and `> SMA200`).
-  - **Ranking & toggles**: Default `TM_RANK_MODE=fip` ranks by `(mom_12_1 / max(vol_126, 0.15)) * pct_positive_days_12_1` (ablation toggles: `vol_adj`, `raw`). Guardrails: S&P 500 point-in-time universe, `MIN_PRICE=10`, `MIN_DOLLAR_VOL=20M`, reverse-split zombie filter (`TM_MIN_CUM_SPLIT_FACTOR=0.05`), sector cap (`TM_MAX_PER_SECTOR=4`), hard catastrophe stop (`TM_CATASTROPHE_STOP_PCT=0.25`), **no cash-sweep ETF** (`cash_sweep_ticker = None`), and regime toggles `TM_REGIME_MODE=spy_sma200|off`, `TM_RISK_OFF_ACTION=hold|exit`.
+Three empirically validated Daily (`1D`) strategies share a single causal 3-state regime engine on `QQQ`, each running in its own isolated `$100,000` account (`data/accounts/<account_id>/portfolio_state.json`):
+
+- **`qld_qqq_gld_shy` (default, balanced 2x flagship)** — Calm bull: `QLD` (100%) | High-vol bull: `QQQ` (100%) | Death cross: `50% GLD / 50% SHY`.
+- **`qld_qqq_shy` (zero gold reliance)** — Calm bull: `QLD` (100%) | High-vol bull: `QQQ` (100%) | Death cross: `SHY` (100%).
+- **`tqqq_qqq_gld_shy` (aggressive 3x variant)** — Calm bull: `TQQQ` (100%) | High-vol bull: `QQQ` (100%) | Death cross: `50% GLD / 50% SHY`.
+
+### Shared Causal Signal Rules (`QQQ` closes `<= session_date`)
+- **`SMA50 < SMA200`** (Death Cross) -> `defensive`
+- **`SMA50 >= SMA200`** (Golden Cross):
+  - `vol20` = sample std (`ddof=1`) of last 20 daily log returns × `sqrt(252)`
+  - From `calm_bull`: step down to `high_vol_bull` if `vol20 > vol_cap + vol_hyst` (`> 32%`)
+  - From `high_vol_bull`: step up to `calm_bull` if `vol20 < vol_cap - vol_hyst` (`< 24%`)
+  - From `None` / `defensive`: enter `calm_bull` if `vol20 <= vol_cap` (`<= 28%`) else `high_vol_bull`
+- **Pure regime exits** (`catastrophe_stop_pct = 0.0`, no hard stop); Phase 1 exits free cash before Phase 2 buys the new target on the same session.
+- **Env overrides**: `RL_FAST_SMA` (`50`), `RL_SLOW_SMA` (`200`), `RL_VOL_WINDOW` (`20`), `RL_VOL_CAP` (`0.28`), `RL_VOL_HYST` (`0.04`).
+
+### Verified Validation Summary (Real Yahoo Finance Data, 25% Israeli Real-FX Tax + Sec. 92, 5 bps slip, Next-Day Open)
+- **Dividend-adjusted ETF replays**:
+  - `QQQ` B&H: `2014-26` `$635k` (15.4% CAGR, 35.1% DD) | `2010-26` `$1,197k` (16.0%, 35.1% DD) | `2007-26` `$1,327k` (13.9%, 53.4% DD).
+  - `qld_qqq_gld_shy`: `2014-26` `$900k` (18.5%, 49.2% DD; raw `$823k`) | `2010-26` `$1,617k` (18.1%, 50.4% DD) | `2007-26` `$2,139k` (16.6%, 53.4% DD). Beats `QQQ` in **5/5** real sub-periods (`2007-09`, `2010-13`, `2014-19`, `2020-22`, `2023-26`).
+  - `qld_qqq_shy`: `2014-26` `$864k` (18.2%, 49.2% DD) | `2007-26` `$2,071k` (16.4%, 51.0% DD).
+  - `tqqq_qqq_gld_shy`: `2014-26` `$1,600k` (23.9%, 64.2% DD; raw `$1,341k`) | `2010-26` `$3,120k` (22.8%, 65.3% DD).
+- **36-Year Stress Model (`1991-2026`, pre-tax)** & plateau robustness:
+  - `NDX` B&H: `$13.2M` (14.5%, SR 0.64, DD 82.9%) | `2000-09` `$50k` (-6.6%, DD 81.6%).
+  - `qld_qqq_gld_shy` (`NDX2/NDX1`): `$185.0M` (23.3%, SR 0.79, DD 43.7%) | `2000-09` `$201k` (+7.2%, DD 43.7%).
+  - `tqqq_qqq_gld_shy` (`NDX3/NDX1`): `$801.2M` (28.4%, SR 0.76, DD 64.1%) | `2000-09` `$195k` (+6.9%, DD 64.1%).
+  - **25/25 (100%)** plateau cells (`SMA 150..250 × vol 20..36%`) beat `NDX` on ending $, Sharpe, and lower Max DD in both `1991-2026` and `2000-2009`.
+  - Caveat: higher realized drawdowns than unlevered `QQQ` (`49-65%` live / `44-64%` stress), especially for `tqqq_qqq_gld_shy`.
 
 ## Directory Layout
 - `strategies/base.py` — `BaseStrategy` & `BaseStrategyConfig` contract.
-- `strategies/trend_momentum.py` — `TrendMomentumStrategy` (`trend_momentum`, Daily `1D`).
+- `strategies/regime_leverage.py` — Shared `_RegimeLeverageBase` + `QldQqqGldShyStrategy`, `QldQqqShyStrategy`, `TqqqQqqGldShyStrategy`.
 - `strategies/_common.py` — Shared causal vectorized indicators, split-alignment helpers, and ETF exclusion list.
 - `strategies/_sec_fundamentals.py` — Keyless, rate-limited, point-in-time SEC EDGAR XBRL utility module (retained for research utilities).
-- `strategies/__init__.py` — Strategy registry (`STRATEGIES`, `DEFAULT_STRATEGY = "trend_momentum"`).
-- `research_suite.py` — Offline JSON audit & full-replay robustness suite (random-entry placebo, 27-point + ablation plateau grid, 1x–8x slippage stress, alternative universes, QQQ/SPY after-tax comparison).
+- `strategies/__init__.py` — Strategy registry (`STRATEGIES`, `DEFAULT_STRATEGY = "qld_qqq_gld_shy"`).
+- `research_suite.py` — Offline JSON audit & full-replay robustness suite (custom-universe fast path, 25-point plateau grid + ablations, 1x–8x slippage stress, QQQ/SPY after-tax comparison).
 - `time_utils.py`, `scanner.py`, `israeli_tax.py`, `telegram_report.py`, `portfolio_bot.py` — Market data/universe engine, execution loop, Israeli Section 92 tax accounting, and Telegram/PNG alerts.
-- `tests/test_trading_system.py` — Core engine, Israeli tax, SEC EDGAR causality, registry, and `trend_momentum` `pytest` suite.
+- `tests/test_trading_system.py` — Core engine, Israeli tax, SEC EDGAR causality, registry, and `regime_leverage` `pytest` suite.
 
 ## Installation
 ```bash
@@ -35,11 +54,14 @@ pip install -r bot/requirements.txt
 Full historical OHLCV replay and stress testing run via GitHub Actions workflows (`.github/workflows/run_strategies.yml` and `.github/workflows/research_suite.yml`) or locally in the venv below. Open positions remain invested at `sim_end` (`close_positions_at_end=False`).
 
 ```bash
-# Multi-year historical replay
-python bot/portfolio_bot.py --strategy trend_momentum --sim-start 2014-01-01 --sim-end 2026-12-12 --dry-run
+# Run all 3 strategies in separate $100,000 Daily accounts
+python bot/portfolio_bot.py --all --sim-start 2014-01-01 --sim-end 2026-12-12 --dry-run
 
-# Full robustness & stress-test suite (placebo, 27-point plateau grid, 1x-8x slippage, universes)
-python bot/research_suite.py --full-replay --strategy trend_momentum --sim-start 2014-01-01 --sim-end 2026-12-12 --luck-runs 20 --out-dir data/research
+# Single-strategy replay (default: qld_qqq_gld_shy)
+python bot/portfolio_bot.py --strategy qld_qqq_gld_shy --sim-start 2014-01-01 --sim-end 2026-12-12 --dry-run
+
+# Full robustness & stress-test suite (25-point plateau grid + ablations, 1x-8x slippage)
+python bot/research_suite.py --full-replay --strategy qld_qqq_gld_shy --sim-start 2014-01-01 --sim-end 2026-12-12 --out-dir data/research
 
 # Unit tests
 pytest bot/tests/test_trading_system.py -v

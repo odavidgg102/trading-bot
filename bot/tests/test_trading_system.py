@@ -464,13 +464,14 @@ def test_close_all_positions_at_test_period_end():
 
 
 def test_built_in_strategies_registry_and_single_timeframe_enforcement():
-    assert DEFAULT_STRATEGY == "trend_momentum"
-    assert list_strategies() == ["trend_momentum"]
-    assert [s.name for s in get_all_strategies("daily")] == ["trend_momentum"]
+    expected = ["qld_qqq_gld_shy", "qld_qqq_shy", "tqqq_qqq_gld_shy"]
+    assert DEFAULT_STRATEGY == "qld_qqq_gld_shy"
+    assert list_strategies() == expected
+    assert [s.name for s in get_all_strategies("daily")] == expected
     assert get_all_strategies("weekly") == []
 
     strat = get_strategy()
-    assert strat.name == "trend_momentum"
+    assert strat.name == "qld_qqq_gld_shy"
     assert strat.timeframe == "daily"
     with pytest.raises(ValueError, match="locked to timeframe 'daily'"):
         strat.prepare_config("weekly")
@@ -1972,116 +1973,124 @@ def _make_adaptive_base_df(
     return df
 
 
-def _build_trend_momentum_df(
-    ticker: str = "LDR",
+def _build_etf_df(
+    ticker: str,
+    closes: np.ndarray,
     *,
-    start_price: float = 50.0,
-    daily_drift: float = 0.0018,
-    vol_amp: float = 0.012,
-    volume: float = 1_500_000.0,
+    dates: pd.DatetimeIndex | None = None,
     start_date: str = "2023-01-02",
-    n_bars: int = 320,
-    extra_month_start_bar: bool = True,
+    volume: float = 2_000_000.0,
 ) -> pd.DataFrame:
-    """Deterministic OHLCV fixture ending on a calendar month-start trading bar."""
-    dates = pd.bdate_range(start_date, periods=n_bars)
-    if extra_month_start_bar:
-        # Advance until the last bar is strictly the first business day of a new month
-        while len(dates) >= 2 and (dates[-1].year, dates[-1].month) == (dates[-2].year, dates[-2].month):
-            n_bars += 1
-            dates = pd.bdate_range(start_date, periods=n_bars)
-    idx = np.arange(len(dates), dtype=float)
-    osc = np.sin(idx * 0.7) * vol_amp
-    rets = daily_drift + osc
-    close = np.empty(len(dates), dtype=float)
-    close[0] = start_price
-    for i in range(1, len(dates)):
-        close[i] = max(1.0, close[i - 1] * math.exp(rets[i]))
+    """Deterministic OHLCV fixture for ETF regime-leverage strategy tests."""
+    c = np.asarray(closes, dtype=float)
+    dt_idx = dates if dates is not None else pd.bdate_range(start_date, periods=len(c))
     df = pd.DataFrame({
-        "Date": dates,
-        "Open": close * 0.998,
-        "High": close * 1.008,
-        "Low": close * 0.992,
-        "Close": close,
-        "Volume": np.full(len(dates), volume, dtype=float),
+        "Date": dt_idx,
+        "Open": c * 0.999,
+        "High": c * 1.005,
+        "Low": c * 0.995,
+        "Close": c,
+        "Volume": np.full(len(c), volume, dtype=float),
     })
     df.attrs["ticker"] = ticker
     return df
 
 
-def test_trend_momentum_defaults_sizing_and_math():
-    from strategies._common import NON_EQUITY_EXCLUSIONS
-    from strategies.trend_momentum import TrendMomentumConfig, TrendMomentumStrategy, _score_candidate
+def _make_regime_closes() -> tuple[np.ndarray, int, int, int, int]:
+    """
+    Build a deterministic QQQ close path with 4 clear milestones:
+      - idx_calm: steady uptrend (SMA50 > SMA200, low vol <= 28%) -> calm_bull
+      - idx_hyst_up: elevated vol ~29% inside hysteresis band (24%..32%) -> stays calm_bull
+      - idx_high_vol: sharp spike vol > 32% while SMA50 >= SMA200 -> high_vol_bull
+      - idx_bear: sustained selloff so SMA50 < SMA200 -> defensive
+    """
+    closes = [100.0]
+    # 220 calm rising bars
+    for _ in range(220):
+        closes.append(closes[-1] * 1.0025)
+    idx_calm = len(closes) - 1
+
+    # 20 alternating bars with ~1.83% daily move (~29% annualized vol): inside (24%, 32%)
+    for i in range(20):
+        r = 0.0183 if i % 2 == 0 else -0.0180
+        closes.append(closes[-1] * math.exp(r))
+    idx_hyst_up = len(closes) - 1
+
+    # 20 alternating bars with ~2.6% daily move (~41% annualized vol): exceeds 32%
+    for i in range(20):
+        r = 0.026 if i % 2 == 0 else -0.0255
+        closes.append(closes[-1] * math.exp(r))
+    idx_high_vol = len(closes) - 1
+
+    # 90-bar selloff to drive SMA50 firmly below SMA200
+    for _ in range(90):
+        closes.append(closes[-1] * 0.992)
+    idx_bear = len(closes) - 1
+
+    return np.asarray(closes, dtype=float), idx_calm, idx_hyst_up, idx_high_vol, idx_bear
+
+
+def test_regime_leverage_defaults_and_universe_contracts():
+    from strategies.regime_leverage import (
+        QldQqqGldShyStrategy,
+        QldQqqShyStrategy,
+        TqqqQqqGldShyStrategy,
+    )
     from telegram_report import format_report_text
 
-    strat = TrendMomentumStrategy()
-    cfg = strat.prepare_config()
-    assert strat.name == "trend_momentum"
-    assert strat.timeframe == "daily"
-    assert strat.universe_scope == "sp500"
-    assert strat.max_positions(cfg) == 10
-    assert strat.max_position_weight(cfg) == pytest.approx(0.12)
-    assert strat.max_positions_per_sector(cfg) == 4
-    assert strat.cash_sweep_ticker(cfg) is None
-    assert strat.entry_notional_pct({}, cfg) == pytest.approx(0.10)
-    assert cfg.mom_lookback == 252
-    assert cfg.skip_bars == 21
-    assert cfg.vol_window == 126
-    assert cfg.vol_floor == pytest.approx(0.15)
-    assert cfg.max_vol_ann == pytest.approx(0.60)
-    assert cfg.sma_window == 200
-    assert cfg.rank_hold_mult == pytest.approx(5.0)
-    assert cfg.rank_hold_limit == 50
-    assert cfg.catastrophe_stop_pct == pytest.approx(0.25)
-    assert cfg.min_price == pytest.approx(10.0)
-    assert cfg.min_dollar_vol == pytest.approx(20_000_000.0)
-    assert cfg.rank_mode == "fip"
-    assert cfg.regime_mode == "spy_sma200"
-    assert cfg.risk_off_action == "hold"
+    cases = [
+        (QldQqqGldShyStrategy(), "qld_qqq_gld_shy", "QLD", "QQQ", (("GLD", 0.5), ("SHY", 0.5)), 2, ["QQQ", "QLD", "GLD", "SHY"]),
+        (QldQqqShyStrategy(), "qld_qqq_shy", "QLD", "QQQ", (("SHY", 1.0),), 1, ["QQQ", "QLD", "SHY"]),
+        (TqqqQqqGldShyStrategy(), "tqqq_qqq_gld_shy", "TQQQ", "QQQ", (("GLD", 0.5), ("SHY", 0.5)), 2, ["QQQ", "TQQQ", "GLD", "SHY"]),
+    ]
+    for strat, exp_name, exp_bull, exp_mid, exp_def, exp_max_pos, exp_univ in cases:
+        cfg = strat.prepare_config()
+        assert strat.name == exp_name
+        assert strat.timeframe == "daily"
+        assert strat.universe_scope == "custom"
+        assert cfg.bull_ticker == exp_bull
+        assert cfg.mid_ticker == exp_mid
+        assert cfg.defensive_weights == exp_def
+        assert cfg.fast_sma == 50
+        assert cfg.slow_sma == 200
+        assert cfg.vol_window == 20
+        assert cfg.vol_cap == pytest.approx(0.28)
+        assert cfg.vol_hyst == pytest.approx(0.04)
+        assert cfg.catastrophe_stop_pct == 0.0
+        assert strat.max_positions(cfg) == exp_max_pos
+        assert strat.max_position_weight(cfg) == pytest.approx(1.0)
+        assert strat.max_positions_per_sector(cfg) is None
+        assert strat.extra_reference_tickers(cfg) == ["QQQ"]
+        assert strat.min_history_bars(cfg) == 2
+        tickers, sec_map = strat.custom_universe(cfg)
+        assert tickers == exp_univ
+        assert all(tk in sec_map for tk in exp_univ)
+        assert strat.initial_stop_price({"initial_stop": 0.0}) == 0.0
 
-    # Vol floor prevents buyout-pin zero-vol blowup; FIP rewards smoother positive-day trends
-    assert _score_candidate(0.30, 0.01, cfg, pos_frac=0.60) == pytest.approx((0.30 / 0.15) * 0.60)
-    assert _score_candidate(0.30, 0.30, cfg, pos_frac=0.60) > _score_candidate(0.30, 0.30, cfg, pos_frac=0.40)
-    cfg_va = TrendMomentumConfig(**{**cfg.__dict__, "rank_mode": "vol_adj"})
-    assert _score_candidate(0.30, 0.30, cfg_va, pos_frac=0.40) == pytest.approx(1.0)
-    cfg_raw = TrendMomentumConfig(**{**cfg.__dict__, "rank_mode": "raw"})
-    assert _score_candidate(0.30, 0.01, cfg_raw) == pytest.approx(0.30)
+    # Target weights & sizing support both 100% bull and 50%/50% defensive slots
+    flagship = QldQqqGldShyStrategy()
+    cfg_f = flagship.prepare_config()
+    assert cfg_f.target_weights_for_state("calm_bull") == {"QLD": 1.0}
+    assert cfg_f.target_weights_for_state("high_vol_bull") == {"QQQ": 1.0}
+    assert cfg_f.target_weights_for_state("defensive") == {"GLD": 0.5, "SHY": 0.5}
+    assert flagship.entry_notional_pct({"target_weight": 0.5}, cfg_f) == pytest.approx(0.5)
+    assert flagship.entry_notional_pct({}, cfg_f) == pytest.approx(1.0)
 
-    # Asset-class purity check remains enforced
-    for non_eq in ("SCO", "DUG", "YANG", "ZROZ", "SGOL", "SLMBP"):
-        assert non_eq in NON_EQUITY_EXCLUSIONS
-
-    # Exact 12-1 skip-month momentum math & -25% disaster stop
-    df = _build_trend_momentum_df("LDR")
-    cand = strat.evaluate_entry(df, df["Date"].iloc[-1], cfg)
-    assert cand["date"] is not None
-    assert cand["pattern_type"] == "TREND_MOMENTUM"
-    c_arr = df["Close"].to_numpy(dtype=float)
-    expected_mom = (c_arr[-1 - 21] / c_arr[-1 - 252]) - 1.0
-    assert cand["mom_12_1_pct"] == pytest.approx(round(expected_mom * 100.0, 2), abs=0.05)
-    expected_stop = round(c_arr[-1] * 0.75, 2)
-    assert cand["initial_stop"] == pytest.approx(expected_stop, abs=0.02)
-    assert cand["regime_ok"] is True
-    assert strat.accept_candidate(cand, cfg)[0] is True
-    assert strat.update_trailing_stop({"entry_price": 50.0, "current_stop": 37.5}, df, df["Date"].iloc[-1], cfg) is None
-
-    # Equal-weight 10% target notional sizing
-    shares, fill, _ = compute_shares_for_notional_pct(
+    shares_full, fill_full, _ = compute_shares_for_notional_pct(
         equity=100_000.0,
         cash=100_000.0,
-        raw_entry_price=cand["close"],
-        target_pct=strat.entry_notional_pct(cand, cfg),
-        avg_dollar_volume=cand["dollar_volume"],
-        max_position_weight=strat.max_position_weight(cfg),
+        raw_entry_price=100.0,
+        target_pct=1.0,
+        avg_dollar_volume=1_000_000_000.0,
+        max_position_weight=flagship.max_position_weight(cfg_f),
     )
-    assert shares > 0
-    assert shares * fill <= 100_000.0 * 0.10 + fill
+    assert shares_full > 990 and shares_full * fill_full <= 100_000.0
 
-    # Open Positions report renders cleanly with trend_momentum metadata
+    # Report renders cleanly when initial_stop == 0.0 (pure regime exits)
     fake_state = {
-        "metadata": {"strategy": "trend_momentum", "account_id": "trend_momentum", "timeframe": "daily", "mode": "backtest", "max_positions": 10, "last_processed_date": "2026-12-11"},
+        "metadata": {"strategy": "qld_qqq_gld_shy", "account_id": "qld_qqq_gld_shy", "timeframe": "daily", "mode": "backtest", "max_positions": 2, "last_processed_date": "2026-12-11"},
         "summary": {
-            "total_equity": 100_000.0, "cash": 90_000.0, "invested_value": 10_000.0,
+            "total_equity": 100_000.0, "cash": 0.0, "invested_value": 100_000.0,
             "total_profit_usd": 0.0, "total_return_pct": 0.0, "win_rate_pct": 0.0,
             "wins": 0, "losses": 0, "total_trades": 1, "profit_factor": 0.0,
             "payoff_ratio": 0.0, "avg_r_multiple": 0.0, "avg_win_usd": 0.0, "avg_loss_usd": 0.0,
@@ -2091,151 +2100,130 @@ def test_trend_momentum_defaults_sizing_and_math():
             "paid_tax_usd": 0.0, "paid_tax_ils": 0.0, "active_loss_carryforward_ils": 0.0,
         },
         "open_positions": [{
-            "ticker": "LDR", "shares": 100, "entry_date": "2026-12-01",
-            "entry_price": 100.0, "current_price": 110.0,
-            "unrealized_pnl_pct": 10.0, "unrealized_pnl_usd": 1000.0,
-            "current_stop": 75.0, "initial_stop": 75.0,
+            "ticker": "QLD", "shares": 1000, "entry_date": "2026-12-01",
+            "entry_price": 100.0, "current_price": 105.0,
+            "unrealized_pnl_pct": 5.0, "unrealized_pnl_usd": 5000.0,
+            "current_stop": 0.0, "initial_stop": 0.0,
         }],
         "closed_trades": [], "equity_curve": [], "last_run_report": {},
     }
     txt = format_report_text(fake_state)
-    assert "Stop $75.00 | Init $75.00 (-25.0%)" in txt
+    assert "QLD" in txt
 
 
-def test_trend_momentum_causality_filters_and_regime_gating(monkeypatch):
-    from strategies.trend_momentum import TrendMomentumConfig, TrendMomentumStrategy
+def test_regime_leverage_state_machine_hysteresis_and_causality(monkeypatch):
+    from strategies.regime_leverage import (
+        STATE_CALM_BULL,
+        STATE_DEFENSIVE,
+        STATE_HIGH_VOL_BULL,
+        QldQqqGldShyStrategy,
+        _compute_regime_state,
+    )
 
-    strat = TrendMomentumStrategy()
+    closes, idx_calm, idx_hyst_up, idx_high_vol, idx_bear = _make_regime_closes()
+
+    # Too few bars -> None
+    assert _compute_regime_state(closes[:199])[0] is None
+
+    st_calm, diag_calm = _compute_regime_state(closes[: idx_calm + 1])
+    assert st_calm == STATE_CALM_BULL
+    assert diag_calm["sma_fast"] > diag_calm["sma_slow"]
+    assert diag_calm["vol_ann"] <= 0.28
+
+    # Hysteresis band (0.24..0.32): stays calm_bull once already in calm_bull
+    st_hyst, diag_hyst = _compute_regime_state(closes[: idx_hyst_up + 1])
+    assert 0.24 < diag_hyst["vol_ann"] < 0.32
+    assert st_hyst == STATE_CALM_BULL
+
+    # Vol spike > 0.32 while SMA50 >= SMA200 steps down to high_vol_bull
+    st_hv, diag_hv = _compute_regime_state(closes[: idx_high_vol + 1])
+    assert diag_hv["vol_ann"] > 0.32
+    assert diag_hv["sma_fast"] >= diag_hv["sma_slow"]
+    assert st_hv == STATE_HIGH_VOL_BULL
+
+    # Cool-down below 0.24 returns to calm_bull
+    cool_tail = [closes[idx_high_vol]]
+    for _ in range(25):
+        cool_tail.append(cool_tail[-1] * 1.001)
+    st_cool, diag_cool = _compute_regime_state(np.concatenate([closes[: idx_high_vol + 1], cool_tail[1:]]))
+    assert diag_cool["vol_ann"] < 0.24
+    assert st_cool == STATE_CALM_BULL
+
+    # Death cross transitions cleanly to defensive
+    st_bear, diag_bear = _compute_regime_state(closes[: idx_bear + 1])
+    assert diag_bear["sma_fast"] < diag_bear["sma_slow"]
+    assert st_bear == STATE_DEFENSIVE
+
+    # Parity between evaluate_entry, evaluate_precomputed_entry, and zero lookahead
+    strat = QldQqqGldShyStrategy()
     cfg = strat.prepare_config()
-    df = _build_trend_momentum_df("CAUS")
-    dates = df["Date"]
-    b_idx = len(df) - 1
+    dates = pd.bdate_range("2023-01-02", periods=len(closes))
+    qqq_df = _build_etf_df("QQQ", closes, dates=dates)
+    qld_df = _build_etf_df("QLD", closes * 0.5, dates=dates)
+    strat.set_qqq_data(qqq_df)
 
-    # Strict parity between live evaluate_entry and vectorized precompute_history
-    pre = strat.precompute_history(df, dates.iloc[-1], cfg)
-    assert pre is not None and b_idx in pre["breakouts"]
-    sig_live = strat.evaluate_entry(df, dates.iloc[b_idx], cfg)
-    sig_pre = strat.evaluate_precomputed_entry(pre, b_idx, cfg)
-    assert sig_live["date"] is not None and sig_pre is not None
-    assert sig_live["rank_score"] == pytest.approx(sig_pre["rank_score"], abs=1e-5)
-    assert sig_live["mom_12_1_pct"] == pytest.approx(sig_pre["mom_12_1_pct"], abs=1e-2)
-    assert sig_live["vol_ann_pct"] == pytest.approx(sig_pre["vol_ann_pct"], abs=1e-2)
-    assert sig_live["initial_stop"] == pytest.approx(sig_pre["initial_stop"], abs=1e-2)
+    as_of = dates[idx_calm]
+    pre = strat.precompute_history(qld_df, dates[-1], cfg)
+    assert pre is not None
+    sig_live = strat.evaluate_entry(qld_df.iloc[: idx_calm + 1], as_of, cfg)
+    sig_pre = strat.evaluate_precomputed_entry(pre, idx_calm, cfg)
+    assert sig_live["date"] == as_of.strftime("%Y-%m-%d")
+    assert sig_pre is not None and sig_pre["date"] == sig_live["date"]
+    assert sig_live["regime_state"] == sig_pre["regime_state"] == STATE_CALM_BULL
+    assert sig_live["target_weight"] == sig_pre["target_weight"] == pytest.approx(1.0)
+    assert sig_live["initial_stop"] == 0.0
 
-    # Zero lookahead: mutating future bars never changes an earlier month-start signal
-    extra_dates = pd.bdate_range(dates.iloc[-1] + pd.Timedelta(days=1), periods=10)
-    df_ext = pd.concat([
-        df,
-        pd.DataFrame({
-            "Date": extra_dates,
-            "Open": np.full(10, 999.0),
-            "High": np.full(10, 1010.0),
-            "Low": np.full(10, 990.0),
-            "Close": np.full(10, 1000.0),
-            "Volume": np.full(10, 5_000_000.0),
-        }),
-    ], ignore_index=True)
-    df_ext.attrs["ticker"] = "CAUS"
-    pre_ext = strat.precompute_history(df_ext, df_ext["Date"].iloc[-1], cfg)
-    assert pre_ext is not None
-    sig_ext = strat.evaluate_precomputed_entry(pre_ext, b_idx, cfg)
-    assert sig_ext is not None
-    assert sig_ext["rank_score"] == pytest.approx(sig_pre["rank_score"], abs=1e-6)
+    # Zero lookahead: wildly mutating future QQQ bars cannot alter earlier state
+    qqq_mut = qqq_df.copy()
+    qqq_mut.loc[idx_calm + 1 :, "Close"] = 1.0
+    strat.set_qqq_data(qqq_mut)
+    strat._regime_cache.clear()
+    st_mut, _ = strat.current_regime(as_of, cfg)
+    assert st_mut == STATE_CALM_BULL
 
-    # Non-rebalance mid-month bar rejected
-    df_mid = df.iloc[:-1].copy()
-    while len(df_mid) >= 2 and (df_mid["Date"].iloc[-1].year, df_mid["Date"].iloc[-1].month) != (df_mid["Date"].iloc[-2].year, df_mid["Date"].iloc[-2].month):
-        df_mid = df_mid.iloc[:-1].copy()
-    df_mid.attrs["ticker"] = "MID"
-    assert strat.evaluate_entry(df_mid, df_mid["Date"].iloc[-1], cfg)["date"] is None
-
-    # Reverse-split zombie filter (>= 20:1 reverse split)
-    df_rsplit = df.copy()
-    sp = np.zeros(len(df_rsplit), dtype=float)
-    sp[100] = 0.04  # 1-for-25 reverse split
-    df_rsplit["Stock Splits"] = sp
-    df_rsplit.attrs["ticker"] = "ZOMB"
-    assert strat.evaluate_entry(df_rsplit, dates.iloc[-1], cfg)["date"] is None
-    cfg_no_sp = TrendMomentumConfig(**{**cfg.__dict__, "min_cum_split_factor": 0.0})
-    assert strat.evaluate_entry(df_rsplit, dates.iloc[-1], cfg_no_sp)["date"] is not None
-
-    # Downtrend (below SMA200 / negative 12-1 momentum) rejected
-    df_down = _build_trend_momentum_df("DOWN", start_price=200.0, daily_drift=-0.002)
-    assert strat.evaluate_entry(df_down, df_down["Date"].iloc[-1], cfg)["date"] is None
-
-    # High-volatility binary flyer (>60% annualized vol) rejected
-    df_hivol = _build_trend_momentum_df("HIVOL", daily_drift=0.004, vol_amp=0.08)
-    assert strat.evaluate_entry(df_hivol, df_hivol["Date"].iloc[-1], cfg)["date"] is None
-    cfg_no_vcap = TrendMomentumConfig(**{**cfg.__dict__, "max_vol_ann": 0.0})
-    assert strat.evaluate_entry(df_hivol, df_hivol["Date"].iloc[-1], cfg_no_vcap)["date"] is not None
-
-    # SPY <= SMA200 risk-off still RETURNS candidate (regime_ok=False) so intact leaders are NOT panic-sold,
-    # while accept_candidate blocks NEW buys
-    spy_bear = pd.Series([400.0] * b_idx + [300.0], index=dates)
-    cand_bear = strat.evaluate_precomputed_entry(pre, b_idx, cfg, bench_close=spy_bear)
-    assert cand_bear is not None
-    assert cand_bear["regime_ok"] is False
-    ok_buy, reason = strat.accept_candidate(cand_bear, cfg)
-    assert ok_buy is False and "SMA200" in reason
-
-    # TM_REGIME_MODE=off bypasses SPY gate; invalid env raises ValueError
-    monkeypatch.setenv("TM_REGIME_MODE", "off")
-    monkeypatch.setenv("TM_RANK_MODE", "raw")
-    monkeypatch.setenv("TM_RISK_OFF_ACTION", "exit")
+    # Env overrides configure SMA and vol parameters cleanly
+    monkeypatch.setenv("RL_FAST_SMA", "40")
+    monkeypatch.setenv("RL_SLOW_SMA", "180")
+    monkeypatch.setenv("RL_VOL_WINDOW", "15")
+    monkeypatch.setenv("RL_VOL_CAP", "0.25")
+    monkeypatch.setenv("RL_VOL_HYST", "0.02")
     cfg_env = strat.prepare_config()
-    assert cfg_env.regime_mode == "off" and cfg_env.rank_mode == "raw" and cfg_env.risk_off_action == "exit"
-    cand_off = strat.evaluate_precomputed_entry(pre, b_idx, cfg_env, bench_close=spy_bear)
-    assert cand_off is not None and cand_off["regime_ok"] is True
-    monkeypatch.setenv("TM_RANK_MODE", "bogus")
-    with pytest.raises(ValueError, match="TM_RANK_MODE"):
-        strat.prepare_config()
+    assert cfg_env.fast_sma == 40
+    assert cfg_env.slow_sma == 180
+    assert cfg_env.vol_window == 15
+    assert cfg_env.vol_cap == pytest.approx(0.25)
+    assert cfg_env.vol_hyst == pytest.approx(0.02)
 
 
-def test_trend_momentum_rank_buffer_hysteresis_and_month_start_calendar():
-    from strategies.trend_momentum import TrendMomentumConfig, TrendMomentumStrategy
+def test_regime_leverage_manage_position_exit_reasons():
+    from strategies.regime_leverage import QldQqqGldShyStrategy
 
-    strat = TrendMomentumStrategy()
-    cfg = TrendMomentumConfig(max_open_positions=2, rank_hold_mult=2.0)  # hold limit = 4
+    closes, idx_calm, _, idx_high_vol, idx_bear = _make_regime_closes()
+    dates = pd.bdate_range("2023-01-02", periods=len(closes))
+    qqq_df = _build_etf_df("QQQ", closes, dates=dates)
+    strat = QldQqqGldShyStrategy()
+    cfg = strat.prepare_config()
+    strat.set_qqq_data(qqq_df)
 
-    # Non-rebalance day returns no review tickers
-    q_mid = pd.DataFrame({"Date": pd.to_datetime(["2025-04-02", "2025-04-03"]), "Close": [450.0, 452.0]})
-    strat.set_qqq_data(q_mid)
-    assert strat.positions_needing_rank_review([{"ticker": "AAA"}], cfg) == []
-
-    # Month-start day reviews all non-sweep stock holdings
-    q_start = pd.DataFrame({"Date": pd.to_datetime(["2025-03-31", "2025-04-01"]), "Close": [450.0, 452.0]})
-    strat.set_qqq_data(q_start)
-    due = [{"ticker": "KEEP"}, {"ticker": "DECAY"}, {"ticker": "BROKEN"}]
-    assert strat.positions_needing_rank_review(due + [{"ticker": "QQQ", "is_cash_sweep": True}], cfg) == ["KEEP", "DECAY", "BROKEN"]
-
-    ranked = [
-        {"ticker": "NEW1", "rank_score": 3.0},
-        {"ticker": "NEW2", "rank_score": 2.5},
-        {"ticker": "NEW3", "rank_score": 2.0},
-        {"ticker": "KEEP", "rank_score": 1.8},   # rank 4 == hold_limit -> HOLD
-        {"ticker": "DECAY", "rank_score": 1.5},  # rank 5 > hold_limit -> RANK_DECAY_EXIT
-    ]
-    exits, reviewed = strat.select_rank_decay_exits(due, ranked, cfg)
-    assert reviewed == {"KEEP", "DECAY", "BROKEN"}
-    assert "KEEP" not in exits
-    assert exits["DECAY"] == "RANK_DECAY_EXIT"
-    assert exits["BROKEN"] == "TREND_BREAK_SMA200"
-
-    # risk_off_action='exit' exits all holdings when the universe signals regime_ok=False
-    cfg_ro_exit = TrendMomentumConfig(max_open_positions=2, rank_hold_mult=2.0, risk_off_action="exit")
-    ranked_bear = [{**c, "regime_ok": False} for c in ranked]
-    exits_ro, _ = strat.select_rank_decay_exits(due, ranked_bear, cfg_ro_exit)
-    assert exits_ro == {
-        "KEEP": "SPY_RISK_OFF_EXIT",
-        "DECAY": "SPY_RISK_OFF_EXIT",
-        "BROKEN": "SPY_RISK_OFF_EXIT",
-    }
+    # Holding QLD during calm bull -> HOLD
+    assert strat.manage_position({"ticker": "QLD"}, pd.DataFrame(), dates[idx_calm], cfg) is None
+    # Holding QLD during high-vol bull -> EXIT to QQQ
+    ex_hv = strat.manage_position({"ticker": "QLD"}, pd.DataFrame(), dates[idx_high_vol], cfg)
+    assert ex_hv == {"exit": True, "exit_reason": "REGIME_TO_QQQ"}
+    # Holding QQQ during high-vol bull -> HOLD
+    assert strat.manage_position({"ticker": "QQQ"}, pd.DataFrame(), dates[idx_high_vol], cfg) is None
+    # Holding QQQ during death cross -> EXIT to defensive
+    ex_def = strat.manage_position({"ticker": "QQQ"}, pd.DataFrame(), dates[idx_bear], cfg)
+    assert ex_def == {"exit": True, "exit_reason": "REGIME_TO_DEFENSIVE"}
+    # Holding GLD / SHY during defensive -> HOLD
+    assert strat.manage_position({"ticker": "GLD"}, pd.DataFrame(), dates[idx_bear], cfg) is None
+    assert strat.manage_position({"ticker": "SHY"}, pd.DataFrame(), dates[idx_bear], cfg) is None
 
 
 def test_compact_v2_portfolio_state_round_trip(tmp_path):
     from portfolio_bot import create_empty_portfolio_state, load_portfolio_state, save_portfolio_state
 
-    state = create_empty_portfolio_state("daily", strategy_name="trend_momentum", account_id="trend_momentum")
+    state = create_empty_portfolio_state("daily", strategy_name="qld_qqq_gld_shy", account_id="qld_qqq_gld_shy")
     state["equity_curve"] = [
         {
             "date": f"2025-01-{d:02d}",
@@ -2280,7 +2268,7 @@ def test_compact_v2_portfolio_state_round_trip(tmp_path):
     # Original in-memory state must not be mutated
     assert isinstance(state["equity_curve"], list)
 
-    loaded = load_portfolio_state(str(compact_path), "daily", strategy_name="trend_momentum")
+    loaded = load_portfolio_state(str(compact_path), "daily", strategy_name="qld_qqq_gld_shy")
     assert isinstance(loaded["equity_curve"], list)
     assert len(loaded["equity_curve"]) == 20
     assert loaded["equity_curve"][0]["date"] == "2025-01-01"
@@ -2288,44 +2276,41 @@ def test_compact_v2_portfolio_state_round_trip(tmp_path):
     assert "benchmark_qqq_norm" not in loaded["equity_curve"][0]
 
 
-def test_trend_momentum_step_portfolio_session_risk_off_and_no_sweep():
-    from strategies.trend_momentum import TrendMomentumStrategy
+def test_regime_leverage_step_portfolio_session_rotations():
+    from strategies.regime_leverage import QldQqqGldShyStrategy
 
-    # Build fixtures extending to a second calendar month-start bar so the bear test runs on a fresh session
-    df_a_full = _build_trend_momentum_df("AAA", daily_drift=0.0022, n_bars=350)
-    df_b_full = _build_trend_momentum_df("BBB", daily_drift=0.0014, n_bars=350)
-    df_c_full = _build_trend_momentum_df("CCC", daily_drift=0.0020, n_bars=350)
-    dates_full = df_a_full["Date"]
-
-    # Locate the second-to-last and last month-start bars
-    mstarts = [
-        i for i in range(1, len(dates_full))
-        if (dates_full.iloc[i].year, dates_full.iloc[i].month) != (dates_full.iloc[i - 1].year, dates_full.iloc[i - 1].month)
-    ]
-    assert len(mstarts) >= 2
-    ms1, ms2 = mstarts[-2], mstarts[-1]
-    sess_1 = dates_full.iloc[ms1]
-    sess_2 = dates_full.iloc[ms2]
-
-    df_a1, df_b1 = df_a_full.iloc[: ms1 + 1].copy(), df_b_full.iloc[: ms1 + 1].copy()
-    df_a1.attrs["ticker"], df_b1.attrs["ticker"] = "AAA", "BBB"
-    spy_bull = pd.DataFrame({"Date": dates_full.iloc[: ms1 + 1], "Close": np.linspace(300.0, 450.0, ms1 + 1)})
-    qqq_1 = spy_bull.copy()
-
+    closes, idx_calm, _, idx_high_vol, idx_bear = _make_regime_closes()
+    dates = pd.bdate_range("2023-01-02", periods=len(closes))
     fx = FxRateProvider(
         preload_history=False,
-        static_rates={d.strftime("%Y-%m-%d"): 3.60 for d in dates_full},
+        static_rates={d.strftime("%Y-%m-%d"): 3.60 for d in dates},
     )
-    strat = TrendMomentumStrategy()
+    strat = QldQqqGldShyStrategy()
     cfg = strat.prepare_config()
+    tickers, sector_map = strat.custom_universe(cfg)
 
-    state = create_empty_portfolio_state("daily", strategy_name="trend_momentum", account_id="trend_momentum")
-    out = step_portfolio_session(
+    def _market_slice(end_idx: int) -> tuple[dict[str, pd.DataFrame], pd.DataFrame, pd.DataFrame]:
+        sub_dates = dates[: end_idx + 1]
+        sub_c = closes[: end_idx + 1]
+        mkt = {
+            "QQQ": _build_etf_df("QQQ", sub_c, dates=sub_dates),
+            "QLD": _build_etf_df("QLD", sub_c * 0.5, dates=sub_dates),
+            "GLD": _build_etf_df("GLD", np.full(len(sub_c), 200.0), dates=sub_dates),
+            "SHY": _build_etf_df("SHY", np.full(len(sub_c), 80.0), dates=sub_dates),
+        }
+        spy_df = mkt["QQQ"][["Date", "Close"]].copy()
+        qqq_df = mkt["QQQ"][["Date", "Close"]].copy()
+        return mkt, spy_df, qqq_df
+
+    # 1) Calm bull -> allocates ~100% to QLD with initial_stop == 0.0
+    state = create_empty_portfolio_state("daily", strategy_name=strat.name, account_id=strat.name)
+    mkt_1, spy_1, qqq_1 = _market_slice(idx_calm)
+    out_calm = step_portfolio_session(
         state=state,
-        session_date=sess_1,
-        raw_market_data={"AAA": df_a1, "BBB": df_b1},
-        sector_map={"AAA": "Technology", "BBB": "Healthcare"},
-        spy_bars=spy_bull,
+        session_date=dates[idx_calm],
+        raw_market_data=mkt_1,
+        sector_map=sector_map,
+        spy_bars=spy_1,
         sector_rs_map={},
         fx_provider=fx,
         cfg=cfg,
@@ -2335,26 +2320,17 @@ def test_trend_momentum_step_portfolio_session_risk_off_and_no_sweep():
         strategy=strat,
         qqq_bars=qqq_1,
     )
-    opened = [p["ticker"] for p in out["open_positions"]]
-    assert set(opened) == {"AAA", "BBB"}
-    assert all(not p.get("is_cash_sweep") for p in out["open_positions"])
-    assert all(p["pattern_type"] == "TREND_MOMENTUM" for p in out["open_positions"])
+    assert [p["ticker"] for p in out_calm["open_positions"]] == ["QLD"]
+    assert out_calm["open_positions"][0]["initial_stop"] == 0.0
 
-    # Next month-start in bear market (SPY <= SMA200): intact leaders stay open and NO new buys happen
-    df_a2 = df_a_full.iloc[: ms2 + 1].copy()
-    df_b2 = df_b_full.iloc[: ms2 + 1].copy()
-    df_c2 = df_c_full.iloc[: ms2 + 1].copy()
-    df_a2.attrs["ticker"], df_b2.attrs["ticker"], df_c2.attrs["ticker"] = "AAA", "BBB", "CCC"
-    spy_bear_vals = np.concatenate([np.full(ms2, 450.0), [300.0]])
-    spy_bear = pd.DataFrame({"Date": dates_full.iloc[: ms2 + 1], "Close": spy_bear_vals})
-    qqq_2 = pd.DataFrame({"Date": dates_full.iloc[: ms2 + 1], "Close": np.linspace(300.0, 460.0, ms2 + 1)})
-
-    out_bear = step_portfolio_session(
-        state=out,
-        session_date=sess_2,
-        raw_market_data={"AAA": df_a2, "BBB": df_b2, "CCC": df_c2},
-        sector_map={"AAA": "Technology", "BBB": "Healthcare", "CCC": "Industrials"},
-        spy_bars=spy_bear,
+    # 2) High-vol bull -> exits QLD and rotates same session into QQQ (1x)
+    mkt_2, spy_2, qqq_2 = _market_slice(idx_high_vol)
+    out_hv = step_portfolio_session(
+        state=out_calm,
+        session_date=dates[idx_high_vol],
+        raw_market_data=mkt_2,
+        sector_map=sector_map,
+        spy_bars=spy_2,
         sector_rs_map={},
         fx_provider=fx,
         cfg=cfg,
@@ -2364,9 +2340,29 @@ def test_trend_momentum_step_portfolio_session_risk_off_and_no_sweep():
         strategy=strat,
         qqq_bars=qqq_2,
     )
-    opened_bear = [p["ticker"] for p in out_bear["open_positions"]]
-    assert set(opened_bear) == {"AAA", "BBB"}
-    assert "CCC" not in opened_bear
+    assert [p["ticker"] for p in out_hv["open_positions"]] == ["QQQ"]
+    assert any(t["ticker"] == "QLD" and t["exit_reason"] == "REGIME_TO_QQQ" for t in out_hv["closed_trades"])
+
+    # 3) Death cross -> exits QQQ and rotates same session into 50% GLD / 50% SHY
+    mkt_3, spy_3, qqq_3 = _market_slice(idx_bear)
+    out_def = step_portfolio_session(
+        state=out_hv,
+        session_date=dates[idx_bear],
+        raw_market_data=mkt_3,
+        sector_map=sector_map,
+        spy_bars=spy_3,
+        sector_rs_map={},
+        fx_provider=fx,
+        cfg=cfg,
+        is_backtest=True,
+        allow_new_entries=True,
+        log_verbose=False,
+        strategy=strat,
+        qqq_bars=qqq_3,
+    )
+    assert set(p["ticker"] for p in out_def["open_positions"]) == {"GLD", "SHY"}
+    assert any(t["ticker"] == "QQQ" and t["exit_reason"] == "REGIME_TO_DEFENSIVE" for t in out_def["closed_trades"])
+    assert all(tk in tickers for tk in ["QQQ", "QLD", "GLD", "SHY"])
 
 
 
