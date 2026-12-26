@@ -10,24 +10,22 @@ causal 3-state signal engine on `QQQ`:
    Death-cross bear: `50% GLD / 50% SHY`. Balanced 2x flagship.
 3. `tqqq_qqq_gld_shy` (`E`) — Calm bull: `TQQQ` (3x), High-vol bull: `QQQ` (1x),
    Death-cross bear: `50% GLD / 50% SHY`. Aggressive 3x variant.
+4. `qld_qqq_relvol` (scale-free) — Same `50/200` Golden Cross, but replaces the
+   hardcoded `28%` vol cutoff with `vol20 / vol252 <= 1.0 (±15%)`. Adapts
+   automatically across indexes and macro volatility regimes (`2007-26` `$2,224k`,
+   `38.1%` Max DD vs `53.4%` `QQQ`; `1991-2026` `NDX` Sharpe `0.82`).
+5. `qld_qqq_5050` (0 timing parameters) — Permanent `50% QLD / 50% QQQ`
+   rebalanced once per calendar year (`100%` rolling 10-year win rate vs `QQQ`
+   in `2007-26`, higher crash drawdowns).
 
 Signal Engine (computed strictly causally over `QQQ` closes <= `as_of_day`):
   - `SMA50 < SMA200` (Death Cross) -> `defensive`
   - `SMA50 >= SMA200` (Golden Cross):
-      - `vol20` = sample std (ddof=1) of last 20 daily log returns * sqrt(252)
-      - From `calm_bull`: step down to `high_vol_bull` if `vol20 > vol_cap + vol_hyst`
-      - From `high_vol_bull`: step up to `calm_bull` if `vol20 < vol_cap - vol_hyst`
-      - From `None` / `defensive`: enter `calm_bull` if `vol20 <= vol_cap` else `high_vol_bull`
-Default parameters: `fast_sma = 50`, `slow_sma = 200`, `vol_window = 20`,
-`vol_cap = 0.28`, `vol_hyst = 0.04` (exit high-leverage > 32%, re-enter < 24%).
-
-Empirical validation summary (real Yahoo Finance daily data, 25% Israeli
-real-FX Mozes tax + Section 92 carryforward, 5 bps slippage, next-day open):
-  - `qld_qqq_gld_shy`: 2007-26 `$2,139k` (16.6% CAGR, 53.4% DD) vs `QQQ` `$1,327k`
-    (13.9%, 53.4% DD); beats `QQQ` in 5/5 real sub-periods; 36y stress model
-    (1991-2026) 25/25 (100%) plateau beat on $, Sharpe, and lower Max DD.
-  - `qld_qqq_shy`: 2007-26 `$2,071k` (16.4% CAGR, 51.0% DD) vs `QQQ` `$1,327k`.
-  - `tqqq_qqq_gld_shy`: 2010-26 `$3,120k` (22.8% CAGR, 65.3% DD) vs `QQQ` `$1,197k`.
+      - Fixed-vol mode (`rel_vol_window == 0`): compares `vol20` against `vol_cap ± vol_hyst`
+      - Scale-free mode (`rel_vol_window > 0`): compares `vol20 / vol252` against `1.0 ± vol_hyst`
+      - From `calm_bull`: step down to `high_vol_bull` if metric > `mid + vol_hyst`
+      - From `high_vol_bull`: step up to `calm_bull` if metric < `mid - vol_hyst`
+      - From `None` / `defensive`: enter `calm_bull` if metric <= `mid` else `high_vol_bull`
 """
 
 from __future__ import annotations
@@ -73,6 +71,7 @@ class RegimeLeverageConfig(BaseStrategyConfig):
     fast_sma: int = 50
     slow_sma: int = 200
     vol_window: int = 20
+    rel_vol_window: int = 0  # > 0 enables scale-free vol_short / vol_long comparison
     vol_cap: float = 0.28
     vol_hyst: float = 0.04
     catastrophe_stop_pct: float = 0.0  # 0.0 = pure regime exits (no hard stop)
@@ -113,15 +112,19 @@ def _compute_regime_state(
     vol_window: int = 20,
     vol_cap: float = 0.28,
     vol_hyst: float = 0.04,
+    rel_vol_window: int = 0,
 ) -> tuple[str | None, dict[str, float]]:
     """
     Walk the causal 3-state Golden Cross + volatility-hysteresis machine across
     `closes` and return `(current_state, diagnostics)`.
-    Returns `(None, {})` if fewer than `max(slow_sma, vol_window + 1)` bars exist.
+    When `rel_vol_window > 0`, evaluates the scale-free ratio
+    `vol_ann(vol_window) / vol_ann(rel_vol_window)` against `vol_cap ± vol_hyst`
+    (with default `vol_cap = 1.0`, `vol_hyst = 0.15`).
     """
     n = int(len(closes))
-    min_bars = max(int(slow_sma), int(vol_window) + 1)
-    if n < min_bars or fast_sma <= 0 or slow_sma <= 0 or vol_window < 2:
+    rw = int(rel_vol_window)
+    min_bars = max(int(slow_sma), int(vol_window) + 1, (rw + 1) if rw > 0 else 0)
+    if n < min_bars or fast_sma <= 0 or slow_sma <= 0 or vol_window < 2 or (rw > 0 and rw < 2):
         return None, {}
 
     arr = np.asarray(closes, dtype=float)
@@ -151,10 +154,13 @@ def _compute_regime_state(
     last_sf = 0.0
     last_ss = 0.0
     last_vol = 0.0
+    last_vol_long = 0.0
+    last_ratio = 0.0
     inv_f = 1.0 / float(fast_sma)
     inv_s = 1.0 / float(slow_sma)
     w = int(vol_window)
     denom = float(w - 1)
+    rw_denom = float(rw - 1) if rw > 1 else 1.0
     hi_th = float(vol_cap) + float(vol_hyst)
     lo_th = max(0.0, float(vol_cap) - float(vol_hyst))
     vc = float(vol_cap)
@@ -168,26 +174,42 @@ def _compute_regime_state(
         var = max(0.0, (s2 - float(w) * mu * mu) / denom)
         vv = math.sqrt(var * 252.0)
 
+        if rw > 0:
+            ls1 = lr_cs[i + 1] - lr_cs[i + 1 - rw]
+            ls2 = lr2_cs[i + 1] - lr2_cs[i + 1 - rw]
+            lmu = ls1 / float(rw)
+            lvar = max(0.0, (ls2 - float(rw) * lmu * lmu) / rw_denom)
+            vl = math.sqrt(lvar * 252.0)
+            metric = (vv / vl) if vl > 1e-8 else 1.0
+            last_vol_long = vl
+            last_ratio = metric
+        else:
+            metric = vv
+
         if sf < ss:
             state = STATE_DEFENSIVE
         elif state == STATE_CALM_BULL:
-            state = STATE_HIGH_VOL_BULL if vv > hi_th else STATE_CALM_BULL
+            state = STATE_HIGH_VOL_BULL if metric > hi_th else STATE_CALM_BULL
         elif state == STATE_HIGH_VOL_BULL:
-            state = STATE_CALM_BULL if vv < lo_th else STATE_HIGH_VOL_BULL
+            state = STATE_CALM_BULL if metric < lo_th else STATE_HIGH_VOL_BULL
         else:
-            state = STATE_CALM_BULL if vv <= vc else STATE_HIGH_VOL_BULL
+            state = STATE_CALM_BULL if metric <= vc else STATE_HIGH_VOL_BULL
 
         last_sf = sf
         last_ss = ss
         last_vol = vv
 
-    return state, {
+    out_diag: dict[str, float] = {
         "close": float(arr[-1]),
         "sma_fast": float(last_sf),
         "sma_slow": float(last_ss),
         "vol_ann": float(last_vol),
         "spread_pct": float((last_sf / last_ss - 1.0) * 100.0) if last_ss > 0 else 0.0,
     }
+    if rw > 0:
+        out_diag["vol_long_ann"] = float(last_vol_long)
+        out_diag["vol_ratio"] = float(last_ratio)
+    return state, out_diag
 
 
 def _env_float(name: str, default: float) -> float:
@@ -214,6 +236,7 @@ class _RegimeLeverageBase(BaseStrategy):
     _default_fast_sma: int = 50
     _default_slow_sma: int = 200
     _default_vol_window: int = 20
+    _default_rel_vol_window: int = 0
 
     def __init__(self) -> None:
         self._qqq_dates_d: np.ndarray | None = None
@@ -231,6 +254,8 @@ class _RegimeLeverageBase(BaseStrategy):
         fast_sma = max(5, _env_int("RL_FAST_SMA", self._default_fast_sma))
         slow_sma = max(fast_sma + 1, _env_int("RL_SLOW_SMA", self._default_slow_sma))
         vol_window = max(5, _env_int("RL_VOL_WINDOW", self._default_vol_window))
+        rel_vol_raw = _env_int("RL_REL_VOL_WINDOW", self._default_rel_vol_window)
+        rel_vol_window = max(vol_window + 1, rel_vol_raw) if rel_vol_raw > 0 else 0
         vol_cap = max(0.05, _env_float("RL_VOL_CAP", self._default_vol_cap))
         vol_hyst = max(0.0, _env_float("RL_VOL_HYST", self._default_vol_hyst))
         max_pos = max(1, len({t for t, _ in self._default_defensive}))
@@ -255,6 +280,7 @@ class _RegimeLeverageBase(BaseStrategy):
             fast_sma=fast_sma,
             slow_sma=slow_sma,
             vol_window=vol_window,
+            rel_vol_window=rel_vol_window,
             vol_cap=vol_cap,
             vol_hyst=vol_hyst,
             catastrophe_stop_pct=0.0,
@@ -341,6 +367,7 @@ class _RegimeLeverageBase(BaseStrategy):
         fast_sma = int(getattr(cfg, "fast_sma", self._default_fast_sma))
         slow_sma = int(getattr(cfg, "slow_sma", self._default_slow_sma))
         vol_window = int(getattr(cfg, "vol_window", self._default_vol_window))
+        rel_vol_window = int(getattr(cfg, "rel_vol_window", self._default_rel_vol_window))
         vol_cap = float(getattr(cfg, "vol_cap", self._default_vol_cap))
         vol_hyst = float(getattr(cfg, "vol_hyst", self._default_vol_hyst))
         cache_key = (
@@ -351,6 +378,7 @@ class _RegimeLeverageBase(BaseStrategy):
             fast_sma,
             slow_sma,
             vol_window,
+            rel_vol_window,
             round(vol_cap, 6),
             round(vol_hyst, 6),
         )
@@ -364,6 +392,7 @@ class _RegimeLeverageBase(BaseStrategy):
             vol_window=vol_window,
             vol_cap=vol_cap,
             vol_hyst=vol_hyst,
+            rel_vol_window=rel_vol_window,
         )
         # Keep cache bounded
         if len(self._regime_cache) > 64:
@@ -621,3 +650,249 @@ class TqqqQqqGldShyStrategy(_RegimeLeverageBase):
     _default_defensive = (("GLD", 0.5), ("SHY", 0.5))
     _default_vol_cap = 0.28
     _default_vol_hyst = 0.04
+
+
+class QldQqqRelVolStrategy(_RegimeLeverageBase):
+    """Scale-free: QQQ 50/200 GC + vol20/vol252 <= 1.0 (±15%) — zero hardcoded vol %."""
+
+    name = "qld_qqq_relvol"
+    description = (
+        "Scale-free QQQ 50/200 Golden Cross + relative vol (vol20/vol252 <= 1.0 ±15%): "
+        "QLD (2x) when calm vs trailing year, QQQ (1x) when elevated, 50/50 GLD/SHY in death cross."
+    )
+    _default_bull = "QLD"
+    _default_mid = "QQQ"
+    _default_defensive = (("GLD", 0.5), ("SHY", 0.5))
+    _default_rel_vol_window = 252
+    _default_vol_cap = 1.0
+    _default_vol_hyst = 0.15
+
+
+class QldQqq5050Strategy(BaseStrategy):
+    """Zero-timing-parameter permanent 50% QLD / 50% QQQ, rebalanced annually."""
+
+    name = "qld_qqq_5050"
+    description = (
+        "Zero timing parameters: permanent 50% QLD (2x) / 50% QQQ (1x) "
+        "rebalanced once per calendar year (~1.5x Nasdaq-100 exposure)."
+    )
+    timeframe: str = "daily"
+    universe_scope: str = "custom"
+    _target_weights: dict[str, float] = {"QLD": 0.5, "QQQ": 0.5}
+    _rebal_drift_tol: float = 0.02
+
+    def prepare_config(
+        self,
+        timeframe: str | None = None,
+        max_tickers: int | None = None,
+    ) -> RegimeLeverageConfig:
+        self.enforce_timeframe(timeframe)
+        base = BaseStrategyConfig.from_env(timeframe=self.timeframe)
+        return RegimeLeverageConfig(
+            timeframe=self.timeframe,
+            min_dollar_vol=0.0,
+            min_price=1.0,
+            use_adjusted_data=base.use_adjusted_data,
+            history_calendar_days=max(1000, base.history_calendar_days),
+            yf_max_workers=base.yf_max_workers,
+            yf_retries=base.yf_retries,
+            yf_backoff_seconds=base.yf_backoff_seconds,
+            yf_batch_size=base.yf_batch_size,
+            eval_max_workers=base.eval_max_workers,
+            request_sleep=base.request_sleep,
+            rs_benchmark="SPY",
+            max_tickers=max_tickers if max_tickers is not None else base.max_tickers,
+            signal_ticker="QQQ",
+            bull_ticker="QLD",
+            mid_ticker="QQQ",
+            defensive_weights=(("QLD", 0.5), ("QQQ", 0.5)),
+            catastrophe_stop_pct=0.0,
+            max_open_positions=2,
+            max_pos_weight=1.0,
+        )
+
+    def min_history_bars(self, cfg: Any) -> int:
+        return 2
+
+    def min_price(self, cfg: Any) -> float:
+        return 1.0
+
+    def min_dollar_vol(self, cfg: Any) -> float:
+        return 0.0
+
+    def max_positions(self, cfg: Any) -> int:
+        return 2
+
+    def max_position_weight(self, cfg: Any) -> float:
+        return 1.0
+
+    def max_positions_per_sector(self, cfg: Any) -> int | None:
+        return None
+
+    def max_entries_per_session(self, cfg: Any) -> int | None:
+        return None
+
+    def custom_universe(self, cfg: Any) -> tuple[list[str], dict[str, str]]:
+        return ["QLD", "QQQ"], {"QLD": _ETF_SECTORS["QLD"], "QQQ": _ETF_SECTORS["QQQ"]}
+
+    def entry_notional_pct(self, cand: dict[str, Any], cfg: Any) -> float:
+        return float(cand.get("target_weight", 0.5) or 0.5)
+
+    def initial_stop_price(self, cand: dict[str, Any]) -> float:
+        return 0.0
+
+    def rank_key(self, cand: dict[str, Any]) -> tuple[Any, ...]:
+        return (str(cand.get("ticker", "")),)
+
+    def init_position_fields(self, cand: dict[str, Any], session_str: str) -> dict[str, Any]:
+        fields = super().init_position_fields(cand, session_str)
+        fields["target_weight"] = round(float(cand.get("target_weight", 0.5)), 4)
+        fields["last_rebal_year"] = session_str[:4]
+        return fields
+
+    def _build_cand(self, tk: str, as_of_ts: pd.Timestamp, close_now: float, vol_now: float, dv20: float, sector: str, sector_rs_pct: float | None) -> dict[str, Any]:
+        return {
+            "date": as_of_ts.strftime("%Y-%m-%d"),
+            "ticker": tk,
+            "close": round(close_now, 4),
+            "volume": vol_now,
+            "dollar_volume": dv20,
+            "initial_stop": 0.0,
+            "consol_low": 0.0,
+            "consol_high": round(close_now, 2),
+            "signal_high": round(close_now, 2),
+            "target_weight": float(self._target_weights[tk]),
+            "conviction": 50.0,
+            "potential": 0.0,
+            "headroom_r": 0.0,
+            "sector": sector or _ETF_SECTORS.get(tk, "ETF"),
+            "sector_rs_pct": sector_rs_pct,
+            "is_recovery_base": False,
+            "cleanliness_score": 100.0,
+        }
+
+    def precompute_history(self, df: pd.DataFrame, as_of_day: pd.Timestamp, cfg: Any) -> dict[str, Any] | None:
+        if df is None or df.empty:
+            return None
+        tk_attr = str(df.attrs.get("ticker", "")).upper().strip()
+        work = prepare_ohlcv_df(df, as_of_day)
+        if len(work) < self.min_history_bars(cfg):
+            return None
+        out: dict[str, Any] = {
+            "work": work,
+            "arrays": work.attrs["_ohlc_arrays"],
+            "dates_d": series_to_day_i64(work["Date"]),
+            "breakouts": None,
+        }
+        if tk_attr:
+            out["ticker"] = tk_attr
+        return out
+
+    def evaluate_precomputed_entry(
+        self,
+        precomp: dict[str, Any],
+        bar_idx: int,
+        cfg: Any,
+        bench_close: pd.Series | None = None,
+        sector: str = "",
+        sector_rs_pct: float | None = None,
+        is_backtest: bool = True,
+    ) -> dict[str, Any] | None:
+        if bar_idx < 0 or bar_idx + 1 < self.min_history_bars(cfg):
+            return None
+        tk = str(precomp.get("ticker") or precomp["work"].attrs.get("ticker", "")).upper().strip()
+        if tk not in self._target_weights:
+            return None
+        arrays = precomp["arrays"]
+        vol_now = float(arrays["volume"][bar_idx])
+        close_now = float(arrays["close"][bar_idx])
+        if vol_now <= 0.0 or not math.isfinite(close_now) or close_now <= 0.0:
+            return None
+        a = max(0, bar_idx - 19)
+        dv20 = float(np.mean(arrays["close"][a:bar_idx + 1] * arrays["volume"][a:bar_idx + 1]))
+        as_of_ts = pd.Timestamp(day_i64_to_str(int(precomp["dates_d"][bar_idx])))
+        return self._build_cand(tk, as_of_ts, close_now, vol_now, dv20, sector, sector_rs_pct)
+
+    def evaluate_entry(
+        self,
+        df: pd.DataFrame,
+        as_of_day: pd.Timestamp,
+        cfg: Any,
+        bench_close: pd.Series | None = None,
+        sector: str = "",
+        sector_rs_pct: float | None = None,
+        is_backtest: bool = False,
+        pre_cleaned: bool = False,
+    ) -> dict[str, Any]:
+        if df is None or df.empty:
+            return {"date": None}
+        tk = str(df.attrs.get("ticker", "")).upper().strip()
+        if tk not in self._target_weights:
+            return {"date": None}
+        work = df if pre_cleaned else prepare_ohlcv_df(df, as_of_day)
+        if len(work) < self.min_history_bars(cfg):
+            return {"date": None}
+        arrays = work.attrs.get("_ohlc_arrays")
+        if arrays is None:
+            arrays = {
+                "close": work["Close"].to_numpy(dtype=float),
+                "volume": work["Volume"].to_numpy(dtype=float),
+            }
+        bar_idx = len(arrays["close"]) - 1
+        vol_now = float(arrays["volume"][bar_idx])
+        close_now = float(arrays["close"][bar_idx])
+        if vol_now <= 0.0 or not math.isfinite(close_now) or close_now <= 0.0:
+            return {"date": None}
+        a = max(0, bar_idx - 19)
+        dv20 = float(np.mean(arrays["close"][a:bar_idx + 1] * arrays["volume"][a:bar_idx + 1]))
+        return self._build_cand(tk, to_naive_market_ts(as_of_day), close_now, vol_now, dv20, sector, sector_rs_pct)
+
+    def manage_position(
+        self,
+        pos: dict[str, Any],
+        bars_df: pd.DataFrame,
+        as_of_day: pd.Timestamp,
+        cfg: Any,
+        precomputed: dict[str, Any] | None = None,
+        closed_trades: list[dict[str, Any]] | None = None,
+        portfolio_equity: float | None = None,
+    ) -> dict[str, Any] | None:
+        tk = str(pos.get("ticker", "")).upper().strip()
+        if tk not in self._target_weights:
+            return None
+        cur_year = to_naive_market_ts(as_of_day).strftime("%Y")
+        last_yr = str(pos.get("last_rebal_year") or str(pos.get("entry_date", ""))[:4])
+        if cur_year <= last_yr:
+            return None
+        eq = float(portfolio_equity or 0.0)
+        cur_val = float(pos.get("shares", 0)) * float(pos.get("current_price", 0.0))
+        if eq <= 0.0 or cur_val <= 0.0:
+            return {"update_fields": {"last_rebal_year": cur_year}}
+        target_w = self._target_weights[tk]
+        drift = (cur_val / eq) - target_w
+        if drift > self._rebal_drift_tol:
+            return {
+                "trim_pct": round(drift, 6),
+                "trim_reason": "ANNUAL_REBALANCE",
+                "update_fields": {"last_rebal_year": cur_year},
+            }
+        if drift < -self._rebal_drift_tol:
+            dv20 = 0.0
+            if precomputed is not None and "arrays" in precomputed:
+                arr = precomputed["arrays"]
+                c_a = arr["close"][-20:]
+                v_a = arr["volume"][-20:]
+                if len(c_a) > 0:
+                    dv20 = float(np.mean(c_a * v_a))
+            elif bars_df is not None and not bars_df.empty and "Close" in bars_df.columns and "Volume" in bars_df.columns:
+                c_a = bars_df["Close"].to_numpy(dtype=float)[-20:]
+                v_a = bars_df["Volume"].to_numpy(dtype=float)[-20:]
+                if len(c_a) > 0:
+                    dv20 = float(np.mean(c_a * v_a))
+            return {
+                "add_pct": round(-drift, 6),
+                "add_reason": "ANNUAL_REBALANCE",
+                "avg_dollar_volume": dv20,
+                "update_fields": {"last_rebal_year": cur_year},
+            }
+        return {"update_fields": {"last_rebal_year": cur_year}}

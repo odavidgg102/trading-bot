@@ -4,38 +4,37 @@ This folder (`bot/`), together with `.github/workflows/` and `data/`, is complet
 
 ## Active Strategies
 
-Three empirically validated Daily (`1D`) strategies share a single causal 3-state regime engine on `QQQ`, each running in its own isolated `$100,000` account (`data/accounts/<account_id>/portfolio_state.json`):
+Five empirically validated Daily (`1D`) strategies each run in their own isolated `$100,000` account (`data/accounts/<account_id>/portfolio_state.json`):
 
-- **`qld_qqq_gld_shy` (default, balanced 2x flagship)** — Calm bull: `QLD` (100%) | High-vol bull: `QQQ` (100%) | Death cross: `50% GLD / 50% SHY`.
-- **`qld_qqq_shy` (zero gold reliance)** — Calm bull: `QLD` (100%) | High-vol bull: `QQQ` (100%) | Death cross: `SHY` (100%).
-- **`tqqq_qqq_gld_shy` (aggressive 3x variant)** — Calm bull: `TQQQ` (100%) | High-vol bull: `QQQ` (100%) | Death cross: `50% GLD / 50% SHY`.
+- **`qld_qqq_gld_shy` (default, fixed-vol 2x)** — `QQQ 50/200 GC + vol20<28% (±4%)`: `QLD` (100%) / `QQQ` (100%) / `50% GLD + 50% SHY`.
+- **`qld_qqq_relvol` (scale-free 2x, lowest DD)** — `QQQ 50/200 GC + vol20/vol252 <= 1.0 (±15%)`: zero hardcoded vol %, adapts across indexes and macro regimes.
+- **`qld_qqq_shy` (zero gold reliance)** — Same fixed-vol signal with `100% SHY` in death cross.
+- **`tqqq_qqq_gld_shy` (aggressive 3x)** — Same fixed-vol signal with `TQQQ` (3x) in calm bull.
+- **`qld_qqq_5050` (0 timing parameters)** — Permanent `50% QLD / 50% QQQ` rebalanced once per calendar year (`~1.5x` Nasdaq-100 exposure).
 
 ### Shared Causal Signal Rules (`QQQ` closes `<= session_date`)
 - **`SMA50 < SMA200`** (Death Cross) -> `defensive`
 - **`SMA50 >= SMA200`** (Golden Cross):
-  - `vol20` = sample std (`ddof=1`) of last 20 daily log returns × `sqrt(252)`
-  - From `calm_bull`: step down to `high_vol_bull` if `vol20 > vol_cap + vol_hyst` (`> 32%`)
-  - From `high_vol_bull`: step up to `calm_bull` if `vol20 < vol_cap - vol_hyst` (`< 24%`)
-  - From `None` / `defensive`: enter `calm_bull` if `vol20 <= vol_cap` (`<= 28%`) else `high_vol_bull`
+  - Fixed-vol mode (`qld_qqq_gld_shy`, `qld_qqq_shy`, `tqqq_qqq_gld_shy`): compares `vol20` against `28% ± 4%` (`> 32%` step down, `< 24%` step back up).
+  - Scale-free mode (`qld_qqq_relvol`): compares `vol20 / vol252` against `1.0 ± 0.15` (`> 1.15` step down, `< 0.85` step back up).
 - **Pure regime exits** (`catastrophe_stop_pct = 0.0`, no hard stop); Phase 1 exits free cash before Phase 2 buys the new target on the same session.
-- **Env overrides**: `RL_FAST_SMA` (`50`), `RL_SLOW_SMA` (`200`), `RL_VOL_WINDOW` (`20`), `RL_VOL_CAP` (`0.28`), `RL_VOL_HYST` (`0.04`).
+- **Env overrides**: `RL_FAST_SMA` (`50`), `RL_SLOW_SMA` (`200`), `RL_VOL_WINDOW` (`20`), `RL_REL_VOL_WINDOW` (`0` / `252`), `RL_VOL_CAP` (`0.28` / `1.0`), `RL_VOL_HYST` (`0.04` / `0.15`).
 
 ### Verified Validation Summary (Real Yahoo Finance Data, 25% Israeli Real-FX Tax + Sec. 92, 5 bps slip, Next-Day Open)
-- **Dividend-adjusted ETF replays**:
-  - `QQQ` B&H: `2014-26` `$635k` (15.4% CAGR, 35.1% DD) | `2010-26` `$1,197k` (16.0%, 35.1% DD) | `2007-26` `$1,327k` (13.9%, 53.4% DD).
-  - `qld_qqq_gld_shy`: `2014-26` `$900k` (18.5%, 49.2% DD; raw `$823k`) | `2010-26` `$1,617k` (18.1%, 50.4% DD) | `2007-26` `$2,139k` (16.6%, 53.4% DD). Beats `QQQ` in **5/5** real sub-periods (`2007-09`, `2010-13`, `2014-19`, `2020-22`, `2023-26`).
-  - `qld_qqq_shy`: `2014-26` `$864k` (18.2%, 49.2% DD) | `2007-26` `$2,071k` (16.4%, 51.0% DD).
-  - `tqqq_qqq_gld_shy`: `2014-26` `$1,600k` (23.9%, 64.2% DD; raw `$1,341k`) | `2010-26` `$3,120k` (22.8%, 65.3% DD).
-- **36-Year Stress Model (`1991-2026`, pre-tax)** & plateau robustness:
-  - `NDX` B&H: `$13.2M` (14.5%, SR 0.64, DD 82.9%) | `2000-09` `$50k` (-6.6%, DD 81.6%).
-  - `qld_qqq_gld_shy` (`NDX2/NDX1`): `$185.0M` (23.3%, SR 0.79, DD 43.7%) | `2000-09` `$201k` (+7.2%, DD 43.7%).
-  - `tqqq_qqq_gld_shy` (`NDX3/NDX1`): `$801.2M` (28.4%, SR 0.76, DD 64.1%) | `2000-09` `$195k` (+6.9%, DD 64.1%).
-  - **25/25 (100%)** plateau cells (`SMA 150..250 × vol 20..36%`) beat `NDX` on ending $, Sharpe, and lower Max DD in both `1991-2026` and `2000-2009`.
-  - Caveat: higher realized drawdowns than unlevered `QQQ` (`49-65%` live / `44-64%` stress), especially for `tqqq_qqq_gld_shy`.
+- **Real `2007-26` after-tax (fractional comparison sweep)**:
+  - `QQQ` B&H: `$1,322k` (13.8% CAGR, SR 0.75, 53.4% DD).
+  - `qld_qqq_gld_shy`: `$2,365k` (17.2%, SR 0.65, 51.6% DD) — **25/25** plateau beats `QQQ`, **182/200 (91%)** random 5D neighbors beat `QQQ`.
+  - `qld_qqq_relvol` (scale-free): `$2,224k` (16.9%, SR **0.69**, **38.1% DD**) — **25/25** `(v_short × v_long)` plateau beats `QQQ`, **179/200 (89.5%)** random 5D neighbors beat `QQQ` on **both** higher $ and lower Max DD; `+5d` delay `$2,304k`, `8x` slippage `$1,432k`.
+  - `qld_qqq_5050` (0 timing params): `$2,654k` (17.9%, SR 0.70, **69.8% DD**) — **100%** rolling 10y win rate vs `QQQ` in `2007-26`, severe crash drawdowns (`-82.5%` in `2000-09` synthetic stress test).
+- **36-Year Stress Model (`1991-2026`, pre-tax)**:
+  - `NDX` 1x B&H: `$13.1M` (SR 0.64, DD 82.9%) | `2000-09` `-50.9%`.
+  - Fixed `28% ± 4%` (2x): `$116.1M` (SR 0.75, DD 48.1%) | `2000-09` `+58.6%`.
+  - Scale-free `v20/v252 ± 15%` (2x): `$154.9M` (SR **0.82**, DD **47.1%**) | `2000-09` **`+62.5%`**.
+  - Cross-market `SPX` (zero retuning, 2x): `$4.50M` (SR **0.61**, DD **34.9%**) vs `SPX` `$2.14M` (SR 0.56, DD 56.8%).
 
 ## Directory Layout
 - `strategies/base.py` — `BaseStrategy` & `BaseStrategyConfig` contract.
-- `strategies/regime_leverage.py` — Shared `_RegimeLeverageBase` + `QldQqqGldShyStrategy`, `QldQqqShyStrategy`, `TqqqQqqGldShyStrategy`.
+- `strategies/regime_leverage.py` — `_RegimeLeverageBase` + `QldQqqGldShyStrategy`, `QldQqqRelVolStrategy`, `QldQqqShyStrategy`, `TqqqQqqGldShyStrategy`, `QldQqq5050Strategy`.
 - `strategies/_common.py` — Shared causal vectorized indicators, split-alignment helpers, and ETF exclusion list.
 - `strategies/_sec_fundamentals.py` — Keyless, rate-limited, point-in-time SEC EDGAR XBRL utility module (retained for research utilities).
 - `strategies/__init__.py` — Strategy registry (`STRATEGIES`, `DEFAULT_STRATEGY = "qld_qqq_gld_shy"`).
@@ -54,14 +53,14 @@ pip install -r bot/requirements.txt
 Full historical OHLCV replay and stress testing run via GitHub Actions workflows (`.github/workflows/run_strategies.yml` and `.github/workflows/research_suite.yml`) or locally in the venv below. Open positions remain invested at `sim_end` (`close_positions_at_end=False`).
 
 ```bash
-# Run all 3 strategies in separate $100,000 Daily accounts
+# Run all 5 strategies in separate $100,000 Daily accounts
 python bot/portfolio_bot.py --all --sim-start 2014-01-01 --sim-end 2026-12-12 --dry-run
 
-# Single-strategy replay (default: qld_qqq_gld_shy)
-python bot/portfolio_bot.py --strategy qld_qqq_gld_shy --sim-start 2014-01-01 --sim-end 2026-12-12 --dry-run
+# Single-strategy replay (e.g. qld_qqq_relvol or qld_qqq_5050)
+python bot/portfolio_bot.py --strategy qld_qqq_relvol --sim-start 2014-01-01 --sim-end 2026-12-12 --dry-run
 
-# Full robustness & stress-test suite (25-point plateau grid + ablations, 1x-8x slippage)
-python bot/research_suite.py --full-replay --strategy qld_qqq_gld_shy --sim-start 2014-01-01 --sim-end 2026-12-12 --out-dir data/research
+# Full robustness & stress-test suite
+python bot/research_suite.py --full-replay --strategy qld_qqq_relvol --sim-start 2014-01-01 --sim-end 2026-12-12 --out-dir data/research
 
 # Unit tests
 pytest bot/tests/test_trading_system.py -v

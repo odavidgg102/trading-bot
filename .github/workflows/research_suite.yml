@@ -10,8 +10,10 @@ on:
         type: choice
         options:
           - qld_qqq_gld_shy
+          - qld_qqq_relvol
           - qld_qqq_shy
           - tqqq_qqq_gld_shy
+          - qld_qqq_5050
       sim_start:
         description: 'Simulation start date (YYYY-MM-DD)'
         required: true

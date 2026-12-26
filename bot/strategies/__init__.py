@@ -1,10 +1,14 @@
 """
 Strategy Registry (Per-Timeframe, Separate Accounts)
 ====================================================
-Registers the three empirically validated Golden Cross + volatility step-down
-strategies, each running inside its own isolated $100,000 Daily (1D) account
+Registers the five empirically validated strategies, each running inside its
+own isolated $100,000 Daily (1D) account
 (`data/accounts/<account_id>/portfolio_state.json`):
 
+- `qld_qqq_5050` — Zero timing parameters: permanent `50% QLD / 50% QQQ`,
+  rebalanced once per calendar year.
+- `qld_qqq_relvol` — Scale-free `QQQ 50/200 Golden Cross + vol20/vol252 <= 1.0 (±15%)`:
+  `QLD` (2x) calm / `QQQ` (1x) elevated / `50% GLD + 50% SHY` death cross.
 - `qld_qqq_shy` (`C-SHY`) — `QLD` (2x) calm bull / `QQQ` (1x) high-vol bull /
   `SHY` (100%) death-cross defensive (zero gold reliance).
 - `qld_qqq_gld_shy` (`C`, default) — `QLD` (2x) calm bull / `QQQ` (1x) high-vol
@@ -19,12 +23,16 @@ import os
 
 from strategies.base import VALID_TIMEFRAMES, BaseStrategy, BaseStrategyConfig
 from strategies.regime_leverage import (
+    QldQqq5050Strategy,
     QldQqqGldShyStrategy,
+    QldQqqRelVolStrategy,
     QldQqqShyStrategy,
     TqqqQqqGldShyStrategy,
 )
 
 STRATEGIES: dict[str, type[BaseStrategy]] = {
+    QldQqq5050Strategy.name: QldQqq5050Strategy,
+    QldQqqRelVolStrategy.name: QldQqqRelVolStrategy,
     QldQqqShyStrategy.name: QldQqqShyStrategy,
     QldQqqGldShyStrategy.name: QldQqqGldShyStrategy,
     TqqqQqqGldShyStrategy.name: TqqqQqqGldShyStrategy,

@@ -464,7 +464,7 @@ def test_close_all_positions_at_test_period_end():
 
 
 def test_built_in_strategies_registry_and_single_timeframe_enforcement():
-    expected = ["qld_qqq_gld_shy", "qld_qqq_shy", "tqqq_qqq_gld_shy"]
+    expected = ["qld_qqq_5050", "qld_qqq_gld_shy", "qld_qqq_relvol", "qld_qqq_shy", "tqqq_qqq_gld_shy"]
     assert DEFAULT_STRATEGY == "qld_qqq_gld_shy"
     assert list_strategies() == expected
     assert [s.name for s in get_all_strategies("daily")] == expected
@@ -2363,6 +2363,92 @@ def test_regime_leverage_step_portfolio_session_rotations():
     assert set(p["ticker"] for p in out_def["open_positions"]) == {"GLD", "SHY"}
     assert any(t["ticker"] == "QQQ" and t["exit_reason"] == "REGIME_TO_DEFENSIVE" for t in out_def["closed_trades"])
     assert all(tk in tickers for tk in ["QQQ", "QLD", "GLD", "SHY"])
+
+
+def test_qld_qqq_relvol_scale_free_ratio_and_env(monkeypatch):
+    from strategies.regime_leverage import (
+        STATE_CALM_BULL,
+        STATE_DEFENSIVE,
+        STATE_HIGH_VOL_BULL,
+        QldQqqRelVolStrategy,
+        _compute_regime_state,
+    )
+
+    strat = QldQqqRelVolStrategy()
+    cfg = strat.prepare_config()
+    assert strat.name == "qld_qqq_relvol"
+    assert cfg.rel_vol_window == 252
+    assert cfg.vol_cap == pytest.approx(1.0)
+    assert cfg.vol_hyst == pytest.approx(0.15)
+    assert strat.custom_universe(cfg)[0] == ["QQQ", "QLD", "GLD", "SHY"]
+
+    # Too short for trailing 252d vol baseline -> None
+    short_closes = np.array([100.0 * (1.001 ** i) for i in range(252)], dtype=float)
+    assert _compute_regime_state(short_closes, rel_vol_window=252)[0] is None
+
+    # First 250 bars slightly noisier baseline, last 20 bars calmer -> ratio < 0.85 (calm_bull)
+    closes = [100.0]
+    for i in range(250):
+        r = 0.012 if i % 2 == 0 else -0.010
+        closes.append(closes[-1] * math.exp(r))
+    for i in range(20):
+        r = 0.007 if i % 2 == 0 else -0.005
+        closes.append(closes[-1] * math.exp(r))
+    arr_calm = np.asarray(closes, dtype=float)
+    st_c, d_c = _compute_regime_state(arr_calm, rel_vol_window=252, vol_cap=1.0, vol_hyst=0.15)
+    assert st_c == STATE_CALM_BULL
+    assert d_c["vol_ratio"] < 0.85
+
+    # Inject 20 high-vol alternating bars (~40% vol -> ratio > 1.15) while SMA50 >= SMA200
+    for i in range(20):
+        r = 0.025 if i % 2 == 0 else -0.024
+        closes.append(closes[-1] * math.exp(r))
+    st_hv, d_hv = _compute_regime_state(np.asarray(closes, dtype=float), rel_vol_window=252, vol_cap=1.0, vol_hyst=0.15)
+    assert st_hv == STATE_HIGH_VOL_BULL
+    assert d_hv["vol_ratio"] > 1.15
+
+    # Sustained selloff drives SMA50 < SMA200 -> defensive
+    for _ in range(110):
+        closes.append(closes[-1] * 0.992)
+    st_d, _ = _compute_regime_state(np.asarray(closes, dtype=float), rel_vol_window=252, vol_cap=1.0, vol_hyst=0.15)
+    assert st_d == STATE_DEFENSIVE
+
+    monkeypatch.setenv("RL_REL_VOL_WINDOW", "180")
+    assert strat.prepare_config().rel_vol_window == 180
+
+
+def test_qld_qqq_5050_entries_and_annual_rebalance():
+    from strategies.regime_leverage import QldQqq5050Strategy
+
+    strat = QldQqq5050Strategy()
+    cfg = strat.prepare_config()
+    assert strat.name == "qld_qqq_5050"
+    assert strat.max_positions(cfg) == 2
+    assert strat.custom_universe(cfg)[0] == ["QLD", "QQQ"]
+
+    dates = pd.bdate_range("2025-12-20", periods=10)
+    qld_df = _build_etf_df("QLD", np.full(10, 100.0), dates=dates)
+    qqq_df = _build_etf_df("QQQ", np.full(10, 500.0), dates=dates)
+    c_qld = strat.evaluate_entry(qld_df, dates[-1], cfg)
+    c_qqq = strat.evaluate_entry(qqq_df, dates[-1], cfg)
+    assert c_qld["target_weight"] == pytest.approx(0.5)
+    assert c_qqq["target_weight"] == pytest.approx(0.5)
+    assert c_qld["initial_stop"] == 0.0
+
+    # Same calendar year -> no rebalance
+    pos_qld = {"ticker": "QLD", "shares": 650, "current_price": 100.0, "entry_date": "2025-01-02", "last_rebal_year": "2025"}
+    pos_qqq = {"ticker": "QQQ", "shares": 70, "current_price": 500.0, "entry_date": "2025-01-02", "last_rebal_year": "2025"}
+    assert strat.manage_position(pos_qld, qld_df, pd.Timestamp("2025-12-31"), cfg, portfolio_equity=100_000.0) is None
+
+    # New calendar year -> trims overweight QLD (65% -> 50%) and adds underweight QQQ (35% -> 50%)
+    res_qld = strat.manage_position(pos_qld, qld_df, pd.Timestamp("2026-01-02"), cfg, portfolio_equity=100_000.0)
+    res_qqq = strat.manage_position(pos_qqq, qqq_df, pd.Timestamp("2026-01-02"), cfg, portfolio_equity=100_000.0)
+    assert res_qld is not None and res_qld["trim_pct"] == pytest.approx(0.15)
+    assert res_qld["trim_reason"] == "ANNUAL_REBALANCE"
+    assert res_qld["update_fields"]["last_rebal_year"] == "2026"
+    assert res_qqq is not None and res_qqq["add_pct"] == pytest.approx(0.15)
+    assert res_qqq["add_reason"] == "ANNUAL_REBALANCE"
+    assert res_qqq["update_fields"]["last_rebal_year"] == "2026"
 
 
 
