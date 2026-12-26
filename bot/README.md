@@ -2,18 +2,28 @@
 
 This folder (`bot/`), together with `.github/workflows/` and `data/`, is completely independent from the Node/React dashboard. You can run it locally or on GitHub Actions using Python 3.11+ only.
 
-## Active Strategies
+## Active Strategy
 
-- **`reversal_breakout` (Daily `1D`, default)** — Strictly causal **Downtrend → No-New-Lows Squeeze Base → Breakout** turnaround strategy. Requires a sustained prior downtrend (`>=40` death-cross bars `SMA50 < SMA200` and `>=20%` peak-to-trough decline), no new 1-year low for at least `30` bars, two-scale volatility contraction (`BBW20 <= trailing 126d median` and `ATR14 < ATR252`), and a fresh close above the 20-day consolidation ceiling and `SMA200` with positive 6-month recovery drift (`RB_REQUIRE_POSITIVE_MOM=true`, `close[t] > close[t - 126]`). Ranks qualifying breakouts by **`ret_126 × (close / high_252)`** descending (pure recovery velocity × distance reclaimed toward the 52-week high, eliminating volatility-collapse buyout-pin bias). Runs concentrated top-10 sizing (`RB_MAX_POSITIONS=10`, `RB_RISK_PER_TRADE=0.02`, slot-balanced `RB_MAX_POSITION_WEIGHT=0.10` = same `20%` total risk heat), sweeps idle cash into **`QQQ`**, locks breakeven at **`+3.0R`** (`RB_BREAKEVEN_LOCK_R=3.0`), trails winners with a causal **`4.0× ATR14` ZigZag higher-swing-low stop** (`RB_TRAIL_ATR_MULT=4.0`), and exits flat/underwater dead money after **`90` bars** (`RB_DEAD_MONEY_BARS=90`). Supports an optional reversible entry toggle (`RB_ENTRY_MODE=breakout|retest`, default `breakout`; `RB_RETEST_WINDOW=15`) for A/B testing breakout-retest confirmation entries in GitHub Actions without changing the default baseline (`retest` uses a `base_high + 0.25×ATR14` pullback touch zone, requires a bullish upper-half defense close and `ATR14 < ATR252`, and invalidates on any close below the base midpoint).
+- **`trend_momentum` (Daily `1D`, sole strategy)** — Minimal-parameter, strictly causal **Risk-Adjusted 12-1 Cross-Sectional Trend Momentum** (Jegadeesh & Titman 1993; Blitz, Huij & Martens 2011; Faber 2007). Designed for real out-of-sample robustness across market regimes and low tax drag under Israeli 25% real-FX capital gains taxation.
+  - **6 core parameters (round textbook values)**:
+    1. `TM_MOM_LOOKBACK` (`252`) — 12-month momentum lookback.
+    2. `TM_SKIP_BARS` (`21`) — 1-month skip to avoid short-term reversal.
+    3. `TM_VOL_WINDOW` (`126`) — 6-month annualized realized log-return volatility normalizer (`TM_VOL_FLOOR=0.15` prevents buyout-pin zero-vol blowups).
+    4. `TM_SMA_WINDOW` (`200`) — Structural uptrend gate (`close > SMA200`) & monthly `SPY > SMA200` regime filter.
+    5. `TM_MAX_POSITIONS` (`10`) — Equal-weight `10%` target slots (`12%` initial cap; winners are never trimmed while trending).
+    6. `TM_RANK_HOLD_MULT` (`3.0`) — Monthly rank-buffer hysteresis (keep existing positions while ranked in the top `3 × 10 = 30` and `> SMA200`).
+  - **Guardrails & toggles**: `MIN_PRICE=10`, `MIN_DOLLAR_VOL=15M`, causal reverse-split zombie filter (`TM_MIN_CUM_SPLIT_FACTOR=0.05`), sector cap (`TM_MAX_PER_SECTOR=4`), hard catastrophe stop only (`TM_CATASTROPHE_STOP_PCT=0.25`), **no cash-sweep ETF** (`cash_sweep_ticker = None`), and ablation env toggles `TM_RANK_MODE=vol_adj|raw` and `TM_REGIME_MODE=spy_sma200|off`.
+  - **Risk-off handling**: On monthly rebalance days when `SPY <= SMA200`, new entries are halted without panic-liquidating intact trending leaders (avoiding premature tax realization on whipsaws).
 
 ## Directory Layout
 - `strategies/base.py` — `BaseStrategy` & `BaseStrategyConfig` contract.
-- `strategies/reversal_breakout.py` — `ReversalBreakoutStrategy` (`reversal_breakout`, Daily `1D`).
+- `strategies/trend_momentum.py` — `TrendMomentumStrategy` (`trend_momentum`, Daily `1D`).
 - `strategies/_common.py` — Shared causal vectorized indicators, split-alignment helpers, and ETF exclusion list.
-- `strategies/_sec_fundamentals.py` — Keyless, rate-limited, point-in-time SEC EDGAR XBRL `companyfacts` engine (`filed <= session_date`) with causal Piotroski F-Score (9 signals).
-- `strategies/__init__.py` — Strategy registry (`STRATEGIES`, `DEFAULT_STRATEGY = "reversal_breakout"`).
+- `strategies/_sec_fundamentals.py` — Keyless, rate-limited, point-in-time SEC EDGAR XBRL utility module (retained for research utilities).
+- `strategies/__init__.py` — Strategy registry (`STRATEGIES`, `DEFAULT_STRATEGY = "trend_momentum"`).
+- `research_suite.py` — Offline JSON audit & full-replay robustness suite (random-entry placebo, 27-point + ablation plateau grid, 1x–8x slippage stress, alternative universes, QQQ/SPY after-tax comparison).
 - `time_utils.py`, `scanner.py`, `israeli_tax.py`, `telegram_report.py`, `portfolio_bot.py` — Market data/universe engine, execution loop, Israeli Section 92 tax accounting, and Telegram/PNG alerts.
-- `tests/test_trading_system.py` — Core engine, Israeli tax, SEC EDGAR Piotroski causality, registry, and `reversal_breakout` `pytest` suite.
+- `tests/test_trading_system.py` — Core engine, Israeli tax, SEC EDGAR causality, registry, and `trend_momentum` `pytest` suite.
 
 ## Installation
 ```bash
@@ -23,11 +33,14 @@ pip install -r bot/requirements.txt
 ```
 
 ## Running Tests & Simulations
-Historical tests (`--as-of-date` and `--sim-start`/`--sim-end`) load point-in-time US equities and point-in-time SEC EDGAR filings without any paid API keys. Open positions remain invested at `sim_end` (`close_positions_at_end=False`).
+Full historical OHLCV replay and stress testing run via GitHub Actions workflows (`.github/workflows/run_strategies.yml` and `.github/workflows/research_suite.yml`) or locally in the venv below. Open positions remain invested at `sim_end` (`close_positions_at_end=False`).
 
 ```bash
-# Multi-year historical replay (once a strategy is registered)
-python bot/portfolio_bot.py --strategy <strategy_name> --sim-start 2014-01-02 --sim-end 2026-12-11 --dry-run
+# Multi-year historical replay
+python bot/portfolio_bot.py --strategy trend_momentum --sim-start 2014-01-01 --sim-end 2026-12-12 --dry-run
+
+# Full robustness & stress-test suite (placebo, 27-point plateau grid, 1x-8x slippage, universes)
+python bot/research_suite.py --full-replay --strategy trend_momentum --sim-start 2014-01-01 --sim-end 2026-12-12 --luck-runs 20 --out-dir data/research
 
 # Unit tests
 pytest bot/tests/test_trading_system.py -v

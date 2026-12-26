@@ -1,19 +1,14 @@
 """
 Strategy Registry (Per-Timeframe, Separate Account)
 ===================================================
-Registers active `BaseStrategy` implementations. Currently includes:
-- `reversal_breakout` (Daily 1D) — Downtrend → No-New-Lows Squeeze Base →
-  Breakout (`>=40` death-cross bars & `>=20%` decline, trough age `>=30b`,
-  `BBW20 <= med126` & `ATR14 < ATR252`, `close > 20b high & SMA200`, `ret_126 > 0`,
-  ranked by `excess_ret_126 × near_52w` or `rs_126_sharpe × near_52w` via `RB_RANK_MODE`,
-  `1.5%` risk / `15%` cap across `10` slots, net `+2.5R` breakeven lock +
-  `4.0× ATR14` ZigZag trail + `90b` dead-money time stop, `QQQ` sweep >= `max($10k, 5% equity)`).
-- `fundamental_turnaround` (Daily 1D) — Causal SEC EDGAR layer atop
-  `reversal_breakout` (`FT_MODE=boost` default scoring/distressed veto; `FT_MODE=strict`
-  hard F-Score/revenue/cash-flow gates for A/B testing).
+Registers the single active `BaseStrategy` implementation:
+- `trend_momentum` (Daily 1D) — Monthly 12-1 risk-adjusted cross-sectional
+  momentum (`close > SMA200`, `mom_12_1 > 0`, ranked by `mom_12_1 / max(vol_126, 0.15)`,
+  equal-weight top-10 `10%` target / `12%` initial cap, wide top-30 hold buffer,
+  monthly `SPY > SMA200` new-entry gate, `-25%` catastrophe stop, no cash-sweep churn).
 
-Each strategy runs on its fixed native timeframe inside its isolated $100,000
-account (`data/accounts/<account_id>/portfolio_state.json`).
+Runs on its fixed native timeframe inside its isolated $100,000 account
+(`data/accounts/<account_id>/portfolio_state.json`).
 """
 
 from __future__ import annotations
@@ -21,15 +16,13 @@ from __future__ import annotations
 import os
 
 from strategies.base import VALID_TIMEFRAMES, BaseStrategy, BaseStrategyConfig
-from strategies.fundamental_turnaround import FundamentalTurnaroundStrategy
-from strategies.reversal_breakout import ReversalBreakoutStrategy
+from strategies.trend_momentum import TrendMomentumStrategy
 
 STRATEGIES: dict[str, type[BaseStrategy]] = {
-    ReversalBreakoutStrategy.name: ReversalBreakoutStrategy,
-    FundamentalTurnaroundStrategy.name: FundamentalTurnaroundStrategy,
+    TrendMomentumStrategy.name: TrendMomentumStrategy,
 }
 
-DEFAULT_STRATEGY: str | None = ReversalBreakoutStrategy.name
+DEFAULT_STRATEGY: str | None = TrendMomentumStrategy.name
 
 
 def register_strategy(strategy_cls: type[BaseStrategy], name: str | None = None) -> None:

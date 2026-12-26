@@ -4,13 +4,12 @@ on:
   workflow_dispatch:
     inputs:
       strategy:
-        description: 'Strategy to stress-test (fundamental_turnaround or reversal_breakout)'
+        description: 'Strategy to stress-test (trend_momentum)'
         required: true
-        default: fundamental_turnaround
+        default: trend_momentum
         type: choice
         options:
-          - fundamental_turnaround
-          - reversal_breakout
+          - trend_momentum
       sim_start:
         description: 'Simulation start date (YYYY-MM-DD)'
         required: true

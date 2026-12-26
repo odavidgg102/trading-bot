@@ -2,18 +2,18 @@
 """
 Quantitative Strategy Research & Stress-Testing Suite
 =====================================================
-Implements the full robustness audit framework on `reversal_breakout` and
-`fundamental_turnaround` (both instant offline JSON auditing and full-replay
-OHLCV stress testing):
+Implements the full robustness audit framework on `trend_momentum` (and any
+other registered `BaseStrategy`), supporting both instant offline JSON
+auditing and full-replay OHLCV stress testing:
 
 1. Baseline, Calendar-Year Stability & Sub-Period Regime Breakdown
 2. Tail Concentration & Win/Loss Asymmetry (Top 5/10/5%/10%, ex-top expectancy)
 3. Probabilistic & Deflated Sharpe Ratio (PSR / DSR, Bailey & Lopez de Prado 2014)
 4. Statistical Luck & Monte Carlo Controls
    - Offline: R-mult t-stat, 5,000-run R-sum bootstrap, 2,000-run 20-day block bootstrap
-   - Full replay: Random-entry placebo control (same SPY regime, sizing, exits, sweep)
+   - Full replay: Random-entry placebo control (same SPY regime, sizing, exits, calendar)
 5. Overfitting / Parameter Plateau Grid (live replay across parameter neighborhoods,
-   computing % profitable, % beat SPY, worst/median/best, and true grid DSR)
+   computing % profitable, % beat SPY & QQQ after tax, worst/median/best, and true grid DSR)
 6. Execution Cost & Slippage Stress Test
    - Offline: post-hoc turnover drag (+10 / +20 / +40 / +60 bps per fill)
    - Full replay: compounded replay at 1x / 2x / 4x / 8x SLIPPAGE_BPS
@@ -24,12 +24,11 @@ OHLCV stress testing):
 Usage:
   # Instant offline audit (zero external deps, pure Python stdlib):
   python3 bot/research_suite.py --audit-json \\
-      public/assets/aistudio/breakout_test_sim_2014-01-01_to_2026-12-12_86f85b13.json \\
-      public/assets/aistudio/funamentals_test_sim_2014-01-01_to_2026-12-12_04e375c3.json \\
+      <backtest_state.json> \\
       --out data/research/offline_audit.md
 
   # Full market-replay stress test (uses repo venv + market cache):
-  python bot/research_suite.py --full-replay --strategy fundamental_turnaround \\
+  python bot/research_suite.py --full-replay --strategy trend_momentum \\
       --sim-start 2014-01-01 --sim-end 2026-12-12 \\
       --luck-runs 20 --out-dir data/research
 """
@@ -554,29 +553,48 @@ def _replay_once(
             b_by_day = {k: v for k, v in b_by_day.items() if v}
             b_tickers = [tk for tk in breakout_tickers if _ok_tk(tk)]
 
-        # Optional random-entry placebo wrapper (same SPY regime, sizing, exits & cash sweep)
+        # Optional random-entry placebo wrapper (same SPY regime, sizing, exits & calendar)
         active_strat = strategy
         if random_entry_seed is not None:
             rng = random.Random(random_entry_seed)
             import numpy as np
+            is_monthly_tm = hasattr(cfg, "mom_lookback")
+            from strategies._common import spy_sma_regime_ok as _placebo_spy_ok
 
             class _RandomEntryPlacebo:
                 def __getattr__(self, name: str) -> Any:
                     return getattr(strategy, name)
 
                 def evaluate_precomputed_entry(self, precomp: dict[str, Any], bar_idx: int, c: Any, **kwargs: Any) -> dict[str, Any] | None:
-                    if rng.random() > target_entry_prob:
+                    if not is_monthly_tm and rng.random() > target_entry_prob:
                         return None
                     arr = precomp["arrays"]
                     close_px = float(arr["close"][bar_idx])
-                    atr_vals = precomp.get("atr_vals")
-                    atr14 = float(atr_vals[bar_idx]) if (atr_vals is not None and bar_idx < len(atr_vals) and math.isfinite(float(atr_vals[bar_idx]))) else close_px * 0.03
-                    if not (math.isfinite(close_px) and close_px >= strategy.min_price(c) and atr14 > 0):
+                    if not (math.isfinite(close_px) and close_px >= strategy.min_price(c)):
                         return None
-                    # Match typical base stop distance (~2.5x ATR14, capped 4%-25%)
-                    stop_dist = min(close_px * 0.25, max(close_px * 0.04, 2.5 * atr14))
-                    init_stop = round(close_px - stop_dist, 2)
-                    dt_s = pb.day_i64_to_str(int(precomp["dates_d"][bar_idx]))
+                    dt_i64 = int(precomp["dates_d"][bar_idx])
+                    if is_monthly_tm:
+                        cat_pct = float(getattr(c, "catastrophe_stop_pct", 0.25))
+                        stop_dist = close_px * cat_pct
+                        init_stop = round(max(0.01, close_px - stop_dist), 2)
+                        bench_close = kwargs.get("bench_close")
+                        regime_ok = True
+                        if bench_close is not None and len(bench_close) > 0 and str(getattr(c, "regime_mode", "spy_sma200")).lower() != "off":
+                            sma_w = max(50, int(getattr(c, "sma_window", 200)))
+                            b_dates = pb.series_to_day_i64(bench_close.index)
+                            b_vals = bench_close.to_numpy(dtype=float)
+                            regime_ok = _placebo_spy_ok(b_dates, b_vals, dt_i64, sma_windows=(sma_w,))
+                        atr14 = close_px * 0.03
+                    else:
+                        atr_vals = precomp.get("atr_vals")
+                        atr14 = float(atr_vals[bar_idx]) if (atr_vals is not None and bar_idx < len(atr_vals) and math.isfinite(float(atr_vals[bar_idx]))) else close_px * 0.03
+                        if atr14 <= 0:
+                            return None
+                        # Match typical base stop distance (~2.5x ATR14, capped 4%-25%)
+                        stop_dist = min(close_px * 0.25, max(close_px * 0.04, 2.5 * atr14))
+                        init_stop = round(close_px - stop_dist, 2)
+                        regime_ok = True
+                    dt_s = pb.day_i64_to_str(dt_i64)
                     return {
                         "date": pb.pd.Timestamp(dt_s),
                         "ticker": precomp.get("ticker", ""),
@@ -600,35 +618,37 @@ def _replay_once(
                         "rank_score": rng.random(),
                         "turnaround_lead_score": rng.random(),
                         "accum_ratio": rng.random(),
+                        "regime_ok": bool(regime_ok),
                     }
 
                 def rank_candidates(self, candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
                     return sorted(candidates, key=lambda c: float(c.get("rank_score", 0.0)), reverse=True)
 
             active_strat = _RandomEntryPlacebo()
-            # Index every symbol on every session day lazily via random sampling
             has_unindexed = False
-            b_by_day = {}
-            all_pool = sorted(use_precomp.keys())
-            if allowed_tickers is not None:
-                all_pool = [tk for tk in all_pool if tk in allowed_tickers]
-            if excluded_sectors:
-                all_pool = [tk for tk in all_pool if str(sector_map.get(tk, "") or "").strip() not in excluded_sectors]
-            b_tickers = all_pool
-            sample_k = min(len(all_pool), 12)
-            for s_ts in sessions[:-1]:
-                sd_i64 = pb.to_day_i64(pb.to_naive_market_ts(s_ts))
-                if not all_pool:
-                    continue
-                chosen = rng.sample(all_pool, k=sample_k)
-                items = []
-                for tk in chosen:
-                    dd = use_precomp[tk]["dates_d"]
-                    bi = int(np.searchsorted(dd, sd_i64, side="right")) - 1
-                    if bi >= 254 and int(dd[bi]) == sd_i64:
-                        items.append((tk, bi))
-                if items:
-                    b_by_day[sd_i64] = items
+            if not is_monthly_tm:
+                # Index every symbol on every session day lazily via random sampling
+                b_by_day = {}
+                all_pool = sorted(use_precomp.keys())
+                if allowed_tickers is not None:
+                    all_pool = [tk for tk in all_pool if tk in allowed_tickers]
+                if excluded_sectors:
+                    all_pool = [tk for tk in all_pool if str(sector_map.get(tk, "") or "").strip() not in excluded_sectors]
+                b_tickers = all_pool
+                sample_k = min(len(all_pool), 12)
+                for s_ts in sessions[:-1]:
+                    sd_i64 = pb.to_day_i64(pb.to_naive_market_ts(s_ts))
+                    if not all_pool:
+                        continue
+                    chosen = rng.sample(all_pool, k=sample_k)
+                    items = []
+                    for tk in chosen:
+                        dd = use_precomp[tk]["dates_d"]
+                        bi = int(np.searchsorted(dd, sd_i64, side="right")) - 1
+                        if bi >= 254 and int(dd[bi]) == sd_i64:
+                            items.append((tk, bi))
+                    if items:
+                        b_by_day[sd_i64] = items
 
         snap_idx = 0
         num_snaps = len(pit_elig_snapshots)
@@ -794,6 +814,7 @@ def run_full_replay_research(
     base_sr = float(base_state["summary"].get("sharpe_ratio", 0.0))
     base_eq = float(base_state["summary"]["total_equity"])
     spy_at = float(base_state["summary"].get("spy_after_tax_equity", 0.0))
+    qqq_at = float(base_state["summary"].get("qqq_after_tax_equity", 0.0))
 
     sections: list[str] = []
     report_data: dict[str, Any] = {"strategy": strategy.name, "window": f"{sim_start} -> {sim_end}"}
@@ -833,14 +854,30 @@ def run_full_replay_research(
         print("[research] Attack 2: Parameter plateau grid...", flush=True)
         grid_rows = []
         combos = []
-        for tr_mult in (3.0, 4.0, 5.0):
-            for be_r in (2.0, 2.5, 3.5):
-                for r_pct, cap in ((0.015, 0.15), (0.02, 0.10), (0.0125, 0.125)):
-                    combos.append({"trail_atr_mult": tr_mult, "be_lock_r": be_r, "risk_per_trade": r_pct, "max_pos_weight": cap})
-        if hasattr(base_cfg, "fundamental_mode"):
-            for fm in ("boost", "strict"):
-                combos.append({"fundamental_mode": fm, "max_share_dilution_yoy": 0.20 if fm == "boost" else 0.15})
-        combos.append({"rank_mode": "sharpe"})
+        if hasattr(base_cfg, "mom_lookback"):
+            # 3x3x3 = 27-point plateau grid across the core momentum parameters
+            for mom_lb in (189, 252, 315):
+                for skip_b in (0, 21, 42):
+                    for hold_mult in (2.0, 3.0, 4.0):
+                        combos.append({"mom_lookback": mom_lb, "skip_bars": skip_b, "rank_hold_mult": hold_mult})
+            # Single-axis ablations & concentration sensitivity
+            combos.extend([
+                {"rank_mode": "raw"},
+                {"regime_mode": "off"},
+                {"vol_window": 252},
+                {"max_open_positions": 8, "target_weight_pct": 0.125, "max_pos_weight": 0.15},
+                {"max_open_positions": 12, "target_weight_pct": round(1.0 / 12.0, 4), "max_pos_weight": 0.10},
+                {"max_open_positions": 15, "target_weight_pct": round(1.0 / 15.0, 4), "max_pos_weight": 0.08},
+            ])
+        else:
+            for tr_mult in (3.0, 4.0, 5.0):
+                for be_r in (2.0, 2.5, 3.5):
+                    for r_pct, cap in ((0.015, 0.15), (0.02, 0.10), (0.0125, 0.125)):
+                        combos.append({"trail_atr_mult": tr_mult, "be_lock_r": be_r, "risk_per_trade": r_pct, "max_pos_weight": cap})
+            if hasattr(base_cfg, "fundamental_mode"):
+                for fm in ("boost", "strict"):
+                    combos.append({"fundamental_mode": fm, "max_share_dilution_yoy": 0.20 if fm == "boost" else 0.15})
+            combos.append({"rank_mode": "sharpe"})
         for i, overrides in enumerate(combos):
             label = f"GRID_{i + 1} " + ",".join(f"{k}={v}" for k, v in overrides.items())
             c_i = replace(base_cfg, **overrides)
@@ -859,20 +896,30 @@ def run_full_replay_research(
             })
         n_prof = sum(1 for r in grid_rows if r["equity"] > 100_000.0)
         n_beat_spy = sum(1 for r in grid_rows if r["after_exit_tax"] > spy_at)
+        n_beat_qqq = sum(1 for r in grid_rows if qqq_at > 0.0 and r["after_exit_tax"] > qqq_at)
         grid_eqs = sorted(r["equity"] for r in grid_rows)
         report_data["attack_2_grid"] = {
             "combos": len(grid_rows),
             "pct_profitable": round(n_prof / len(grid_rows) * 100.0, 1),
             "pct_beat_spy_after_tax": round(n_beat_spy / len(grid_rows) * 100.0, 1),
+            "pct_beat_qqq_after_tax": round(n_beat_qqq / len(grid_rows) * 100.0, 1) if qqq_at > 0.0 else None,
+            "spy_after_tax_equity": round(spy_at, 2),
+            "qqq_after_tax_equity": round(qqq_at, 2) if qqq_at > 0.0 else None,
             "worst_equity": round(grid_eqs[0], 2),
             "median_equity": round(statistics.median(grid_eqs), 2),
             "best_equity": round(grid_eqs[-1], 2),
             "rows": grid_rows,
         }
+        qqq_note = (
+            f"**{n_beat_qqq}/{len(grid_rows)}** beat after-tax QQQ (${qqq_at:,.0f}) | "
+            if qqq_at > 0.0
+            else ""
+        )
         sections.extend([
             "### Attack 2 — Parameter Plateau Grid",
             f"- **{n_prof}/{len(grid_rows)}** profitable ({n_prof / len(grid_rows) * 100:.1f}%) | "
             f"**{n_beat_spy}/{len(grid_rows)}** beat after-tax SPY (${spy_at:,.0f}) | "
+            f"{qqq_note}"
             f"Worst **${grid_eqs[0]:,.0f}** / Median **${statistics.median(grid_eqs):,.0f}** / Best **${grid_eqs[-1]:,.0f}**.",
             "",
         ])
@@ -924,6 +971,8 @@ def run_full_replay_research(
             })
         report_data["attack_4_universes"] = u_rows
         sections.append("### Attack 4 — Alternative Market Cross-Test")
+        if qqq_at > 0.0:
+            sections.append(f"- Benchmarks (after-exit-tax): SPY **${spy_at:,.0f}** | QQQ **${qqq_at:,.0f}**.")
         sections.append("| Universe | Equity | After-Exit-Tax | CAGR | Sharpe | Max DD |")
         sections.append("|---|---:|---:|---:|---:|---:|")
         for r in u_rows:
@@ -951,7 +1000,7 @@ def main() -> int:
     parser.add_argument("--out", default="", help="Optional path to save Markdown report (offline audit mode).")
     parser.add_argument("--json-out", default="", help="Optional path to save JSON report (offline audit mode).")
     parser.add_argument("--full-replay", action="store_true", help="Run full OHLCV replay attacks (luck, grid, costs, universes).")
-    parser.add_argument("--strategy", default="fundamental_turnaround", help="Strategy name for --full-replay.")
+    parser.add_argument("--strategy", default="trend_momentum", help="Strategy name for --full-replay.")
     parser.add_argument("--sim-start", default="2014-01-01")
     parser.add_argument("--sim-end", default="2026-12-12")
     parser.add_argument("--luck-runs", type=int, default=20)
