@@ -65,6 +65,7 @@ from strategies import (
     get_strategy,
     list_strategies,
 )
+from strategies._common import extract_split_events, split_mult_after
 from telegram_report import format_report_text, send_failure_alert, send_telegram_report
 from time_utils import (
     _log,
@@ -99,8 +100,61 @@ def _configure_unbuffered_output() -> None:
                 pass
 
 
-def calc_commission(shares: int) -> float:
-    return round(max(MIN_COMMISSION, PER_SHARE_COMMISSION * shares), 2)
+MAX_COMMISSION_PCT = 0.01  # IBKR Pro Fixed 1% notional cap
+
+
+def calc_commission(
+    shares: int,
+    *,
+    split_factor: float = 1.0,
+    notional: float | None = None,
+) -> float:
+    """
+    Compute per-side commission `max($5.00, $0.01/share)` on real historical share units.
+    When backtesting backward split-adjusted OHLCV, pass `split_factor` (cumulative
+    splits strictly after the trade date) so a split-adjusted `$1.26` ETF does not
+    pay `$0.01` per post-split share (~40x-80x overstated commissions).
+    If `notional` is provided, also caps commission at `MAX_COMMISSION_PCT` (1%).
+    """
+    sf = float(split_factor) if (split_factor is not None and math.isfinite(float(split_factor)) and float(split_factor) > 1e-6) else 1.0
+    eff_shares = float(shares) / sf
+    comm = max(MIN_COMMISSION, PER_SHARE_COMMISSION * eff_shares)
+    if notional is not None and math.isfinite(float(notional)) and float(notional) > 0.0:
+        comm = min(comm, max(MIN_COMMISSION, float(notional) * MAX_COMMISSION_PCT))
+    return round(comm, 2)
+
+
+def _split_factor_after_day(
+    precomp: dict[str, Any] | None,
+    raw_df: pd.DataFrame | None,
+    session_day_i64: int,
+) -> float:
+    """
+    Cumulative split factor strictly after `session_day_i64` for converting
+    backward split-adjusted share counts back into historical real share counts
+    when calculating brokerage commissions. Always returns 1.0 on the latest live bar.
+    """
+    splits_arr: Any = None
+    dates_d: Any = None
+    if precomp is not None:
+        arr = precomp.get("arrays") or {}
+        if "splits" in arr and "dates_d" in precomp:
+            splits_arr = arr["splits"]
+            dates_d = precomp["dates_d"]
+    if (
+        splits_arr is None
+        and raw_df is not None
+        and not raw_df.empty
+        and "Stock Splits" in raw_df.columns
+        and "Date" in raw_df.columns
+    ):
+        splits_arr = np.nan_to_num(raw_df["Stock Splits"].to_numpy(dtype=float), nan=0.0)
+        dates_d = series_to_day_i64(to_naive_market_series(raw_df["Date"]))
+    if splits_arr is None or dates_d is None or len(splits_arr) == 0:
+        return 1.0
+    events = extract_split_events(dates_d, splits_arr)
+    mult = split_mult_after(events, int(session_day_i64))
+    return mult if (np.isfinite(mult) and mult > 1e-6) else 1.0
 
 
 def compute_shares_for_entry(
@@ -112,6 +166,7 @@ def compute_shares_for_entry(
     slippage_bps: float = SLIPPAGE_BPS,
     risk_pct: float = RISK_PCT_PER_TRADE,
     max_position_weight: float = MAX_POSITION_WEIGHT,
+    split_factor: float = 1.0,
 ) -> tuple[int, float, float]:
     """Compute real-market integer share count, slipped entry fill, and commission."""
     slip = slippage_bps / 10_000.0
@@ -129,8 +184,8 @@ def compute_shares_for_entry(
     shares = max(0, min(shares_risk, shares_cap, shares_liq, max_affordable))
 
     while shares > 0:
-        comm = calc_commission(shares)
         notional = shares * fill_price
+        comm = calc_commission(shares, split_factor=split_factor, notional=notional)
         if notional < MIN_POSITION_NOTIONAL:
             return 0, fill_price, 0.0
         if notional + comm <= cash + 1e-6:
@@ -148,6 +203,7 @@ def compute_shares_for_notional_pct(
     current_pos_shares: int = 0,
     max_position_weight: float = 0.25,
     slippage_bps: float = SLIPPAGE_BPS,
+    split_factor: float = 1.0,
 ) -> tuple[int, float, float]:
     """Compute integer share lot targeting `target_pct` of portfolio equity (with liquidity & cash caps)."""
     slip = slippage_bps / 10_000.0
@@ -169,8 +225,8 @@ def compute_shares_for_notional_pct(
 
     min_lot_notional = max(100.0, min(MIN_POSITION_NOTIONAL, target_notional * 0.5))
     while shares > 0:
-        comm = calc_commission(shares)
         notional = shares * fill_price
+        comm = calc_commission(shares, split_factor=split_factor, notional=notional)
         if notional < min_lot_notional:
             return 0, fill_price, 0.0
         if notional + comm <= cash + 1e-6:
@@ -239,6 +295,7 @@ def _estimate_portfolio_liquidation_tax_usd(
     tax_ledger: IsraeliTaxLedger,
     session_date: str,
     session_fx: float,
+    split_factors: dict[str, float] | None = None,
 ) -> tuple[float, float]:
     """
     Estimate `(exit_tax_usd, exit_commissions_usd)` if every open position were
@@ -258,7 +315,9 @@ def _estimate_portfolio_liquidation_tax_usd(
         entry_comm = float(p.get("entry_commission", 0.0) or 0.0)
         if shares <= 0 or entry_px <= 0 or cur_px <= 0 or entry_fx <= 0:
             continue
-        exit_comm = calc_commission(shares)
+        tk = str(p.get("ticker", "")).upper().strip()
+        sf = float((split_factors or {}).get(tk, 1.0))
+        exit_comm = calc_commission(shares, split_factor=sf, notional=shares * cur_px)
         est_exit_comm += exit_comm
         t_info = sim_ledger.record_closed_trade(
             exit_date=session_date,
@@ -524,13 +583,12 @@ def default_state_file_for_strategy(
     sim_start: str | None = None,
     sim_end: str | None = None,
 ) -> str:
-    """Return the isolated per-strategy account state file under `data/accounts/<account_id>/`."""
-    acct_dir = os.path.join("data", "accounts", strategy.account_id)
+    """Return the isolated per-strategy account state file (`accounts/` for tests, `data/accounts/` for live)."""
     if mode == "sim" and sim_start and sim_end:
-        return os.path.join(acct_dir, f"test_sim_{sim_start}_to_{sim_end}.json")
+        return os.path.join("accounts", strategy.account_id, f"test_sim_{sim_start}_to_{sim_end}.json")
     if mode == "backtest" and as_of_date:
-        return os.path.join(acct_dir, f"test_{as_of_date}.json")
-    return os.path.join(acct_dir, "portfolio_state.json")
+        return os.path.join("accounts", strategy.account_id, f"test_{as_of_date}.json")
+    return os.path.join("data", "accounts", strategy.account_id, "portfolio_state.json")
 
 
 def create_empty_portfolio_state(
@@ -872,6 +930,7 @@ def _close_position_record(
     tax_ledger: IsraeliTaxLedger,
     bars_held_override: int | None = None,
     shares_override: int | None = None,
+    split_factor: float = 1.0,
 ) -> tuple[dict[str, Any], float]:
     """Compute exit proceeds net of commission & Israeli tax and build closed-trade record."""
     session_str = session_date.strftime("%Y-%m-%d")
@@ -885,7 +944,7 @@ def _close_position_record(
         if is_partial
         else float(pos["entry_commission"])
     )
-    exit_comm = calc_commission(shares)
+    exit_comm = calc_commission(shares, split_factor=split_factor, notional=shares * exit_fill)
     gross_usd = round((exit_fill - float(pos["entry_price"])) * shares, 2)
     tax_info = tax_ledger.record_closed_trade(
         exit_date=session_str,
@@ -1088,6 +1147,7 @@ def _estimate_sweep_net_cash(
     session_str: str,
     session_fx: float,
     tax_ledger: IsraeliTaxLedger,
+    split_factor: float = 1.0,
 ) -> float:
     """Estimate exact net cash released from selling `shares` of `sweep_pos` without mutating `tax_ledger`."""
     total_shares = int(sweep_pos.get("shares", 0) or 0)
@@ -1100,7 +1160,7 @@ def _estimate_sweep_net_cash(
         if is_partial
         else float(sweep_pos["entry_commission"])
     )
-    exit_comm = calc_commission(shares)
+    exit_comm = calc_commission(shares, split_factor=split_factor, notional=shares * exit_fill)
     sim_ledger = IsraeliTaxLedger.from_dict(tax_ledger.to_dict())
     tax_info = sim_ledger.record_closed_trade(
         exit_date=session_str,
@@ -1224,17 +1284,19 @@ def _sweep_idle_cash_to_etf(
     )
     if bar is None:
         return cash
-    _, _, close_px, vol_px, _, _, _ = bar
+    _, _, close_px, vol_px, _, sw_bars, sw_precomp = bar
     if close_px <= 0 or vol_px <= 0:
         return cash
 
+    sw_sf = _split_factor_after_day(sw_precomp, sw_bars, session_day_i64)
     slip = slippage_bps / 10_000.0
     fill_price = round(close_px * (1.0 + slip), 4)
     shares = int(math.floor(max(0.0, cash - MIN_COMMISSION) / fill_price))
     while shares > 0:
-        comm = calc_commission(shares)
-        cost = shares * fill_price + comm
-        if min_sweep_usd > 0.0 and shares * fill_price < min_sweep_usd:
+        notional = shares * fill_price
+        comm = calc_commission(shares, split_factor=sw_sf, notional=notional)
+        cost = notional + comm
+        if min_sweep_usd > 0.0 and notional < min_sweep_usd:
             return cash
         if cost <= cash + 1e-6:
             break
@@ -1242,7 +1304,7 @@ def _sweep_idle_cash_to_etf(
     if shares <= 0:
         return cash
 
-    comm = calc_commission(shares)
+    comm = calc_commission(shares, split_factor=sw_sf, notional=shares * fill_price)
     cash = round(cash - (shares * fill_price + comm), 2)
     session_str = session_date.strftime("%Y-%m-%d")
     existing = _find_cash_sweep_pos(open_positions, sweep_ticker)
@@ -1483,10 +1545,11 @@ def step_portfolio_session(
             continue
 
         open_px, low_px, cur_close, vol_px, _, bars, precomp = exec_bar
+        pos_split_factor = _split_factor_after_day(precomp, raw_market_data.get(tk) if raw_market_data else bars, session_day_i64)
 
         # Cash sweep position (e.g. QQQ): mark-to-market only (no trailing stop)
         if _is_cash_sweep_pos(pos):
-            pos["current_price"] = round(cur_close, 2)
+            pos["current_price"] = round(cur_close, 4)
             pos["bars_held"] = int(pos.get("bars_held", 0)) + 1
             pos["unrealized_pnl_usd"] = round((cur_close - float(pos["entry_price"])) * int(pos["shares"]), 2)
             pos["unrealized_pnl_pct"] = round(((cur_close / float(pos["entry_price"])) - 1.0) * 100.0, 2)
@@ -1510,6 +1573,7 @@ def step_portfolio_session(
                 session_date=session_date,
                 session_fx=session_fx,
                 tax_ledger=tax_ledger,
+                split_factor=pos_split_factor,
             )
             cash = round(cash + cash_delta, 2)
             closed_trades.append(trade_rec)
@@ -1523,7 +1587,7 @@ def step_portfolio_session(
             continue
 
         # Still open: mark to market & ask strategy for position management (exit, add, trail)
-        pos["current_price"] = round(cur_close, 2)
+        pos["current_price"] = round(cur_close, 4)
         pos["bars_held"] = int(pos["bars_held"]) + 1
         pos["unrealized_pnl_usd"] = round((cur_close - float(pos["entry_price"])) * int(pos["shares"]), 2)
         pos["unrealized_pnl_pct"] = round(((cur_close / float(pos["entry_price"])) - 1.0) * 100.0, 2)
@@ -1577,6 +1641,7 @@ def step_portfolio_session(
                     session_fx=session_fx,
                     tax_ledger=tax_ledger,
                     bars_held_override=int(pos["bars_held"]),
+                    split_factor=pos_split_factor,
                 )
                 cash = round(cash + cash_delta, 2)
                 closed_trades.append(trade_rec)
@@ -1610,6 +1675,7 @@ def step_portfolio_session(
                         tax_ledger=tax_ledger,
                         bars_held_override=int(pos["bars_held"]),
                         shares_override=trim_shares,
+                        split_factor=pos_split_factor,
                     )
                     cash = round(cash + cash_delta, 2)
                     pos["shares"] = old_shares - trim_shares
@@ -1695,6 +1761,11 @@ def step_portfolio_session(
                     sweep_pos, int(sweep_pos["shares"]), s_fill, session_str, session_fx, tax_ledger
                 )
             avail_cash = min(cash + est_sweep_net, max(0.0, max_exposure_cap - post_exit_stock_inv))
+            add_sf = _split_factor_after_day(
+                precomputed_universe.get(tk) if precomputed_universe else None,
+                raw_market_data.get(tk) if raw_market_data else None,
+                session_day_i64,
+            )
             add_shares, add_fill, add_comm = compute_shares_for_notional_pct(
                 equity=post_exit_equity,
                 cash=avail_cash,
@@ -1703,6 +1774,7 @@ def step_portfolio_session(
                 avg_dollar_volume=float(trail_res.get("avg_dollar_volume", 0.0)),
                 current_pos_shares=int(pos["shares"]),
                 max_position_weight=max_pos_weight,
+                split_factor=add_sf,
             )
             if add_shares > 0:
                 needed_usd = add_shares * add_fill + add_comm
@@ -1719,9 +1791,9 @@ def step_portfolio_session(
                     )
                     cash = round(cash + got, 2)
                     redeemed_sweep_this_session = True
-                while add_shares > 0 and (add_shares * add_fill + calc_commission(add_shares)) > cash + 1e-6:
+                while add_shares > 0 and (add_shares * add_fill + calc_commission(add_shares, split_factor=add_sf, notional=add_shares * add_fill)) > cash + 1e-6:
                     add_shares -= 1
-                add_comm = calc_commission(add_shares) if add_shares > 0 else 0.0
+                add_comm = calc_commission(add_shares, split_factor=add_sf, notional=add_shares * add_fill) if add_shares > 0 else 0.0
             if add_shares > 0:
                 post_exit_stock_inv += add_shares * add_fill
                 cash = round(cash - (add_shares * add_fill + add_comm), 2)
@@ -2201,6 +2273,11 @@ def step_portfolio_session(
                 sweep_pos, int(sweep_pos["shares"]), s_fill, session_str, session_fx, tax_ledger
             )
         available_cash = min(cash + est_sweep_net, max(0.0, max_exposure_cap - stock_invested))
+        entry_sf = _split_factor_after_day(
+            precomputed_universe.get(exec_tk) if precomputed_universe else None,
+            raw_market_data.get(exec_tk) if raw_market_data else None,
+            session_day_i64,
+        )
         if notional_pct is not None:
             shares, fill_price, entry_comm = compute_shares_for_notional_pct(
                 equity=current_equity,
@@ -2209,6 +2286,7 @@ def step_portfolio_session(
                 target_pct=float(notional_pct),
                 avg_dollar_volume=exec_dv,
                 max_position_weight=max_pos_weight,
+                split_factor=entry_sf,
             )
         else:
             shares, fill_price, entry_comm = compute_shares_for_entry(
@@ -2219,6 +2297,7 @@ def step_portfolio_session(
                 avg_dollar_volume=exec_dv,
                 risk_pct=float(strategy.entry_risk_pct(cand, cfg)),
                 max_position_weight=max_pos_weight,
+                split_factor=entry_sf,
             )
         if shares <= 0:
             if log_verbose:
@@ -2248,11 +2327,11 @@ def step_portfolio_session(
                 if notional_pct is not None
                 else MIN_POSITION_NOTIONAL
             )
-            while shares > 0 and (shares * fill_price + calc_commission(shares)) > cash + 1e-6:
+            while shares > 0 and (shares * fill_price + calc_commission(shares, split_factor=entry_sf, notional=shares * fill_price)) > cash + 1e-6:
                 shares -= 1
             if shares <= 0 or (shares * fill_price) < min_lot_notional:
                 continue
-            entry_comm = calc_commission(shares)
+            entry_comm = calc_commission(shares, split_factor=entry_sf, notional=shares * fill_price)
 
         stock_invested += shares * fill_price
         cash = round(cash - (shares * fill_price + entry_comm), 2)
@@ -2263,7 +2342,7 @@ def step_portfolio_session(
             "shares": shares,
             "entry_date": session_str,
             "entry_price": fill_price,
-            "current_price": round(exec_price, 2),
+            "current_price": round(exec_price, 4),
             "entry_commission": entry_comm,
             "entry_fx": session_fx,
             "initial_stop": round(initial_stop, 2),
@@ -2418,11 +2497,20 @@ def step_portfolio_session(
             tax_rate=tax_ledger.tax_rate,
         )
 
+    pt_split_factors = {
+        str(p.get("ticker", "")).upper().strip(): _split_factor_after_day(
+            precomputed_universe.get(str(p.get("ticker", "")).upper().strip()) if precomputed_universe else None,
+            raw_market_data.get(str(p.get("ticker", "")).upper().strip()) if raw_market_data else None,
+            session_day_i64,
+        )
+        for p in open_positions
+    }
     est_exit_tax_pt, est_exit_comm_pt = _estimate_portfolio_liquidation_tax_usd(
         open_positions=open_positions,
         tax_ledger=tax_ledger,
         session_date=session_str,
         session_fx=session_fx,
+        split_factors=pt_split_factors,
     )
     eq_after_exit_tax = round(total_equity - est_exit_tax_pt - est_exit_comm_pt, 2)
 
@@ -2535,6 +2623,7 @@ def close_all_positions_at_session_close(
                 close_px = float(bars["Close"].iloc[-1])
 
         exit_fill = round(max(0.01, close_px * (1.0 - slip)), 4)
+        exit_sf = _split_factor_after_day(None, raw_df, to_day_i64(session_date))
         trade_rec, cash_delta = _close_position_record(
             pos=pos,
             exit_fill=exit_fill,
@@ -2543,6 +2632,7 @@ def close_all_positions_at_session_close(
             session_fx=session_fx,
             tax_ledger=tax_ledger,
             bars_held_override=max(1, int(pos.get("bars_held", 0))),
+            split_factor=exit_sf,
         )
         cash = round(cash + cash_delta, 2)
         closed_trades.append(trade_rec)

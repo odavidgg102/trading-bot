@@ -1,0 +1,378 @@
+{
+  "window_full": "2014-01-02..2026-12-11",
+  "window_clean_warmup": "2015-01-02..2026-12-11",
+  "benchmarks": {
+    "qld_bh_2014_2026_after_tax": 1770942.11,
+    "qld_bh_2014_2026_cagr_pct": 24.92,
+    "qld_bh_2014_2026_mdd_pre_pct": 63.71,
+    "qld_bh_2015_2026_after_tax": 1282843.89,
+    "qld_bh_2015_2026_cagr_pct": 23.88,
+    "qld_bh_2015_2026_mdd_pre_pct": 63.71
+  },
+  "parity_and_bug_fix": [
+    {
+      "strategy": "tqqq_qqq_relvol",
+      "actual_after_tax": 1468681.93,
+      "sim_old_comm_after_tax": 1469705.32,
+      "parity_err_pct": 0.07,
+      "sim_fixed_comm_after_tax": 1635216.41,
+      "bug_fix_lift_pct": 11.26,
+      "vs_qld_after_fix_pct": -7.66,
+      "mdd_pre_pct": 43.85,
+      "sharpe": 0.8
+    },
+    {
+      "strategy": "tqqq_qqq_ema_relvol",
+      "actual_after_tax": 1531804.48,
+      "sim_old_comm_after_tax": 1525109.09,
+      "parity_err_pct": -0.44,
+      "sim_fixed_comm_after_tax": 1666481.59,
+      "bug_fix_lift_pct": 9.27,
+      "vs_qld_after_fix_pct": -5.9,
+      "mdd_pre_pct": 47.51,
+      "sharpe": 0.8
+    },
+    {
+      "strategy": "tqqq_qqq_gld_shy",
+      "actual_after_tax": 1597468.19,
+      "sim_old_comm_after_tax": 1611311.33,
+      "parity_err_pct": 0.87,
+      "sim_fixed_comm_after_tax": 1689261.81,
+      "bug_fix_lift_pct": 4.84,
+      "vs_qld_after_fix_pct": -4.61,
+      "mdd_pre_pct": 62.04,
+      "sharpe": 0.74
+    },
+    {
+      "strategy": "qld_qqq_relvol",
+      "actual_after_tax": 816686.39,
+      "sim_old_comm_after_tax": 824600.91,
+      "parity_err_pct": 0.97,
+      "sim_fixed_comm_after_tax": 867487.87,
+      "bug_fix_lift_pct": 5.2,
+      "vs_qld_after_fix_pct": -51.02,
+      "mdd_pre_pct": 35.21,
+      "sharpe": 0.8
+    },
+    {
+      "strategy": "qld_qqq_gld_shy",
+      "actual_after_tax": 904563.62,
+      "sim_old_comm_after_tax": 917055.24,
+      "parity_err_pct": 1.38,
+      "sim_fixed_comm_after_tax": 937007.93,
+      "bug_fix_lift_pct": 2.18,
+      "vs_qld_after_fix_pct": -47.09,
+      "mdd_pre_pct": 47.72,
+      "sharpe": 0.77
+    },
+    {
+      "strategy": "qld_qqq_shy",
+      "actual_after_tax": 842766.56,
+      "sim_old_comm_after_tax": 841670.28,
+      "parity_err_pct": -0.13,
+      "sim_fixed_comm_after_tax": 860752.2,
+      "bug_fix_lift_pct": 2.27,
+      "vs_qld_after_fix_pct": -51.4,
+      "mdd_pre_pct": 47.72,
+      "sharpe": 0.75
+    }
+  ],
+  "exact_2014_2026_variants": [
+    {
+      "signal": "SMA50/200+RV15",
+      "variant": "DEF=GLD/SHY",
+      "after_tax": 1635216.41,
+      "vs_qld_pct": -7.66,
+      "cagr_pct": 24.15,
+      "mdd_pre_pct": 43.85,
+      "mdd_at_pct": 41.23,
+      "sharpe": 0.8,
+      "flips": 60
+    },
+    {
+      "signal": "SMA50/200+RV15",
+      "variant": "DEF=50Q/50GS",
+      "after_tax": 1859365.2,
+      "vs_qld_pct": 4.99,
+      "cagr_pct": 25.39,
+      "mdd_pre_pct": 43.39,
+      "mdd_at_pct": 40.74,
+      "sharpe": 0.82,
+      "flips": 60
+    },
+    {
+      "signal": "SMA50/200+RV15",
+      "variant": "DEF=QQQ (stay)",
+      "after_tax": 2059023.09,
+      "vs_qld_pct": 16.27,
+      "cagr_pct": 26.39,
+      "mdd_pre_pct": 43.39,
+      "mdd_at_pct": 39.4,
+      "sharpe": 0.84,
+      "flips": 53
+    },
+    {
+      "signal": "SMA50/200+RV15",
+      "variant": "MID=QLD,DEF=QQQ",
+      "after_tax": 2003911.55,
+      "vs_qld_pct": 13.16,
+      "cagr_pct": 26.12,
+      "mdd_pre_pct": 57.28,
+      "mdd_at_pct": 47.57,
+      "sharpe": 0.77,
+      "flips": 60
+    },
+    {
+      "signal": "EMA50/200+RV20",
+      "variant": "DEF=GLD/SHY",
+      "after_tax": 1666481.59,
+      "vs_qld_pct": -5.9,
+      "cagr_pct": 24.33,
+      "mdd_pre_pct": 47.51,
+      "mdd_at_pct": 46.24,
+      "sharpe": 0.8,
+      "flips": 50
+    },
+    {
+      "signal": "EMA50/200+RV20",
+      "variant": "DEF=50Q/50GS",
+      "after_tax": 1829946.7,
+      "vs_qld_pct": 3.33,
+      "cagr_pct": 25.24,
+      "mdd_pre_pct": 45.09,
+      "mdd_at_pct": 43.76,
+      "sharpe": 0.81,
+      "flips": 50
+    },
+    {
+      "signal": "EMA50/200+RV20",
+      "variant": "DEF=QQQ (stay)",
+      "after_tax": 1957182.02,
+      "vs_qld_pct": 10.52,
+      "cagr_pct": 25.89,
+      "mdd_pre_pct": 43.83,
+      "mdd_at_pct": 41.32,
+      "sharpe": 0.82,
+      "flips": 43
+    },
+    {
+      "signal": "EMA50/200+RV20",
+      "variant": "MID=QLD,DEF=QQQ",
+      "after_tax": 2078065.62,
+      "vs_qld_pct": 17.34,
+      "cagr_pct": 26.48,
+      "mdd_pre_pct": 57.37,
+      "mdd_at_pct": 49.0,
+      "sharpe": 0.78,
+      "flips": 50
+    },
+    {
+      "signal": "SMA50/200+V28",
+      "variant": "DEF=GLD/SHY",
+      "after_tax": 1689261.81,
+      "vs_qld_pct": -4.61,
+      "cagr_pct": 24.47,
+      "mdd_pre_pct": 62.04,
+      "mdd_at_pct": 52.98,
+      "sharpe": 0.74,
+      "flips": 27
+    },
+    {
+      "signal": "SMA50/200+V28",
+      "variant": "DEF=50Q/50GS",
+      "after_tax": 1903120.59,
+      "vs_qld_pct": 7.46,
+      "cagr_pct": 25.62,
+      "mdd_pre_pct": 62.04,
+      "mdd_at_pct": 52.98,
+      "sharpe": 0.77,
+      "flips": 27
+    },
+    {
+      "signal": "SMA50/200+V28",
+      "variant": "DEF=QQQ (stay)",
+      "after_tax": 2047435.19,
+      "vs_qld_pct": 15.61,
+      "cagr_pct": 26.33,
+      "mdd_pre_pct": 61.51,
+      "mdd_at_pct": 52.64,
+      "sharpe": 0.77,
+      "flips": 23
+    },
+    {
+      "signal": "SMA50/200+V28",
+      "variant": "MID=QLD,DEF=QQQ",
+      "after_tax": 1985662.26,
+      "vs_qld_pct": 12.12,
+      "cagr_pct": 26.03,
+      "mdd_pre_pct": 62.41,
+      "mdd_at_pct": 53.39,
+      "sharpe": 0.75,
+      "flips": 27
+    }
+  ],
+  "plateau_slow_x_hyst_2015_2026": [
+    {
+      "family": "SMA TQQQ/QQQ/DEF",
+      "n": 30,
+      "beat_at_pct": 36.7,
+      "beat_mdd_pct": 96.7,
+      "beat_both_pct": 36.7,
+      "beat_sr_pct": 66.7,
+      "min_at": 790446.0,
+      "med_at": 1182821.0,
+      "max_at": 1945950.0,
+      "med_mdd_pre_pct": 48.7
+    },
+    {
+      "family": "SMA TQQQ/QQQ/SHY",
+      "n": 30,
+      "beat_at_pct": 26.7,
+      "beat_mdd_pct": 96.7,
+      "beat_both_pct": 26.7,
+      "beat_sr_pct": 63.3,
+      "min_at": 748780.0,
+      "med_at": 1095866.0,
+      "max_at": 1792103.0,
+      "med_mdd_pre_pct": 48.3
+    },
+    {
+      "family": "SMA TQQQ/QQQ/50Q50GS",
+      "n": 30,
+      "beat_at_pct": 76.7,
+      "beat_mdd_pct": 100.0,
+      "beat_both_pct": 76.7,
+      "beat_sr_pct": 96.7,
+      "min_at": 1077632.0,
+      "med_at": 1489825.0,
+      "max_at": 2192132.0,
+      "med_mdd_pre_pct": 48.0
+    },
+    {
+      "family": "SMA TQQQ/QQQ/QQQ (stay)",
+      "n": 30,
+      "beat_at_pct": 100.0,
+      "beat_mdd_pct": 100.0,
+      "beat_both_pct": 100.0,
+      "beat_sr_pct": 100.0,
+      "min_at": 1412228.0,
+      "med_at": 1789690.0,
+      "max_at": 2550677.0,
+      "med_mdd_pre_pct": 49.9
+    },
+    {
+      "family": "SMA TQQQ/QLD/QQQ",
+      "n": 30,
+      "beat_at_pct": 60.0,
+      "beat_mdd_pct": 100.0,
+      "beat_both_pct": 60.0,
+      "beat_sr_pct": 50.0,
+      "min_at": 1021179.0,
+      "med_at": 1368146.0,
+      "max_at": 1907754.0,
+      "med_mdd_pre_pct": 58.4
+    },
+    {
+      "family": "EMA TQQQ/QQQ/DEF",
+      "n": 30,
+      "beat_at_pct": 83.3,
+      "beat_mdd_pct": 100.0,
+      "beat_both_pct": 83.3,
+      "beat_sr_pct": 100.0,
+      "min_at": 1168469.0,
+      "med_at": 1493941.0,
+      "max_at": 2382279.0,
+      "med_mdd_pre_pct": 49.4
+    },
+    {
+      "family": "EMA TQQQ/QQQ/SHY",
+      "n": 30,
+      "beat_at_pct": 60.0,
+      "beat_mdd_pct": 100.0,
+      "beat_both_pct": 60.0,
+      "beat_sr_pct": 100.0,
+      "min_at": 1081844.0,
+      "med_at": 1341633.0,
+      "max_at": 2218043.0,
+      "med_mdd_pre_pct": 50.5
+    },
+    {
+      "family": "EMA TQQQ/QQQ/50Q50GS",
+      "n": 30,
+      "beat_at_pct": 100.0,
+      "beat_mdd_pct": 100.0,
+      "beat_both_pct": 100.0,
+      "beat_sr_pct": 100.0,
+      "min_at": 1439815.0,
+      "med_at": 1742600.0,
+      "max_at": 2651754.0,
+      "med_mdd_pre_pct": 47.5
+    },
+    {
+      "family": "EMA TQQQ/QQQ/QQQ (stay)",
+      "n": 30,
+      "beat_at_pct": 100.0,
+      "beat_mdd_pct": 100.0,
+      "beat_both_pct": 100.0,
+      "beat_sr_pct": 100.0,
+      "min_at": 1657435.0,
+      "med_at": 1907714.0,
+      "max_at": 2845389.0,
+      "med_mdd_pre_pct": 49.9
+    },
+    {
+      "family": "EMA TQQQ/QLD/QQQ",
+      "n": 30,
+      "beat_at_pct": 100.0,
+      "beat_mdd_pct": 90.0,
+      "beat_both_pct": 90.0,
+      "beat_sr_pct": 96.7,
+      "min_at": 1345915.0,
+      "med_at": 1621753.0,
+      "max_at": 2196087.0,
+      "med_mdd_pre_pct": 59.6
+    }
+  ],
+  "high_rate_stress_2015_2026": {
+    "qld_bh": 944845.0,
+    "tqqq_bh": 920782.0,
+    "strategies": [
+      {
+        "strategy": "tqqq_qqq_relvol",
+        "after_tax": 985577.0,
+        "vs_qld_pct": 4.3,
+        "mdd_pre_pct": 43.9,
+        "sharpe": 0.72
+      },
+      {
+        "strategy": "tqqq_qqq_ema_relvol",
+        "after_tax": 945186.0,
+        "vs_qld_pct": 0.0,
+        "mdd_pre_pct": 50.5,
+        "sharpe": 0.71
+      },
+      {
+        "strategy": "tqqq_qqq_stay_relvol",
+        "after_tax": 1236693.0,
+        "vs_qld_pct": 30.9,
+        "mdd_pre_pct": 42.9,
+        "sharpe": 0.77
+      },
+      {
+        "strategy": "tqqq_qqq_ema_stay_relvol",
+        "after_tax": 1123530.0,
+        "vs_qld_pct": 18.9,
+        "mdd_pre_pct": 44.8,
+        "sharpe": 0.74
+      }
+    ]
+  },
+  "rejected_hypotheses": [
+    "Confirmation-day filter (c=2..7): collapses SMA+RV15 DEF=GLD/SHY from $1.43M to $0.73M-$0.91M.",
+    "Fixed absolute vol cap (24%-35%): only 3.3%-33.3% beat QLD with DEF=GLD/SHY.",
+    "Pure Golden Cross (no vol filter): 0%-8% beat QLD with TQQQ/QQQ or TQQQ/DEF; MDD 69%-79%.",
+    "Pure RelVol (no MA filter): 2022 drawdown -56.7% (nearly identical to QLD's -58.7%).",
+    "Extreme vol hysteresis (h >= 0.35): sharp 2026 cliff jump (-17.5% at h=0.30 to +22.5% at h=0.45).",
+    "P > SMA200 +/- buf: only 23%-47% beat QLD on 2015-2026 grid."
+  ]
+}

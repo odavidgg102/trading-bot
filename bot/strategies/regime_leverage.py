@@ -25,6 +25,15 @@ causal 3-state signal engine on `QQQ`:
 7. `qld_qqq_5050` (0 timing parameters) — Permanent `50% QLD / 50% QQQ`
    rebalanced once per calendar year (`100%` rolling 10-year win rate vs `QQQ`
    in `2007-26`, higher crash drawdowns).
+8. `tqqq_qqq_stay_relvol` (scale-free 3x SMA, stay-in-equity) — Same `SMA 50/200`
+   + `vol20/vol252 <= 1.0 (±15%)` signal, holding `QQQ` (1x) in both elevated-vol
+   bull and death cross (avoids V-bottom taxable whipsaws; tradeoff: carries 1x
+   `QQQ` risk in secular bears like `2000-02` / `2008`).
+9. `tqqq_qqq_ema_stay_relvol` (scale-free 3x EMA, stay-in-equity) — Same
+   `EMA 50/200` + `vol20/vol252 <= 1.0 (±20%)` signal, holding `QQQ` (1x) in both
+   elevated-vol bull and death cross. Pairing with `tqqq_qqq_relvol` /
+   `tqqq_qqq_ema_relvol` creates a zero-cross-rebalance-tax `50% QQQ / 25% GLD /
+   25% SHY` death-cross hybrid.
 
 Signal Engine (computed strictly causally over `QQQ` closes <= `as_of_day`):
   - `MA_fast < MA_slow` (Death Cross; `SMA` or `EMA` via `ma_type`) -> `defensive`
@@ -749,6 +758,42 @@ class TqqqQqqEmaRelVolStrategy(_RegimeLeverageBase):
     _default_bull = "TQQQ"
     _default_mid = "QQQ"
     _default_defensive = (("GLD", 0.5), ("SHY", 0.5))
+    _default_ma_type = "ema"
+    _default_rel_vol_window = 252
+    _default_vol_cap = 1.0
+    _default_vol_hyst = 0.20
+
+
+class TqqqQqqStayRelVolStrategy(_RegimeLeverageBase):
+    """Scale-free 3x SMA (stay-in-equity): TQQQ calm / QQQ elevated & death cross."""
+
+    name = "tqqq_qqq_stay_relvol"
+    description = (
+        "Scale-free QQQ SMA50/200 Golden Cross + relative vol (vol20/vol252 <= 1.0 ±15%): "
+        "TQQQ (3x) when calm vs trailing year, QQQ (1x) in high-vol bull and death cross "
+        "(no GLD/SHY rotation; avoids V-bottom whipsaws & extra taxable round-trips)."
+    )
+    _default_bull = "TQQQ"
+    _default_mid = "QQQ"
+    _default_defensive = (("QQQ", 1.0),)
+    _default_ma_type = "sma"
+    _default_rel_vol_window = 252
+    _default_vol_cap = 1.0
+    _default_vol_hyst = 0.15
+
+
+class TqqqQqqEmaStayRelVolStrategy(_RegimeLeverageBase):
+    """Scale-free 3x EMA (stay-in-equity): TQQQ calm / QQQ elevated & death cross."""
+
+    name = "tqqq_qqq_ema_stay_relvol"
+    description = (
+        "Scale-free QQQ EMA50/200 Golden Cross + relative vol (vol20/vol252 <= 1.0 ±20%): "
+        "TQQQ (3x) when calm vs trailing year, QQQ (1x) in high-vol bull and death cross "
+        "(no GLD/SHY rotation; avoids V-bottom whipsaws & extra taxable round-trips)."
+    )
+    _default_bull = "TQQQ"
+    _default_mid = "QQQ"
+    _default_defensive = (("QQQ", 1.0),)
     _default_ma_type = "ema"
     _default_rel_vol_window = 252
     _default_vol_cap = 1.0

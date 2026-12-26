@@ -55,6 +55,12 @@ def test_commission_schedule():
     assert calc_commission(100) == 5.00
     assert calc_commission(500) == 5.00
     assert calc_commission(850) == 8.50
+    # Split-adjusted 2014 TQQQ (~48x forward splits): 78,542 adj shares == ~1,636 real shares
+    assert calc_commission(78542, split_factor=48.0, notional=100_000.0) == 16.36
+    # Reverse split (<1.0): fewer adj shares represent more real historical shares
+    assert calc_commission(100, split_factor=0.1) == 10.00
+    # IBKR-style 1% notional cap applies when notional is passed
+    assert calc_commission(50_000, notional=10_000.0) == 100.00
 
 
 def test_mozes_fx_neutralizes_artificial_currency_loss_and_gain():
@@ -470,8 +476,10 @@ def test_built_in_strategies_registry_and_single_timeframe_enforcement():
         "qld_qqq_relvol",
         "qld_qqq_shy",
         "tqqq_qqq_ema_relvol",
+        "tqqq_qqq_ema_stay_relvol",
         "tqqq_qqq_gld_shy",
         "tqqq_qqq_relvol",
+        "tqqq_qqq_stay_relvol",
     ]
     assert DEFAULT_STRATEGY == "qld_qqq_gld_shy"
     assert list_strategies() == expected
@@ -2501,6 +2509,42 @@ def test_tqqq_qqq_ema_and_sma_relvol_strategies(monkeypatch):
     monkeypatch.setenv("RL_MA_TYPE", "sma")
     assert ema_strat.prepare_config().ma_type == "sma"
 
+
+def test_tqqq_stay_relvol_holds_qqq_across_death_cross():
+    from strategies.regime_leverage import TqqqQqqEmaStayRelVolStrategy, TqqqQqqStayRelVolStrategy
+
+    for cls, expected_name, expected_ma, expected_hyst in [
+        (TqqqQqqStayRelVolStrategy, "tqqq_qqq_stay_relvol", "sma", 0.15),
+        (TqqqQqqEmaStayRelVolStrategy, "tqqq_qqq_ema_stay_relvol", "ema", 0.20),
+    ]:
+        strat = cls()
+        cfg = strat.prepare_config("daily")
+        assert strat.name == expected_name
+        assert cfg.ma_type == expected_ma
+        assert cfg.rel_vol_window == 252
+        assert cfg.vol_hyst == pytest.approx(expected_hyst)
+        assert cfg.bull_ticker == "TQQQ"
+        assert cfg.mid_ticker == "QQQ"
+        assert cfg.defensive_weights == (("QQQ", 1.0),)
+        assert cfg.max_open_positions == 1
+        assert strat.custom_universe(cfg)[0] == ["QQQ", "TQQQ"]
+        assert cfg.target_weights_for_state(STATE_CALM_BULL) == {"TQQQ": 1.0}
+        assert cfg.target_weights_for_state(STATE_HIGH_VOL_BULL) == {"QQQ": 1.0}
+        assert cfg.target_weights_for_state(STATE_DEFENSIVE) == {"QQQ": 1.0}
+
+        # Build downward trend into death cross -> manage_position must HOLD QQQ (no taxable exit)
+        closes = [100.0]
+        for _ in range(250):
+            closes.append(closes[-1] * 1.001)
+        for _ in range(120):
+            closes.append(closes[-1] * 0.992)
+        dates = pd.date_range("2020-01-01", periods=len(closes), freq="B")
+        qqq_df = pd.DataFrame({"Date": dates, "Close": closes})
+        strat.set_qqq_data(qqq_df)
+        st, _ = strat.current_regime(dates[-1], cfg)
+        assert st == STATE_DEFENSIVE
+        assert strat.manage_position({"ticker": "QQQ"}, qqq_df, dates[-1], cfg) is None
+        assert strat.manage_position({"ticker": "TQQQ"}, qqq_df, dates[-1], cfg)["exit"] is True
 
 
 def test_qld_qqq_5050_entries_and_annual_rebalance():

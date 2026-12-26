@@ -483,9 +483,15 @@ def _render_markdown(audits: list[dict[str, Any]], extra_sections: list[str] | N
         for sp, sv in a["subperiods"].items():
             lines.append(f"| {sp} | {sv['total_return_pct']:+.1f}% | {sv['cagr_pct']:+.1f}% | {sv['sharpe']:+.2f} | {sv['max_dd_pct']:.1f}% |")
         lines.append("")
-    if len(audits) >= 2 and all("error" not in a for a in audits[:2]):
-        c = _corr(audits[0]["_rets"], audits[1]["_rets"])
-        lines.append(f"### Pairwise Daily Return Correlation: `{audits[0]['label']}` vs `{audits[1]['label']}` = **{c:.3f}**")
+    valid_audits = [a for a in audits if "error" not in a and "_rets" in a]
+    if len(valid_audits) >= 2:
+        lines.append("### Pairwise Daily Return Correlation")
+        hdr = "| Strategy | " + " | ".join(a["label"].split(" (")[0] for a in valid_audits) + " |"
+        sep = "|---|" + "|".join("---:" for _ in valid_audits) + "|"
+        lines.extend([hdr, sep])
+        for a in valid_audits:
+            row = [f"{_corr(a['_rets'], b['_rets']):.3f}" for b in valid_audits]
+            lines.append(f"| `{a['label'].split(' (')[0]}` | " + " | ".join(row) + " |")
         lines.append("")
     if extra_sections:
         lines.extend(extra_sections)
@@ -1057,7 +1063,7 @@ def main() -> int:
     parser.add_argument("--skip-costs", action="store_true")
     parser.add_argument("--skip-universes", action="store_true")
     parser.add_argument("--max-tickers", type=int, default=None)
-    parser.add_argument("--out-dir", default="data/research")
+    parser.add_argument("--out-dir", default="accounts/research")
     args = parser.parse_args()
 
     if args.full_replay:

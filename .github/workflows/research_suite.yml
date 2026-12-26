@@ -12,7 +12,9 @@ on:
           - qld_qqq_gld_shy
           - qld_qqq_relvol
           - tqqq_qqq_ema_relvol
+          - tqqq_qqq_ema_stay_relvol
           - tqqq_qqq_relvol
+          - tqqq_qqq_stay_relvol
           - qld_qqq_shy
           - tqqq_qqq_gld_shy
           - qld_qqq_5050
@@ -82,7 +84,7 @@ jobs:
             --sim-start "${{ github.event.inputs.sim_start }}"
             --sim-end "${{ github.event.inputs.sim_end }}"
             --luck-runs "${{ github.event.inputs.luck_runs || '20' }}"
-            --out-dir data/research
+            --out-dir accounts/research
           )
           if [ "${{ github.event.inputs.skip_grid }}" = "true" ]; then args+=(--skip-grid); fi
           if [ "${{ github.event.inputs.skip_costs }}" = "true" ]; then args+=(--skip-costs); fi
@@ -94,5 +96,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: research-suite-reports
-          path: data/research/*
+          path: accounts/research/*
           if-no-files-found: warn

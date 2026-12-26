@@ -110,10 +110,14 @@ jobs:
         run: |
           echo "PWD=$(pwd)"
           echo "SIM_START='${{ github.event.inputs.sim_start }}' SIM_END='${{ github.event.inputs.sim_end }}' AS_OF_DATE='${{ github.event.inputs.as_of_date }}'"
+          if [ -d accounts ]; then
+            find accounts -maxdepth 4 -type f -ls
+          fi
           if [ -d data ]; then
             find data -maxdepth 4 -type f -ls
-          else
-            echo "WARNING: data/ directory does not exist in $(pwd)"
+          fi
+          if [ ! -d accounts ] && [ ! -d data ]; then
+            echo "WARNING: neither accounts/ nor data/ directory exists in $(pwd)"
           fi
 
       - name: Upload test output artifacts
@@ -127,6 +131,8 @@ jobs:
         with:
           name: strategy-test-portfolio-states
           path: |
+            accounts/*/test_*.json
+            accounts/**/test_*.json
             data/accounts/*/test_*.json
             data/**/test_*.json
           if-no-files-found: warn

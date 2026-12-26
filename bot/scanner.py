@@ -1385,6 +1385,7 @@ def _history_daily(symbol: str, start: str, end: str, auto_adjust: bool) -> pd.D
             end=end,
             progress=False,
             auto_adjust=auto_adjust,
+            actions=True,
             threads=False,
         )
 
