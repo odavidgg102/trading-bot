@@ -115,13 +115,37 @@ jobs:
           path: /tmp/breakout_ledger_cache
           key: breakout-ledger-data-v1-${{ github.event.inputs.sim_start || 'live' }}-${{ github.event.inputs.sim_end || 'live' }}-${{ github.run_id }}
 
+      - name: Verify generated test JSON outputs
+        if: >-
+          ${{ !cancelled() && github.event_name == 'workflow_dispatch' && (
+            github.event.inputs.sim_start != '' ||
+            github.event.inputs.sim_end != '' ||
+            github.event.inputs.as_of_date != ''
+          ) }}
+        run: |
+          echo "PWD=$(pwd)"
+          echo "SIM_START='${{ github.event.inputs.sim_start }}' SIM_END='${{ github.event.inputs.sim_end }}' AS_OF_DATE='${{ github.event.inputs.as_of_date }}'"
+          if [ -d data ]; then
+            find data -maxdepth 4 -type f -ls
+          else
+            echo "WARNING: data/ directory does not exist in $(pwd)"
+          fi
+
       - name: Upload test output artifacts
-        if: "${{ !cancelled() }}"
+        if: >-
+          ${{ !cancelled() && github.event_name == 'workflow_dispatch' && (
+            github.event.inputs.sim_start != '' ||
+            github.event.inputs.sim_end != '' ||
+            github.event.inputs.as_of_date != ''
+          ) }}
         uses: actions/upload-artifact@v4
         with:
           name: strategy-test-portfolio-states
-          path: data/accounts/**/test_*.json
-          if-no-files-found: ignore
+          path: |
+            data/accounts/*/test_*.json
+            data/**/test_*.json
+          if-no-files-found: warn
+          include-hidden-files: false
 
       - name: Commit live portfolio states
         if: >-
