@@ -871,17 +871,30 @@ def run_full_replay_research(
         grid_rows = []
         combos = []
         if hasattr(base_cfg, "slow_sma") and hasattr(base_cfg, "vol_cap"):
-            # 5x5 = 25-point plateau grid across Golden Cross slow SMA & realized vol cap
-            for sw in (150, 175, 200, 225, 250):
-                for vc in (0.20, 0.24, 0.28, 0.32, 0.36):
-                    combos.append({"slow_sma": sw, "vol_cap": vc})
-            # Fast-SMA & hysteresis ablations
-            combos.extend([
-                {"fast_sma": 40},
-                {"fast_sma": 60},
-                {"vol_hyst": 0.02},
-                {"vol_hyst": 0.06},
-            ])
+            if int(getattr(base_cfg, "rel_vol_window", 0) or 0) > 0:
+                # 5x5 = 25-point plateau grid across slow MA & scale-free relative vol ratio cap
+                for sw in (150, 175, 200, 225, 250):
+                    for vc in (0.85, 0.925, 1.0, 1.075, 1.15):
+                        combos.append({"slow_sma": sw, "vol_cap": vc})
+                # Fast-MA & hysteresis ablations
+                combos.extend([
+                    {"fast_sma": 40},
+                    {"fast_sma": 60},
+                    {"vol_hyst": 0.10},
+                    {"vol_hyst": 0.25},
+                ])
+            else:
+                # 5x5 = 25-point plateau grid across Golden Cross slow SMA & realized vol cap
+                for sw in (150, 175, 200, 225, 250):
+                    for vc in (0.20, 0.24, 0.28, 0.32, 0.36):
+                        combos.append({"slow_sma": sw, "vol_cap": vc})
+                # Fast-SMA & hysteresis ablations
+                combos.extend([
+                    {"fast_sma": 40},
+                    {"fast_sma": 60},
+                    {"vol_hyst": 0.02},
+                    {"vol_hyst": 0.06},
+                ])
         elif hasattr(base_cfg, "mom_lookback"):
             # 3x3x3 = 27-point plateau grid across the core momentum parameters
             for mom_lb in (189, 252, 315):

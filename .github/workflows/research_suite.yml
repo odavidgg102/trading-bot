@@ -11,6 +11,8 @@ on:
         options:
           - qld_qqq_gld_shy
           - qld_qqq_relvol
+          - tqqq_qqq_ema_relvol
+          - tqqq_qqq_relvol
           - qld_qqq_shy
           - tqqq_qqq_gld_shy
           - qld_qqq_5050

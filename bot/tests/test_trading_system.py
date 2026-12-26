@@ -464,7 +464,15 @@ def test_close_all_positions_at_test_period_end():
 
 
 def test_built_in_strategies_registry_and_single_timeframe_enforcement():
-    expected = ["qld_qqq_5050", "qld_qqq_gld_shy", "qld_qqq_relvol", "qld_qqq_shy", "tqqq_qqq_gld_shy"]
+    expected = [
+        "qld_qqq_5050",
+        "qld_qqq_gld_shy",
+        "qld_qqq_relvol",
+        "qld_qqq_shy",
+        "tqqq_qqq_ema_relvol",
+        "tqqq_qqq_gld_shy",
+        "tqqq_qqq_relvol",
+    ]
     assert DEFAULT_STRATEGY == "qld_qqq_gld_shy"
     assert list_strategies() == expected
     assert [s.name for s in get_all_strategies("daily")] == expected
@@ -2415,6 +2423,84 @@ def test_qld_qqq_relvol_scale_free_ratio_and_env(monkeypatch):
 
     monkeypatch.setenv("RL_REL_VOL_WINDOW", "180")
     assert strat.prepare_config().rel_vol_window == 180
+
+
+def test_tqqq_qqq_ema_and_sma_relvol_strategies(monkeypatch):
+    from strategies.regime_leverage import (
+        STATE_CALM_BULL,
+        STATE_DEFENSIVE,
+        STATE_HIGH_VOL_BULL,
+        TqqqQqqEmaRelVolStrategy,
+        TqqqQqqRelVolStrategy,
+        _compute_regime_state,
+    )
+
+    ema_strat = TqqqQqqEmaRelVolStrategy()
+    sma_strat = TqqqQqqRelVolStrategy()
+    ema_cfg = ema_strat.prepare_config()
+    sma_cfg = sma_strat.prepare_config()
+
+    assert ema_strat.name == "tqqq_qqq_ema_relvol"
+    assert ema_cfg.ma_type == "ema"
+    assert ema_cfg.rel_vol_window == 252
+    assert ema_cfg.vol_cap == pytest.approx(1.0)
+    assert ema_cfg.vol_hyst == pytest.approx(0.20)
+    assert ema_cfg.bull_ticker == "TQQQ"
+    assert ema_cfg.mid_ticker == "QQQ"
+    assert ema_strat.custom_universe(ema_cfg)[0] == ["QQQ", "TQQQ", "GLD", "SHY"]
+
+    assert sma_strat.name == "tqqq_qqq_relvol"
+    assert sma_cfg.ma_type == "sma"
+    assert sma_cfg.rel_vol_window == 252
+    assert sma_cfg.vol_cap == pytest.approx(1.0)
+    assert sma_cfg.vol_hyst == pytest.approx(0.15)
+    assert sma_cfg.bull_ticker == "TQQQ"
+    assert sma_strat.custom_universe(sma_cfg)[0] == ["QQQ", "TQQQ", "GLD", "SHY"]
+
+    # Build noisy baseline -> calm 20 bars -> high-vol 20 bars -> sharp drop where EMA crosses < 0 before SMA
+    closes = [100.0]
+    for i in range(250):
+        r = 0.012 if i % 2 == 0 else -0.010
+        closes.append(closes[-1] * math.exp(r))
+    for i in range(20):
+        r = 0.007 if i % 2 == 0 else -0.005
+        closes.append(closes[-1] * math.exp(r))
+    arr_calm = np.asarray(closes, dtype=float)
+    st_ec, d_ec = _compute_regime_state(arr_calm, rel_vol_window=252, vol_cap=1.0, vol_hyst=0.20, ma_type="ema")
+    assert st_ec == STATE_CALM_BULL
+    assert d_ec["vol_ratio"] < 0.80
+
+    # Verify exact recursive EMA definition matches ewm(span=50, adjust=False)
+    expected_ef = float(arr_calm[0])
+    kf = 2.0 / 51.0
+    for px in arr_calm[1:]:
+        expected_ef = kf * float(px) + (1.0 - kf) * expected_ef
+    assert d_ec["ma_fast"] == pytest.approx(expected_ef, rel=1e-9)
+
+    for i in range(20):
+        r = 0.025 if i % 2 == 0 else -0.024
+        closes.append(closes[-1] * math.exp(r))
+    st_ehv, d_ehv = _compute_regime_state(
+        np.asarray(closes, dtype=float), rel_vol_window=252, vol_cap=1.0, vol_hyst=0.20, ma_type="ema"
+    )
+    assert st_ehv == STATE_HIGH_VOL_BULL
+    assert d_ehv["vol_ratio"] > 1.20
+
+    for _ in range(110):
+        closes.append(closes[-1] * 0.992)
+    st_ed, _ = _compute_regime_state(
+        np.asarray(closes, dtype=float), rel_vol_window=252, vol_cap=1.0, vol_hyst=0.20, ma_type="ema"
+    )
+    assert st_ed == STATE_DEFENSIVE
+
+    with pytest.raises(ValueError, match="Invalid ma_type"):
+        _compute_regime_state(arr_calm, ma_type="wma")
+
+    monkeypatch.setenv("RL_MA_TYPE", "ema")
+    assert sma_strat.prepare_config().ma_type == "ema"
+    monkeypatch.setenv("RL_MA_TYPE", "sma")
+    assert ema_strat.prepare_config().ma_type == "sma"
+
 
 
 def test_qld_qqq_5050_entries_and_annual_rebalance():

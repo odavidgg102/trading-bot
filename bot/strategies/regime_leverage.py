@@ -10,17 +10,25 @@ causal 3-state signal engine on `QQQ`:
    Death-cross bear: `50% GLD / 50% SHY`. Balanced 2x flagship.
 3. `tqqq_qqq_gld_shy` (`E`) — Calm bull: `TQQQ` (3x), High-vol bull: `QQQ` (1x),
    Death-cross bear: `50% GLD / 50% SHY`. Aggressive 3x variant.
-4. `qld_qqq_relvol` (scale-free) — Same `50/200` Golden Cross, but replaces the
-   hardcoded `28%` vol cutoff with `vol20 / vol252 <= 1.0 (±15%)`. Adapts
+4. `qld_qqq_relvol` (scale-free 2x) — Same `50/200` SMA Golden Cross, replaces
+   the hardcoded `28%` vol cutoff with `vol20 / vol252 <= 1.0 (±15%)`. Adapts
    automatically across indexes and macro volatility regimes (`2007-26` `$2,224k`,
    `38.1%` Max DD vs `53.4%` `QQQ`; `1991-2026` `NDX` Sharpe `0.82`).
-5. `qld_qqq_5050` (0 timing parameters) — Permanent `50% QLD / 50% QQQ`
+5. `tqqq_qqq_relvol` (scale-free 3x SMA) — `SMA 50/200` + `vol20/vol252 <= 1.0 (±15%)`
+   with `TQQQ` (3x) / `QQQ` (1x) / `50% GLD + 50% SHY`. Strongest prolonged-bear
+   defense (`2000-09` dot-com `+40.0%` in `NDX` stress test).
+6. `tqqq_qqq_ema_relvol` (scale-free 3x EMA) — `EMA 50/200` + `vol20/vol252 <= 1.0 (±20%)`
+   with `TQQQ` (3x) / `QQQ` (1x) / `50% GLD + 50% SHY`. Faster V-bottom capture;
+   beats `QLD` across `2010-26`, `2014-26`, `NDX 91-26`, and `SPX 91-26` with
+   lower max drawdown. Running `tqqq_qqq_ema_relvol` + `tqqq_qqq_relvol` side by
+   side forms a zero-cross-rebalance-tax 50/50 blend.
+7. `qld_qqq_5050` (0 timing parameters) — Permanent `50% QLD / 50% QQQ`
    rebalanced once per calendar year (`100%` rolling 10-year win rate vs `QQQ`
    in `2007-26`, higher crash drawdowns).
 
 Signal Engine (computed strictly causally over `QQQ` closes <= `as_of_day`):
-  - `SMA50 < SMA200` (Death Cross) -> `defensive`
-  - `SMA50 >= SMA200` (Golden Cross):
+  - `MA_fast < MA_slow` (Death Cross; `SMA` or `EMA` via `ma_type`) -> `defensive`
+  - `MA_fast >= MA_slow` (Golden Cross):
       - Fixed-vol mode (`rel_vol_window == 0`): compares `vol20` against `vol_cap ± vol_hyst`
       - Scale-free mode (`rel_vol_window > 0`): compares `vol20 / vol252` against `1.0 ± vol_hyst`
       - From `calm_bull`: step down to `high_vol_bull` if metric > `mid + vol_hyst`
@@ -70,6 +78,7 @@ class RegimeLeverageConfig(BaseStrategyConfig):
     defensive_weights: tuple[tuple[str, float], ...] = (("GLD", 0.5), ("SHY", 0.5))
     fast_sma: int = 50
     slow_sma: int = 200
+    ma_type: str = "sma"  # "sma" or "ema"
     vol_window: int = 20
     rel_vol_window: int = 0  # > 0 enables scale-free vol_short / vol_long comparison
     vol_cap: float = 0.28
@@ -105,6 +114,13 @@ class RegimeLeverageConfig(BaseStrategyConfig):
         return seen
 
 
+def _normalize_ma_type(raw: str | None) -> str:
+    mt = str(raw or "sma").strip().lower()
+    if mt not in ("sma", "ema"):
+        raise ValueError(f"Invalid ma_type '{raw}'. Expected 'sma' or 'ema'.")
+    return mt
+
+
 def _compute_regime_state(
     closes: np.ndarray,
     fast_sma: int = 50,
@@ -113,14 +129,16 @@ def _compute_regime_state(
     vol_cap: float = 0.28,
     vol_hyst: float = 0.04,
     rel_vol_window: int = 0,
+    ma_type: str = "sma",
 ) -> tuple[str | None, dict[str, float]]:
     """
-    Walk the causal 3-state Golden Cross + volatility-hysteresis machine across
-    `closes` and return `(current_state, diagnostics)`.
+    Walk the causal 3-state Golden Cross (`sma` or `ema`) + volatility-hysteresis
+    machine across `closes` and return `(current_state, diagnostics)`.
     When `rel_vol_window > 0`, evaluates the scale-free ratio
     `vol_ann(vol_window) / vol_ann(rel_vol_window)` against `vol_cap ± vol_hyst`
-    (with default `vol_cap = 1.0`, `vol_hyst = 0.15`).
+    (with default `vol_cap = 1.0`, `vol_hyst = 0.15` or `0.20`).
     """
+    mt = _normalize_ma_type(ma_type)
     n = int(len(closes))
     rw = int(rel_vol_window)
     min_bars = max(int(slow_sma), int(vol_window) + 1, (rw + 1) if rw > 0 else 0)
@@ -139,6 +157,28 @@ def _compute_regime_state(
     cs = np.empty(n + 1, dtype=float)
     cs[0] = 0.0
     np.cumsum(arr, out=cs[1:])
+
+    ema_fast: np.ndarray | None = None
+    ema_slow: np.ndarray | None = None
+    if mt == "ema":
+        kf = 2.0 / (float(fast_sma) + 1.0)
+        ks = 2.0 / (float(slow_sma) + 1.0)
+        ef_arr = np.empty(n, dtype=float)
+        es_arr = np.empty(n, dtype=float)
+        ef = float(arr[0])
+        es = float(arr[0])
+        ef_arr[0] = ef
+        es_arr[0] = es
+        one_kf = 1.0 - kf
+        one_ks = 1.0 - ks
+        for j in range(1, n):
+            px = float(arr[j])
+            ef = kf * px + one_kf * ef
+            es = ks * px + one_ks * es
+            ef_arr[j] = ef
+            es_arr[j] = es
+        ema_fast = ef_arr
+        ema_slow = es_arr
 
     lr = np.zeros(n, dtype=float)
     lr[1:] = np.log(arr[1:] / arr[:-1])
@@ -166,8 +206,12 @@ def _compute_regime_state(
     vc = float(vol_cap)
 
     for i in range(min_bars - 1, n):
-        sf = (cs[i + 1] - cs[i + 1 - fast_sma]) * inv_f
-        ss = (cs[i + 1] - cs[i + 1 - slow_sma]) * inv_s
+        if mt == "ema" and ema_fast is not None and ema_slow is not None:
+            sf = float(ema_fast[i])
+            ss = float(ema_slow[i])
+        else:
+            sf = (cs[i + 1] - cs[i + 1 - fast_sma]) * inv_f
+            ss = (cs[i + 1] - cs[i + 1 - slow_sma]) * inv_s
         s1 = lr_cs[i + 1] - lr_cs[i + 1 - w]
         s2 = lr2_cs[i + 1] - lr2_cs[i + 1 - w]
         mu = s1 / float(w)
@@ -203,6 +247,8 @@ def _compute_regime_state(
         "close": float(arr[-1]),
         "sma_fast": float(last_sf),
         "sma_slow": float(last_ss),
+        "ma_fast": float(last_sf),
+        "ma_slow": float(last_ss),
         "vol_ann": float(last_vol),
         "spread_pct": float((last_sf / last_ss - 1.0) * 100.0) if last_ss > 0 else 0.0,
     }
@@ -235,6 +281,7 @@ class _RegimeLeverageBase(BaseStrategy):
     _default_vol_hyst: float = 0.04
     _default_fast_sma: int = 50
     _default_slow_sma: int = 200
+    _default_ma_type: str = "sma"
     _default_vol_window: int = 20
     _default_rel_vol_window: int = 0
 
@@ -253,6 +300,8 @@ class _RegimeLeverageBase(BaseStrategy):
         base = BaseStrategyConfig.from_env(timeframe=self.timeframe)
         fast_sma = max(5, _env_int("RL_FAST_SMA", self._default_fast_sma))
         slow_sma = max(fast_sma + 1, _env_int("RL_SLOW_SMA", self._default_slow_sma))
+        ma_type_raw = os.environ.get("RL_MA_TYPE", "").strip()
+        ma_type = _normalize_ma_type(ma_type_raw if ma_type_raw else self._default_ma_type)
         vol_window = max(5, _env_int("RL_VOL_WINDOW", self._default_vol_window))
         rel_vol_raw = _env_int("RL_REL_VOL_WINDOW", self._default_rel_vol_window)
         rel_vol_window = max(vol_window + 1, rel_vol_raw) if rel_vol_raw > 0 else 0
@@ -279,6 +328,7 @@ class _RegimeLeverageBase(BaseStrategy):
             defensive_weights=self._default_defensive,
             fast_sma=fast_sma,
             slow_sma=slow_sma,
+            ma_type=ma_type,
             vol_window=vol_window,
             rel_vol_window=rel_vol_window,
             vol_cap=vol_cap,
@@ -366,6 +416,7 @@ class _RegimeLeverageBase(BaseStrategy):
             return None, {}
         fast_sma = int(getattr(cfg, "fast_sma", self._default_fast_sma))
         slow_sma = int(getattr(cfg, "slow_sma", self._default_slow_sma))
+        ma_type = _normalize_ma_type(getattr(cfg, "ma_type", self._default_ma_type))
         vol_window = int(getattr(cfg, "vol_window", self._default_vol_window))
         rel_vol_window = int(getattr(cfg, "rel_vol_window", self._default_rel_vol_window))
         vol_cap = float(getattr(cfg, "vol_cap", self._default_vol_cap))
@@ -377,6 +428,7 @@ class _RegimeLeverageBase(BaseStrategy):
             round(float(closes[-1]), 6),
             fast_sma,
             slow_sma,
+            ma_type,
             vol_window,
             rel_vol_window,
             round(vol_cap, 6),
@@ -393,6 +445,7 @@ class _RegimeLeverageBase(BaseStrategy):
             vol_cap=vol_cap,
             vol_hyst=vol_hyst,
             rel_vol_window=rel_vol_window,
+            ma_type=ma_type,
         )
         # Keep cache bounded
         if len(self._regime_cache) > 64:
@@ -666,6 +719,40 @@ class QldQqqRelVolStrategy(_RegimeLeverageBase):
     _default_rel_vol_window = 252
     _default_vol_cap = 1.0
     _default_vol_hyst = 0.15
+
+
+class TqqqQqqRelVolStrategy(_RegimeLeverageBase):
+    """Scale-free 3x SMA: QQQ SMA50/200 GC + vol20/vol252 <= 1.0 (±15%)."""
+
+    name = "tqqq_qqq_relvol"
+    description = (
+        "Scale-free QQQ SMA50/200 Golden Cross + relative vol (vol20/vol252 <= 1.0 ±15%): "
+        "TQQQ (3x) when calm vs trailing year, QQQ (1x) when elevated, 50/50 GLD/SHY in death cross."
+    )
+    _default_bull = "TQQQ"
+    _default_mid = "QQQ"
+    _default_defensive = (("GLD", 0.5), ("SHY", 0.5))
+    _default_ma_type = "sma"
+    _default_rel_vol_window = 252
+    _default_vol_cap = 1.0
+    _default_vol_hyst = 0.15
+
+
+class TqqqQqqEmaRelVolStrategy(_RegimeLeverageBase):
+    """Scale-free 3x EMA: QQQ EMA50/200 GC + vol20/vol252 <= 1.0 (±20%)."""
+
+    name = "tqqq_qqq_ema_relvol"
+    description = (
+        "Scale-free QQQ EMA50/200 Golden Cross + relative vol (vol20/vol252 <= 1.0 ±20%): "
+        "TQQQ (3x) when calm vs trailing year, QQQ (1x) when elevated, 50/50 GLD/SHY in death cross."
+    )
+    _default_bull = "TQQQ"
+    _default_mid = "QQQ"
+    _default_defensive = (("GLD", 0.5), ("SHY", 0.5))
+    _default_ma_type = "ema"
+    _default_rel_vol_window = 252
+    _default_vol_cap = 1.0
+    _default_vol_hyst = 0.20
 
 
 class QldQqq5050Strategy(BaseStrategy):

@@ -1,14 +1,18 @@
 """
 Strategy Registry (Per-Timeframe, Separate Accounts)
 ====================================================
-Registers the five empirically validated strategies, each running inside its
+Registers the seven empirically validated strategies, each running inside its
 own isolated $100,000 Daily (1D) account
 (`data/accounts/<account_id>/portfolio_state.json`):
 
 - `qld_qqq_5050` — Zero timing parameters: permanent `50% QLD / 50% QQQ`,
   rebalanced once per calendar year.
-- `qld_qqq_relvol` — Scale-free `QQQ 50/200 Golden Cross + vol20/vol252 <= 1.0 (±15%)`:
+- `qld_qqq_relvol` — Scale-free `QQQ SMA50/200 Golden Cross + vol20/vol252 <= 1.0 (±15%)`:
   `QLD` (2x) calm / `QQQ` (1x) elevated / `50% GLD + 50% SHY` death cross.
+- `tqqq_qqq_relvol` — Scale-free `QQQ SMA50/200 Golden Cross + vol20/vol252 <= 1.0 (±15%)`:
+  `TQQQ` (3x) calm / `QQQ` (1x) elevated / `50% GLD + 50% SHY` death cross.
+- `tqqq_qqq_ema_relvol` — Scale-free `QQQ EMA50/200 Golden Cross + vol20/vol252 <= 1.0 (±20%)`:
+  `TQQQ` (3x) calm / `QQQ` (1x) elevated / `50% GLD + 50% SHY` death cross.
 - `qld_qqq_shy` (`C-SHY`) — `QLD` (2x) calm bull / `QQQ` (1x) high-vol bull /
   `SHY` (100%) death-cross defensive (zero gold reliance).
 - `qld_qqq_gld_shy` (`C`, default) — `QLD` (2x) calm bull / `QQQ` (1x) high-vol
@@ -27,7 +31,9 @@ from strategies.regime_leverage import (
     QldQqqGldShyStrategy,
     QldQqqRelVolStrategy,
     QldQqqShyStrategy,
+    TqqqQqqEmaRelVolStrategy,
     TqqqQqqGldShyStrategy,
+    TqqqQqqRelVolStrategy,
 )
 
 STRATEGIES: dict[str, type[BaseStrategy]] = {
@@ -35,7 +41,9 @@ STRATEGIES: dict[str, type[BaseStrategy]] = {
     QldQqqRelVolStrategy.name: QldQqqRelVolStrategy,
     QldQqqShyStrategy.name: QldQqqShyStrategy,
     QldQqqGldShyStrategy.name: QldQqqGldShyStrategy,
+    TqqqQqqEmaRelVolStrategy.name: TqqqQqqEmaRelVolStrategy,
     TqqqQqqGldShyStrategy.name: TqqqQqqGldShyStrategy,
+    TqqqQqqRelVolStrategy.name: TqqqQqqRelVolStrategy,
 }
 
 DEFAULT_STRATEGY: str | None = QldQqqGldShyStrategy.name
