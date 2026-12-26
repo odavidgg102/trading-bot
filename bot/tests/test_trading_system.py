@@ -2091,6 +2091,7 @@ def test_regime_leverage_defaults_and_universe_contracts():
         assert cfg.rel_vol_window == 252
         assert cfg.vol_cap == pytest.approx(1.0)
         assert cfg.vol_hyst == pytest.approx(0.30)
+        assert cfg.require_neg_ret_for_vol_exit is True
         assert cfg.catastrophe_stop_pct == 0.0
         assert strat.max_positions(cfg) == exp_max_pos
         assert strat.max_position_weight(cfg) == pytest.approx(1.0)
@@ -2195,6 +2196,7 @@ def test_regime_leverage_state_machine_hysteresis_and_causality(monkeypatch):
     monkeypatch.setenv("RL_MA_TYPE", "sma")
     monkeypatch.setenv("RL_VOL_CAP", "0.28")
     monkeypatch.setenv("RL_VOL_HYST", "0.04")
+    monkeypatch.setenv("RL_REQUIRE_NEG_RET", "0")
     cfg = strat.prepare_config()
     dates = pd.bdate_range("2023-01-02", periods=len(closes))
     qqq_df = _build_etf_df("QQQ", closes, dates=dates)
@@ -2245,6 +2247,7 @@ def test_regime_leverage_manage_position_exit_reasons(monkeypatch):
     monkeypatch.setenv("RL_REL_VOL_WINDOW", "0")
     monkeypatch.setenv("RL_VOL_CAP", "0.28")
     monkeypatch.setenv("RL_VOL_HYST", "0.04")
+    monkeypatch.setenv("RL_REQUIRE_NEG_RET", "0")
     strat = TqqqQqqRelVolStrategy()
     cfg = strat.prepare_config()
     strat.set_qqq_data(qqq_df)
@@ -2348,6 +2351,7 @@ def test_regime_leverage_step_portfolio_session_rotations(monkeypatch):
     monkeypatch.setenv("RL_REL_VOL_WINDOW", "0")
     monkeypatch.setenv("RL_VOL_CAP", "0.28")
     monkeypatch.setenv("RL_VOL_HYST", "0.04")
+    monkeypatch.setenv("RL_REQUIRE_NEG_RET", "0")
     strat = TqqqQqqRelVolStrategy()
     cfg = strat.prepare_config()
     tickers, sector_map = strat.custom_universe(cfg)
@@ -2544,6 +2548,54 @@ def test_tqqq_stay_relvol_holds_qqq_across_death_cross():
         assert st == STATE_DEFENSIVE
         assert strat.manage_position({"ticker": "QQQ"}, qqq_df, dates[-1], cfg) is None
         assert strat.manage_position({"ticker": "TQQQ"}, qqq_df, dates[-1], cfg)["exit"] is True
+
+
+def test_directional_volatility_guard_skips_meltup_exits(monkeypatch):
+    from strategies.regime_leverage import (
+        STATE_CALM_BULL,
+        STATE_HIGH_VOL_BULL,
+        TqqqQqqEmaStayRelVolStrategy,
+        _compute_regime_state,
+    )
+
+    # 255 calm upward bars (so state enters calm_bull after 252-bar warmup),
+    # then 20 high-vol bars whose net 20d return is strongly positive
+    closes = [100.0]
+    for _ in range(255):
+        closes.append(closes[-1] * 1.001)
+    for i in range(20):
+        r = 0.032 if i % 2 == 0 else -0.020  # high realized vol, positive net drift
+        closes.append(closes[-1] * math.exp(r))
+    arr_up = np.asarray(closes, dtype=float)
+    assert arr_up[-1] > arr_up[-21]
+
+    # Symmetric exit steps down despite positive 20d return
+    st_sym, d_sym = _compute_regime_state(
+        arr_up, rel_vol_window=252, vol_cap=1.0, vol_hyst=0.30, ma_type="ema", require_neg_ret_for_vol_exit=False
+    )
+    assert d_sym["vol_ratio"] > 1.30
+    assert st_sym == STATE_HIGH_VOL_BULL
+
+    # Directional guard holds calm_bull while 20d return remains positive
+    st_dir, _ = _compute_regime_state(
+        arr_up, rel_vol_window=252, vol_cap=1.0, vol_hyst=0.30, ma_type="ema", require_neg_ret_for_vol_exit=True
+    )
+    assert st_dir == STATE_CALM_BULL
+
+    # Once net 20d return flips negative with high vol, directional guard exits immediately
+    arr_dn = np.append(arr_up, arr_up[-1] * 0.80)
+    assert arr_dn[-1] < arr_dn[-21]
+    st_dn, d_dn = _compute_regime_state(
+        arr_dn, rel_vol_window=252, vol_cap=1.0, vol_hyst=0.30, ma_type="ema", require_neg_ret_for_vol_exit=True
+    )
+    assert d_dn["vol_ratio"] > 1.30
+    assert st_dn == STATE_HIGH_VOL_BULL
+
+    # Env override toggles the guard cleanly
+    strat = TqqqQqqEmaStayRelVolStrategy()
+    assert strat.prepare_config().require_neg_ret_for_vol_exit is True
+    monkeypatch.setenv("RL_REQUIRE_NEG_RET", "0")
+    assert strat.prepare_config().require_neg_ret_for_vol_exit is False
 
 
 

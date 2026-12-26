@@ -81,6 +81,7 @@ class RegimeLeverageConfig(BaseStrategyConfig):
     rel_vol_window: int = 0  # > 0 enables scale-free vol_short / vol_long comparison
     vol_cap: float = 0.28
     vol_hyst: float = 0.04
+    require_neg_ret_for_vol_exit: bool = False  # Only step down on vol spike when vol_window return < 0
     catastrophe_stop_pct: float = 0.0  # 0.0 = pure regime exits (no hard stop)
     max_open_positions: int = 2
     max_pos_weight: float = 1.0
@@ -128,6 +129,7 @@ def _compute_regime_state(
     vol_hyst: float = 0.04,
     rel_vol_window: int = 0,
     ma_type: str = "sma",
+    require_neg_ret_for_vol_exit: bool = False,
 ) -> tuple[str | None, dict[str, float]]:
     """
     Walk the causal 3-state Golden Cross (`sma` or `ema`) + volatility-hysteresis
@@ -135,6 +137,9 @@ def _compute_regime_state(
     When `rel_vol_window > 0`, evaluates the scale-free ratio
     `vol_ann(vol_window) / vol_ann(rel_vol_window)` against `vol_cap ± vol_hyst`
     (with default `vol_cap = 1.0`, `vol_hyst = 0.30`).
+    When `require_neg_ret_for_vol_exit` is True, a `calm_bull -> high_vol_bull`
+    volatility step-down only fires if the trailing `vol_window`-bar log return
+    is negative (avoids selling leveraged uptrends into bullish melt-up vol).
     """
     mt = _normalize_ma_type(ma_type)
     n = int(len(closes))
@@ -231,7 +236,8 @@ def _compute_regime_state(
         if sf < ss:
             state = STATE_DEFENSIVE
         elif state == STATE_CALM_BULL:
-            state = STATE_HIGH_VOL_BULL if metric > hi_th else STATE_CALM_BULL
+            vol_exit = metric > hi_th and (not require_neg_ret_for_vol_exit or s1 < 0.0)
+            state = STATE_HIGH_VOL_BULL if vol_exit else STATE_CALM_BULL
         elif state == STATE_HIGH_VOL_BULL:
             state = STATE_CALM_BULL if metric < lo_th else STATE_HIGH_VOL_BULL
         else:
@@ -266,6 +272,17 @@ def _env_int(name: str, default: int) -> int:
     return int(raw) if raw else int(default)
 
 
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name, "").strip().lower()
+    if not raw:
+        return bool(default)
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return bool(default)
+
+
 class _RegimeLeverageBase(BaseStrategy):
     """Shared causal Golden Cross + volatility step-down ETF strategy base."""
 
@@ -282,6 +299,7 @@ class _RegimeLeverageBase(BaseStrategy):
     _default_ma_type: str = "sma"
     _default_vol_window: int = 20
     _default_rel_vol_window: int = 0
+    _default_require_neg_ret_for_vol_exit: bool = False
 
     def __init__(self) -> None:
         self._qqq_dates_d: np.ndarray | None = None
@@ -305,6 +323,7 @@ class _RegimeLeverageBase(BaseStrategy):
         rel_vol_window = max(vol_window + 1, rel_vol_raw) if rel_vol_raw > 0 else 0
         vol_cap = max(0.05, _env_float("RL_VOL_CAP", self._default_vol_cap))
         vol_hyst = max(0.0, _env_float("RL_VOL_HYST", self._default_vol_hyst))
+        require_neg_ret = _env_bool("RL_REQUIRE_NEG_RET", self._default_require_neg_ret_for_vol_exit)
         max_pos = max(1, len({t for t, _ in self._default_defensive}))
         return RegimeLeverageConfig(
             timeframe=self.timeframe,
@@ -331,6 +350,7 @@ class _RegimeLeverageBase(BaseStrategy):
             rel_vol_window=rel_vol_window,
             vol_cap=vol_cap,
             vol_hyst=vol_hyst,
+            require_neg_ret_for_vol_exit=require_neg_ret,
             catastrophe_stop_pct=0.0,
             max_open_positions=max_pos,
             max_pos_weight=1.0,
@@ -419,6 +439,7 @@ class _RegimeLeverageBase(BaseStrategy):
         rel_vol_window = int(getattr(cfg, "rel_vol_window", self._default_rel_vol_window))
         vol_cap = float(getattr(cfg, "vol_cap", self._default_vol_cap))
         vol_hyst = float(getattr(cfg, "vol_hyst", self._default_vol_hyst))
+        require_neg_ret = bool(getattr(cfg, "require_neg_ret_for_vol_exit", self._default_require_neg_ret_for_vol_exit))
         cache_key = (
             str(getattr(cfg, "signal_ticker", "QQQ")).upper().strip(),
             as_of_d,
@@ -431,6 +452,7 @@ class _RegimeLeverageBase(BaseStrategy):
             rel_vol_window,
             round(vol_cap, 6),
             round(vol_hyst, 6),
+            require_neg_ret,
         )
         hit = self._regime_cache.get(cache_key)
         if hit is not None:
@@ -444,6 +466,7 @@ class _RegimeLeverageBase(BaseStrategy):
             vol_hyst=vol_hyst,
             rel_vol_window=rel_vol_window,
             ma_type=ma_type,
+            require_neg_ret_for_vol_exit=require_neg_ret,
         )
         # Keep cache bounded
         if len(self._regime_cache) > 64:
@@ -659,12 +682,13 @@ class _RegimeLeverageBase(BaseStrategy):
 
 
 class TqqqQqqRelVolStrategy(_RegimeLeverageBase):
-    """Scale-free 3x SMA: QQQ SMA50/200 GC + vol20/vol252 <= 1.0 (±0.30)."""
+    """Scale-free 3x SMA: QQQ SMA50/200 GC + vol20/vol252 <= 1.0 (±0.30, down-vol exit)."""
 
     name = "tqqq_qqq_relvol"
     description = (
-        "Scale-free QQQ SMA50/200 Golden Cross + relative vol (vol20/vol252 <= 1.0 ±0.30): "
-        "TQQQ (3x) when calm vs trailing year, QQQ (1x) when elevated, 50/50 GLD/SHY in death cross."
+        "Scale-free QQQ SMA50/200 Golden Cross + relative vol (vol20/vol252 <= 1.0 ±0.30, "
+        "exit only on negative 20d return): TQQQ (3x) when calm vs trailing year, QQQ (1x) "
+        "on downside vol spikes, 50/50 GLD/SHY in death cross."
     )
     _default_bull = "TQQQ"
     _default_mid = "QQQ"
@@ -673,15 +697,17 @@ class TqqqQqqRelVolStrategy(_RegimeLeverageBase):
     _default_rel_vol_window = 252
     _default_vol_cap = 1.0
     _default_vol_hyst = 0.30
+    _default_require_neg_ret_for_vol_exit = True
 
 
 class TqqqQqqEmaRelVolStrategy(_RegimeLeverageBase):
-    """Scale-free 3x EMA: QQQ EMA50/200 GC + vol20/vol252 <= 1.0 (±0.30)."""
+    """Scale-free 3x EMA: QQQ EMA50/200 GC + vol20/vol252 <= 1.0 (±0.30, down-vol exit)."""
 
     name = "tqqq_qqq_ema_relvol"
     description = (
-        "Scale-free QQQ EMA50/200 Golden Cross + relative vol (vol20/vol252 <= 1.0 ±0.30): "
-        "TQQQ (3x) when calm vs trailing year, QQQ (1x) when elevated, 50/50 GLD/SHY in death cross."
+        "Scale-free QQQ EMA50/200 Golden Cross + relative vol (vol20/vol252 <= 1.0 ±0.30, "
+        "exit only on negative 20d return): TQQQ (3x) when calm vs trailing year, QQQ (1x) "
+        "on downside vol spikes, 50/50 GLD/SHY in death cross."
     )
     _default_bull = "TQQQ"
     _default_mid = "QQQ"
@@ -690,16 +716,17 @@ class TqqqQqqEmaRelVolStrategy(_RegimeLeverageBase):
     _default_rel_vol_window = 252
     _default_vol_cap = 1.0
     _default_vol_hyst = 0.30
+    _default_require_neg_ret_for_vol_exit = True
 
 
 class TqqqQqqStayRelVolStrategy(_RegimeLeverageBase):
-    """Scale-free 3x SMA (stay-in-equity): TQQQ calm / QQQ elevated & death cross."""
+    """Scale-free 3x SMA (stay-in-equity): TQQQ calm / QQQ downside-vol & death cross."""
 
     name = "tqqq_qqq_stay_relvol"
     description = (
-        "Scale-free QQQ SMA50/200 Golden Cross + relative vol (vol20/vol252 <= 1.0 ±0.30): "
-        "TQQQ (3x) when calm vs trailing year, QQQ (1x) in high-vol bull and death cross "
-        "(no GLD/SHY rotation; avoids V-bottom whipsaws & extra taxable round-trips)."
+        "Scale-free QQQ SMA50/200 Golden Cross + relative vol (vol20/vol252 <= 1.0 ±0.30, "
+        "exit only on negative 20d return): TQQQ (3x) when calm vs trailing year, QQQ (1x) "
+        "on downside vol spikes and death cross (avoids V-bottom & melt-up whipsaws)."
     )
     _default_bull = "TQQQ"
     _default_mid = "QQQ"
@@ -708,16 +735,17 @@ class TqqqQqqStayRelVolStrategy(_RegimeLeverageBase):
     _default_rel_vol_window = 252
     _default_vol_cap = 1.0
     _default_vol_hyst = 0.30
+    _default_require_neg_ret_for_vol_exit = True
 
 
 class TqqqQqqEmaStayRelVolStrategy(_RegimeLeverageBase):
-    """Scale-free 3x EMA (stay-in-equity): TQQQ calm / QQQ elevated & death cross."""
+    """Scale-free 3x EMA (stay-in-equity): TQQQ calm / QQQ downside-vol & death cross."""
 
     name = "tqqq_qqq_ema_stay_relvol"
     description = (
-        "Scale-free QQQ EMA50/200 Golden Cross + relative vol (vol20/vol252 <= 1.0 ±0.30): "
-        "TQQQ (3x) when calm vs trailing year, QQQ (1x) in high-vol bull and death cross "
-        "(no GLD/SHY rotation; avoids V-bottom whipsaws & extra taxable round-trips)."
+        "Scale-free QQQ EMA50/200 Golden Cross + relative vol (vol20/vol252 <= 1.0 ±0.30, "
+        "exit only on negative 20d return): TQQQ (3x) when calm vs trailing year, QQQ (1x) "
+        "on downside vol spikes and death cross (avoids V-bottom & melt-up whipsaws)."
     )
     _default_bull = "TQQQ"
     _default_mid = "QQQ"
@@ -726,3 +754,4 @@ class TqqqQqqEmaStayRelVolStrategy(_RegimeLeverageBase):
     _default_rel_vol_window = 252
     _default_vol_cap = 1.0
     _default_vol_hyst = 0.30
+    _default_require_neg_ret_for_vol_exit = True

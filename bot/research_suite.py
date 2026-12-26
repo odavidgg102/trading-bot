@@ -909,6 +909,7 @@ def run_full_replay_research(
                     {"fast_sma": 60},
                     {"vol_hyst": 0.20},
                     {"vol_hyst": 0.40},
+                    {"require_neg_ret_for_vol_exit": False},
                 ])
             else:
                 # 5x5 = 25-point plateau grid across Golden Cross slow SMA & realized vol cap
