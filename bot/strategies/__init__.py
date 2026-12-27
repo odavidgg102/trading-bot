@@ -1,12 +1,14 @@
 """
 Strategy Registry (Per-Timeframe, Separate Accounts)
 ====================================================
-Registers the four empirically validated, scale-free `TQQQ` strategies, each
+Registers the five empirically validated, scale-free `TQQQ` strategies, each
 running inside its own isolated $100,000 Daily (1D) account
 (`data/accounts/<account_id>/portfolio_state.json`):
 
 - `tqqq_qqq_no_ma_stay_relvol` (default) — Scale-free `QQQ vol20/vol252 <= 1.0 (±0.30)` (no MA trend filter):
   `TQQQ` (3x) calm / `QQQ` (1x) elevated downside vol.
+- `tqqq_qqq_no_ma_dir_stay_relvol` — Scale-free `QQQ vol20/vol252 <= 1.0 (±0.30)` (no MA trend filter,
+  symmetric directional guard): `TQQQ` (3x) calm with positive 20d return / `QQQ` (1x) otherwise.
 - `tqqq_qqq_ema_stay_relvol` — Scale-free `QQQ EMA50/200 Golden Cross + vol20/vol252 <= 1.0 (±0.30)`:
   `TQQQ` (3x) calm / `QQQ` (1x) elevated & death cross (no GLD/SHY exit).
 - `tqqq_qqq_stay_relvol` — Scale-free `QQQ SMA50/200 Golden Cross + vol20/vol252 <= 1.0 (±0.30)`:
@@ -23,6 +25,7 @@ from strategies.base import VALID_TIMEFRAMES, BaseStrategy, BaseStrategyConfig
 from strategies.regime_leverage import (
     TqqqQqqEmaRelVolStrategy,
     TqqqQqqEmaStayRelVolStrategy,
+    TqqqQqqNoMaDirStayRelVolStrategy,
     TqqqQqqNoMaStayRelVolStrategy,
     TqqqQqqStayRelVolStrategy,
 )
@@ -30,6 +33,7 @@ from strategies.regime_leverage import (
 STRATEGIES: dict[str, type[BaseStrategy]] = {
     TqqqQqqEmaRelVolStrategy.name: TqqqQqqEmaRelVolStrategy,
     TqqqQqqEmaStayRelVolStrategy.name: TqqqQqqEmaStayRelVolStrategy,
+    TqqqQqqNoMaDirStayRelVolStrategy.name: TqqqQqqNoMaDirStayRelVolStrategy,
     TqqqQqqNoMaStayRelVolStrategy.name: TqqqQqqNoMaStayRelVolStrategy,
     TqqqQqqStayRelVolStrategy.name: TqqqQqqStayRelVolStrategy,
 }

@@ -48,15 +48,11 @@ NON_EQUITY_EXCLUSIONS = frozenset({
 
 
 def rolling_mean(arr: np.ndarray, window: int) -> np.ndarray:
-    n = len(arr)
-    out = np.full(n, np.nan, dtype=float)
-    if window <= 0 or n < window:
-        return out
-    cs = np.empty(n + 1, dtype=float)
-    cs[0] = 0.0
-    np.cumsum(arr, out=cs[1:])
-    out[window - 1:] = (cs[window:] - cs[:-window]) / float(window)
-    return out
+    import pandas as pd
+
+    if window <= 0 or len(arr) < window:
+        return np.full(len(arr), np.nan, dtype=float)
+    return pd.Series(arr, dtype=float).rolling(window, min_periods=window).mean().to_numpy(dtype=float)
 
 
 def rolling_median(arr: np.ndarray, window: int) -> np.ndarray:

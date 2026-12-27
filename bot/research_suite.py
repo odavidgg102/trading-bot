@@ -2,7 +2,7 @@
 """
 Quantitative Strategy Research & Stress-Testing Suite
 =====================================================
-Implements the full robustness audit framework on `tqqq_qqq_ema_stay_relvol` (and any
+Implements the full robustness audit framework on `tqqq_qqq_no_ma_stay_relvol` (and any
 other registered `BaseStrategy`), supporting both instant offline JSON
 auditing and full-replay OHLCV stress testing:
 
@@ -22,14 +22,14 @@ auditing and full-replay OHLCV stress testing:
    - Full replay: `all` vs `sp500` (large-cap) vs `ex_sp500` (mid/small-cap) vs `ex_tech`
 
 Usage:
-  # Instant offline audit (zero external deps, pure Python stdlib):
+  # Instant offline audit (uses repo venv: numpy/scipy):
   python3 bot/research_suite.py --audit-json \\
       <backtest_state.json> \\
       --out data/research/offline_audit.md
 
   # Full market-replay stress test (uses repo venv + market cache):
-  python bot/research_suite.py --full-replay --strategy tqqq_qqq_ema_stay_relvol \\
-      --sim-start 2014-01-01 --sim-end 2026-12-12 \\
+  python bot/research_suite.py --full-replay --strategy tqqq_qqq_no_ma_stay_relvol \\
+      --sim-start 2011-01-01 --sim-end 2026-12-27 \\
       --luck-runs 20 --out-dir data/research
 """
 
@@ -47,9 +47,12 @@ import sys
 import time
 from typing import Any
 
+import numpy as np
+from scipy import stats
+
 
 # ---------------------------------------------------------------------------
-# Pure-stdlib statistics (PSR, DSR, bootstrap, correlation, drawdown)
+# Statistical helpers (scipy/numpy backed: PSR, DSR, bootstrap, correlation)
 # ---------------------------------------------------------------------------
 
 def _decode_equity_curve(ec: Any) -> list[dict[str, Any]]:
@@ -60,44 +63,12 @@ def _decode_equity_curve(ec: Any) -> list[dict[str, Any]]:
 
 
 def _normal_cdf(x: float) -> float:
-    return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+    return float(stats.norm.cdf(x))
 
 
 def _normal_ppf(p: float) -> float:
-    """Acklam inverse standard normal CDF."""
-    p = min(max(p, 1e-12), 1.0 - 1e-12)
-    a = (
-        -3.969683028665376e01, 2.209460984245205e02, -2.759285104469687e02,
-        1.383577518672690e02, -3.066479806614716e01, 2.506628277459239e00,
-    )
-    b = (
-        -5.447609879822406e01, 1.615858368580409e02, -1.556989798598866e02,
-        6.680131188771972e01, -1.328068155288572e01,
-    )
-    c = (
-        -7.784894002430293e-03, -3.223964580411365e-01, -2.400758277161838e00,
-        -2.549732539343734e00, 4.374664141464968e00, 2.938163982698783e00,
-    )
-    d = (
-        7.784695709041462e-03, 3.224671290700398e-01,
-        2.445134137142996e00, 3.754408661907416e00,
-    )
-    pl, ph = 0.02425, 1.0 - 0.02425
-    if p < pl:
-        q = math.sqrt(-2.0 * math.log(p))
-        return (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / (
-            (((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0
-        )
-    if p <= ph:
-        q = p - 0.5
-        r = q * q
-        return (((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5]) * q / (
-            ((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1.0
-        )
-    q = math.sqrt(-2.0 * math.log(1.0 - p))
-    return -(((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / (
-        (((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0
-    )
+    """Inverse standard normal CDF backed by scipy.stats.norm.ppf."""
+    return float(stats.norm.ppf(min(max(p, 1e-12), 1.0 - 1e-12)))
 
 
 def _moments(xs: list[float]) -> tuple[float, float, float, float]:
@@ -105,13 +76,14 @@ def _moments(xs: list[float]) -> tuple[float, float, float, float]:
     n = len(xs)
     if n < 2:
         return (xs[0] if xs else 0.0), 1e-12, 0.0, 3.0
-    m = sum(xs) / n
-    diffs = [x - m for x in xs]
-    var = sum(d * d for d in diffs) / (n - 1)
-    sd = math.sqrt(var) if var > 0 else 1e-12
-    skew = (sum(d ** 3 for d in diffs) / n) / (sd ** 3)
-    kurt = (sum(d ** 4 for d in diffs) / n) / (sd ** 4)
-    return m, sd, skew, kurt
+    arr = np.asarray(xs, dtype=float)
+    m = float(np.mean(arr))
+    sd = float(np.std(arr, ddof=1))
+    if not math.isfinite(sd) or sd <= 0.0:
+        return m, 1e-12, 0.0, 3.0
+    sk = float(stats.skew(arr, bias=True))
+    ku = float(stats.kurtosis(arr, fisher=False, bias=True))
+    return m, sd, (sk if math.isfinite(sk) else 0.0), (ku if math.isfinite(ku) else 3.0)
 
 
 def probabilistic_sharpe(sr_daily: float, sr_bench_daily: float, n: int, skew: float, kurt: float) -> tuple[float, float]:
@@ -165,12 +137,12 @@ def _corr(xs: list[float], ys: list[float]) -> float:
     n = min(len(xs), len(ys))
     if n < 2:
         return 0.0
-    mx = sum(xs[:n]) / n
-    my = sum(ys[:n]) / n
-    num = sum((xs[i] - mx) * (ys[i] - my) for i in range(n))
-    dx = math.sqrt(sum((xs[i] - mx) ** 2 for i in range(n)))
-    dy = math.sqrt(sum((ys[i] - my) ** 2 for i in range(n)))
-    return num / (dx * dy) if (dx > 0 and dy > 0) else 0.0
+    ax = np.asarray(xs[:n], dtype=float)
+    ay = np.asarray(ys[:n], dtype=float)
+    if float(np.std(ax)) == 0.0 or float(np.std(ay)) == 0.0:
+        return 0.0
+    r = float(stats.pearsonr(ax, ay).statistic)
+    return r if math.isfinite(r) else 0.0
 
 
 def _year_returns(ec: list[dict[str, Any]], key: str = "equity") -> dict[str, float]:

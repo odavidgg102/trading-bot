@@ -473,6 +473,7 @@ def test_built_in_strategies_registry_and_single_timeframe_enforcement():
     expected = [
         "tqqq_qqq_ema_relvol",
         "tqqq_qqq_ema_stay_relvol",
+        "tqqq_qqq_no_ma_dir_stay_relvol",
         "tqqq_qqq_no_ma_stay_relvol",
         "tqqq_qqq_stay_relvol",
     ]
@@ -2065,18 +2066,20 @@ def test_regime_leverage_defaults_and_universe_contracts():
     from strategies.regime_leverage import (
         TqqqQqqEmaRelVolStrategy,
         TqqqQqqEmaStayRelVolStrategy,
+        TqqqQqqNoMaDirStayRelVolStrategy,
         TqqqQqqNoMaStayRelVolStrategy,
         TqqqQqqStayRelVolStrategy,
     )
     from telegram_report import format_report_text
 
     cases = [
-        (TqqqQqqNoMaStayRelVolStrategy(), "tqqq_qqq_no_ma_stay_relvol", 50, "sma", False, (("QQQ", 1.0),), 1, ["QQQ", "TQQQ"]),
-        (TqqqQqqEmaStayRelVolStrategy(), "tqqq_qqq_ema_stay_relvol", 50, "ema", True, (("QQQ", 1.0),), 1, ["QQQ", "TQQQ"]),
-        (TqqqQqqStayRelVolStrategy(), "tqqq_qqq_stay_relvol", 50, "sma", True, (("QQQ", 1.0),), 1, ["QQQ", "TQQQ"]),
-        (TqqqQqqEmaRelVolStrategy(), "tqqq_qqq_ema_relvol", 50, "ema", True, (("GLD", 0.5), ("SHY", 0.5)), 2, ["QQQ", "TQQQ", "GLD", "SHY"]),
+        (TqqqQqqNoMaStayRelVolStrategy(), "tqqq_qqq_no_ma_stay_relvol", 50, "sma", False, False, (("QQQ", 1.0),), 1, ["QQQ", "TQQQ"]),
+        (TqqqQqqNoMaDirStayRelVolStrategy(), "tqqq_qqq_no_ma_dir_stay_relvol", 50, "sma", False, True, (("QQQ", 1.0),), 1, ["QQQ", "TQQQ"]),
+        (TqqqQqqEmaStayRelVolStrategy(), "tqqq_qqq_ema_stay_relvol", 50, "ema", True, False, (("QQQ", 1.0),), 1, ["QQQ", "TQQQ"]),
+        (TqqqQqqStayRelVolStrategy(), "tqqq_qqq_stay_relvol", 50, "sma", True, False, (("QQQ", 1.0),), 1, ["QQQ", "TQQQ"]),
+        (TqqqQqqEmaRelVolStrategy(), "tqqq_qqq_ema_relvol", 50, "ema", True, False, (("GLD", 0.5), ("SHY", 0.5)), 2, ["QQQ", "TQQQ", "GLD", "SHY"]),
     ]
-    for strat, exp_name, exp_fast, exp_ma, exp_trend, exp_def, exp_max_pos, exp_univ in cases:
+    for strat, exp_name, exp_fast, exp_ma, exp_trend, exp_pos_ret, exp_def, exp_max_pos, exp_univ in cases:
         cfg = strat.prepare_config()
         assert strat.name == exp_name
         assert strat.timeframe == "daily"
@@ -2093,6 +2096,7 @@ def test_regime_leverage_defaults_and_universe_contracts():
         assert cfg.vol_cap == pytest.approx(1.0)
         assert cfg.vol_hyst == pytest.approx(0.30)
         assert cfg.require_neg_ret_for_vol_exit is True
+        assert cfg.require_pos_ret_for_vol_entry is exp_pos_ret
         assert cfg.catastrophe_stop_pct == 0.0
         assert strat.max_positions(cfg) == exp_max_pos
         assert strat.max_position_weight(cfg) == pytest.approx(1.0)
@@ -2636,6 +2640,67 @@ def test_tqqq_no_ma_stay_relvol_ignores_death_cross(monkeypatch):
     # Env override can re-enable the trend filter cleanly
     monkeypatch.setenv("RL_USE_TREND_FILTER", "1")
     assert no_ma_strat.prepare_config("daily").use_trend_filter is True
+
+
+def test_tqqq_no_ma_dir_stay_relvol_requires_pos_ret_for_entry(monkeypatch):
+    from strategies.regime_leverage import (
+        STATE_CALM_BULL,
+        STATE_HIGH_VOL_BULL,
+        TqqqQqqNoMaDirStayRelVolStrategy,
+        _compute_regime_state,
+    )
+
+    closes = [100.0]
+    # Baseline moderate volatility with slight positive drift
+    for i in range(140):
+        r = 0.008 if i % 2 == 0 else -0.006
+        closes.append(closes[-1] * math.exp(r))
+    # High-vol downside spike to push vol_ratio > 1.30 with negative 20d return
+    for i in range(20):
+        r = 0.015 if i % 2 == 0 else -0.025
+        closes.append(closes[-1] * math.exp(r))
+    idx_spike = len(closes)
+    # Calm low-vol grinding downtrend (vol_ratio < 0.70, 20d return < 0)
+    for _ in range(25):
+        closes.append(closes[-1] * math.exp(-0.001))
+    idx_calm_neg = len(closes)
+    # Calm low-vol recovery uptrend (vol_ratio < 0.70, 20d return > 0)
+    for _ in range(25):
+        closes.append(closes[-1] * math.exp(0.001))
+
+    arr = np.asarray(closes, dtype=float)
+    kwargs = dict(
+        fast_sma=5,
+        slow_sma=20,
+        vol_window=20,
+        rel_vol_window=100,
+        vol_cap=1.0,
+        vol_hyst=0.30,
+        require_neg_ret_for_vol_exit=True,
+        use_trend_filter=False,
+    )
+
+    st_spike, diag_spike = _compute_regime_state(arr[:idx_spike], require_pos_ret_for_vol_entry=True, **kwargs)
+    assert diag_spike["vol_ratio"] > 1.30
+    assert st_spike == STATE_HIGH_VOL_BULL
+
+    # Calm-vol negative 20d drift re-enters when guard is off, stays in high_vol_bull when guard is on
+    st_off, diag_neg = _compute_regime_state(arr[:idx_calm_neg], require_pos_ret_for_vol_entry=False, **kwargs)
+    st_on, _ = _compute_regime_state(arr[:idx_calm_neg], require_pos_ret_for_vol_entry=True, **kwargs)
+    assert diag_neg["vol_ratio"] < 0.70
+    assert st_off == STATE_CALM_BULL
+    assert st_on == STATE_HIGH_VOL_BULL
+
+    # Calm-vol positive 20d drift satisfies s1 > 0 and steps back up into calm_bull
+    st_pos, diag_pos = _compute_regime_state(arr, require_pos_ret_for_vol_entry=True, **kwargs)
+    assert diag_pos["vol_ratio"] < 0.70
+    assert st_pos == STATE_CALM_BULL
+
+    # Env override toggles the re-entry guard cleanly
+    strat = TqqqQqqNoMaDirStayRelVolStrategy()
+    assert strat.prepare_config("daily").require_pos_ret_for_vol_entry is True
+    monkeypatch.setenv("RL_REQUIRE_POS_RET", "0")
+    assert strat.prepare_config("daily").require_pos_ret_for_vol_entry is False
 
 
 

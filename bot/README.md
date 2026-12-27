@@ -4,9 +4,10 @@ This folder (`bot/`), together with `.github/workflows/` and `data/`, is complet
 
 ## Active Strategies
 
-Four Daily (`1D`) strategies each run in their own isolated `$100,000` account (`data/accounts/<account_id>/portfolio_state.json`):
+Five Daily (`1D`) strategies each run in their own isolated `$100,000` account (`data/accounts/<account_id>/portfolio_state.json`):
 
 - **`tqqq_qqq_no_ma_stay_relvol` (default, scale-free 3x pure relative-vol, no MA filter)** — Switches purely on `QQQ vol20/vol252 <= 1.0 (±0.30)` with the negative 20d return exit guard (`use_trend_filter = False`): `TQQQ` (3x) when calm, `QQQ` (1x) on downside vol spikes.
+- **`tqqq_qqq_no_ma_dir_stay_relvol` (scale-free 3x pure relative-vol, symmetric directional guard)** — Same as `tqqq_qqq_no_ma_stay_relvol`, plus requires positive trailing 20d return (`s1 > 0`) to re-enter `TQQQ` (`require_pos_ret_for_vol_entry = True`).
 - **`tqqq_qqq_ema_stay_relvol` (scale-free 3x EMA, stay-in-equity)** — `QQQ EMA50/200 GC + vol20/vol252 <= 1.0 (±0.30)`: `TQQQ` (3x) in calm bull, `QQQ` (1x) in high-vol bull and death cross.
 - **`tqqq_qqq_stay_relvol` (scale-free 3x SMA, stay-in-equity)** — `QQQ SMA50/200 GC + vol20/vol252 <= 1.0 (±0.30)`: `TQQQ` (3x) in calm bull, `QQQ` (1x) in high-vol bull and death cross.
 - **`tqqq_qqq_ema_relvol` (scale-free 3x EMA, `GLD/SHY` bear hedge)** — `QQQ EMA50/200 GC + vol20/vol252 <= 1.0 (±0.30)`: `TQQQ` (3x) / `QQQ` (1x) / `50% GLD + 50% SHY` in death cross.
@@ -16,11 +17,11 @@ Four Daily (`1D`) strategies each run in their own isolated `$100,000` account (
 ### Shared Causal Signal Rules (`QQQ` closes `<= session_date`)
 - **`MA50 < MA200`** (Death Cross; `SMA` or `EMA` via `ma_type`) -> `defensive` (`QQQ` for `stay` variants; `50% GLD / 50% SHY` for bear-hedged variants)
 - **`MA50 >= MA200`** (Golden Cross):
-  - All 4 active strategies use scale-free relative volatility: compares `vol20 / vol252` against `1.0 ± 0.30` (`> 1.30` steps down to `QQQ`, `< 0.70` steps back up to `TQQQ`).
-  - **Directional volatility guard (`require_neg_ret_for_vol_exit = True`, zero new parameters):** steps down from `TQQQ` on a volatility spike only when the trailing `vol_window`-day (`20d`) return is negative, avoiding selling leveraged uptrends into bullish melt-up volatility while keeping crash exits (e.g., 2020 COVID, 2022 bear) day-for-day identical.
+  - All 5 active strategies use scale-free relative volatility: compares `vol20 / vol252` against `1.0 ± 0.30` (`> 1.30` steps down to `QQQ`, `< 0.70` steps back up to `TQQQ`).
+  - **Directional volatility guard (`require_neg_ret_for_vol_exit = True`, zero new parameters):** steps down from `TQQQ` on a volatility spike only when the trailing `vol_window`-day (`20d`) return is negative, avoiding selling leveraged uptrends into bullish melt-up volatility while keeping crash exits (e.g., 2020 COVID, 2022 bear) day-for-day identical. `tqqq_qqq_no_ma_dir_stay_relvol` also enables `require_pos_ret_for_vol_entry = True` to require a positive trailing 20d return before stepping back up to `TQQQ`.
   - Widening `vol_hyst` to `0.30` cuts taxable mid-bull whipsaw turnover ~28%–43% and eliminates `lag=1` execution-delay cliffs while keeping crash protection intact.
 - **Pure regime exits** (`catastrophe_stop_pct = 0.0`, no hard stop); Phase 1 exits free cash before Phase 2 buys the new target on the same session.
-- **Env overrides**: `RL_FAST_SMA` (`50`), `RL_SLOW_SMA` (`200`), `RL_MA_TYPE` (`sma` / `ema`), `RL_VOL_WINDOW` (`20`), `RL_REL_VOL_WINDOW` (`252`), `RL_VOL_CAP` (`1.0`), `RL_VOL_HYST` (`0.30`), `RL_REQUIRE_NEG_RET` (`1`), `RL_USE_TREND_FILTER` (`1`).
+- **Env overrides**: `RL_FAST_SMA` (`50`), `RL_SLOW_SMA` (`200`), `RL_MA_TYPE` (`sma` / `ema`), `RL_VOL_WINDOW` (`20`), `RL_REL_VOL_WINDOW` (`252`), `RL_VOL_CAP` (`1.0`), `RL_VOL_HYST` (`0.30`), `RL_REQUIRE_NEG_RET` (`1`), `RL_REQUIRE_POS_RET` (`0`, `1` for `tqqq_qqq_no_ma_dir_stay_relvol`), `RL_USE_TREND_FILTER` (`1`).
 
 ### Why `vol_hyst = 0.30` (Calibrated 2015–2026 After-Tax Check vs `QLD` `$1.25M` & `TQQQ` `$1.74M`)
 - `tqqq_qqq_ema_stay_relvol`: `h=0.20 → 0.30` cuts trades `36 → 24`, lifts `lag=0` `$1.73M → $2.16M` (`lag=1` `$1.53M → $1.85M`), and achieves **`25/25`** > `QLD` on the `5×5` `(slow_ma × vol_cap)` grid at both `lag=0` (min `$1.80M`) and `lag=1` (min `$1.67M`).
@@ -31,7 +32,7 @@ Four Daily (`1D`) strategies each run in their own isolated `$100,000` account (
 
 ## Directory Layout
 - `strategies/base.py` — `BaseStrategy` & `BaseStrategyConfig` contract.
-- `strategies/regime_leverage.py` — `_RegimeLeverageBase` + `TqqqQqqNoMaStayRelVolStrategy`, `TqqqQqqEmaStayRelVolStrategy`, `TqqqQqqStayRelVolStrategy`, `TqqqQqqEmaRelVolStrategy`.
+- `strategies/regime_leverage.py` — `_RegimeLeverageBase` + `TqqqQqqNoMaStayRelVolStrategy`, `TqqqQqqNoMaDirStayRelVolStrategy`, `TqqqQqqEmaStayRelVolStrategy`, `TqqqQqqStayRelVolStrategy`, `TqqqQqqEmaRelVolStrategy`.
 - `strategies/_common.py` — Shared causal vectorized indicators, split-alignment helpers, and ETF exclusion list.
 - `strategies/_sec_fundamentals.py` — Keyless, rate-limited, point-in-time SEC EDGAR XBRL utility module (retained for research utilities).
 - `strategies/__init__.py` — Strategy registry (`STRATEGIES`, `DEFAULT_STRATEGY = "tqqq_qqq_no_ma_stay_relvol"`).
@@ -50,7 +51,7 @@ pip install -r bot/requirements.txt
 Full historical OHLCV replay and stress testing run via GitHub Actions workflows (`.github/workflows/run_strategies.yml` and `.github/workflows/research_suite.yml`) or locally in the venv below. Open positions remain invested at `sim_end` (`close_positions_at_end=False`).
 
 ```bash
-# Run all 4 active strategies in separate $100,000 Daily accounts
+# Run all 5 active strategies in separate $100,000 Daily accounts
 python bot/portfolio_bot.py --all --sim-start 2014-01-01 --sim-end 2026-12-12 --dry-run
 
 # Single-strategy replay (e.g. default tqqq_qqq_no_ma_stay_relvol)

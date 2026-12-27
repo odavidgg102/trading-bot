@@ -1,20 +1,23 @@
 """
 Golden Cross + Realized-Volatility Step-Down Leveraged ETF Strategies
 =====================================================================
-Four empirically validated, scale-free, low-turnover daily regime strategies
+Five empirically validated, scale-free, low-turnover daily regime strategies
 sharing one causal 3-state signal engine on `QQQ` (`vol20 / vol252 <= 1.0 ± 0.30`):
 
 1. `tqqq_qqq_no_ma_stay_relvol` (default, scale-free 3x pure relative-vol, no MA filter) —
    Switches purely on `vol20/vol252 <= 1.0 (±0.30)` with the directional negative 20d
    return exit guard (`use_trend_filter = False`): `TQQQ` (3x) when calm, `QQQ` (1x)
    on downside vol spikes.
-2. `tqqq_qqq_ema_stay_relvol` (scale-free 3x EMA, stay-in-equity) —
+2. `tqqq_qqq_no_ma_dir_stay_relvol` (scale-free 3x pure relative-vol, symmetric directional guard) —
+   Same as `tqqq_qqq_no_ma_stay_relvol`, plus requires positive trailing 20d return
+   (`s1 > 0`) to step back up from `QQQ` to `TQQQ` (`require_pos_ret_for_vol_entry = True`).
+3. `tqqq_qqq_ema_stay_relvol` (scale-free 3x EMA, stay-in-equity) —
    `EMA 50/200` + `vol20/vol252 <= 1.0 (±0.30)` with `TQQQ` (3x) in calm bull
    and `QQQ` (1x) in both elevated-vol bull and death cross.
-3. `tqqq_qqq_stay_relvol` (scale-free 3x SMA, stay-in-equity) —
+4. `tqqq_qqq_stay_relvol` (scale-free 3x SMA, stay-in-equity) —
    `SMA 50/200` + `vol20/vol252 <= 1.0 (±0.30)` with `TQQQ` (3x) in calm bull
    and `QQQ` (1x) in both elevated-vol bull and death cross.
-4. `tqqq_qqq_ema_relvol` (scale-free 3x EMA, `GLD/SHY` bear hedge) —
+5. `tqqq_qqq_ema_relvol` (scale-free 3x EMA, `GLD/SHY` bear hedge) —
    `EMA 50/200` + `vol20/vol252 <= 1.0 (±0.30)` with `TQQQ` (3x) / `QQQ` (1x) /
    `50% GLD + 50% SHY` in death cross for secular-bear protection.
 
@@ -43,6 +46,7 @@ import numpy as np
 import pandas as pd
 
 from strategies.base import BaseStrategy, BaseStrategyConfig
+from strategies._common import resolve_bool_override, resolve_float_override, resolve_int_override
 from time_utils import day_i64_to_str, prepare_ohlcv_df, series_to_day_i64, to_day_i64, to_naive_market_series, to_naive_market_ts
 
 STATE_CALM_BULL = "calm_bull"
@@ -80,6 +84,7 @@ class RegimeLeverageConfig(BaseStrategyConfig):
     vol_cap: float = 0.28
     vol_hyst: float = 0.04
     require_neg_ret_for_vol_exit: bool = False  # Only step down on vol spike when vol_window return < 0
+    require_pos_ret_for_vol_entry: bool = False  # Only step up into calm_bull when vol_window return > 0
     use_trend_filter: bool = True  # False disables the MA trend gate (pure relative-vol switching)
     catastrophe_stop_pct: float = 0.0  # 0.0 = pure regime exits (no hard stop)
     max_open_positions: int = 2
@@ -129,6 +134,7 @@ def _compute_regime_state(
     rel_vol_window: int = 0,
     ma_type: str = "sma",
     require_neg_ret_for_vol_exit: bool = False,
+    require_pos_ret_for_vol_entry: bool = False,
     use_trend_filter: bool = True,
 ) -> tuple[str | None, dict[str, float]]:
     """
@@ -140,6 +146,9 @@ def _compute_regime_state(
     When `require_neg_ret_for_vol_exit` is True, a `calm_bull -> high_vol_bull`
     volatility step-down only fires if the trailing `vol_window`-bar log return
     is negative (avoids selling leveraged uptrends into bullish melt-up vol).
+    When `require_pos_ret_for_vol_entry` is True, stepping up into `calm_bull`
+    only fires if the trailing `vol_window`-bar log return is positive (avoids
+    re-leveraging into calm grinding downtrends).
     When `use_trend_filter` is False, skips the MA trend gate and switches purely
     between `calm_bull` and `high_vol_bull` using the volatility hysteresis rule.
     """
@@ -152,91 +161,50 @@ def _compute_regime_state(
         return None, {}
 
     arr = np.asarray(closes, dtype=float)
-    if not np.all(np.isfinite(arr)) or np.any(arr <= 0.0):
-        valid_mask = np.isfinite(arr) & (arr > 0.0)
+    valid_mask = np.isfinite(arr) & (arr > 0.0)
+    if not np.all(valid_mask):
         arr = arr[valid_mask]
         n = int(len(arr))
         if n < min_bars:
             return None, {}
 
-    # Exact cumulative sums matching the validated backtest engine
-    cs = np.empty(n + 1, dtype=float)
-    cs[0] = 0.0
-    np.cumsum(arr, out=cs[1:])
+    close_s = pd.Series(arr, dtype=float)
+    if use_trend_filter:
+        if mt == "ema":
+            fast_arr = close_s.ewm(span=int(fast_sma), adjust=False).mean().to_numpy(dtype=float)
+            slow_arr = close_s.ewm(span=int(slow_sma), adjust=False).mean().to_numpy(dtype=float)
+        else:
+            fast_arr = close_s.rolling(int(fast_sma), min_periods=int(fast_sma)).mean().to_numpy(dtype=float)
+            slow_arr = close_s.rolling(int(slow_sma), min_periods=int(slow_sma)).mean().to_numpy(dtype=float)
+    else:
+        fast_arr = np.zeros(n, dtype=float)
+        slow_arr = np.zeros(n, dtype=float)
 
-    ema_fast: np.ndarray | None = None
-    ema_slow: np.ndarray | None = None
-    if use_trend_filter and mt == "ema":
-        kf = 2.0 / (float(fast_sma) + 1.0)
-        ks = 2.0 / (float(slow_sma) + 1.0)
-        ef_arr = np.empty(n, dtype=float)
-        es_arr = np.empty(n, dtype=float)
-        ef = float(arr[0])
-        es = float(arr[0])
-        ef_arr[0] = ef
-        es_arr[0] = es
-        one_kf = 1.0 - kf
-        one_ks = 1.0 - ks
-        for j in range(1, n):
-            px = float(arr[j])
-            ef = kf * px + one_kf * ef
-            es = ks * px + one_ks * es
-            ef_arr[j] = ef
-            es_arr[j] = es
-        ema_fast = ef_arr
-        ema_slow = es_arr
-
-    lr = np.zeros(n, dtype=float)
-    lr[1:] = np.log(arr[1:] / arr[:-1])
-    lr_cs = np.empty(n + 1, dtype=float)
-    lr_cs[0] = 0.0
-    np.cumsum(lr, out=lr_cs[1:])
-
-    lr2_cs = np.empty(n + 1, dtype=float)
-    lr2_cs[0] = 0.0
-    np.cumsum(lr * lr, out=lr2_cs[1:])
+    w = int(vol_window)
+    ann = math.sqrt(252.0)
+    # Use pandas rolling sum/std (centered variance) instead of manual cumsum(x^2) to avoid cancellation
+    log_ret_s = np.log(close_s).diff()
+    ret_sum_arr = log_ret_s.rolling(w, min_periods=w).sum().to_numpy(dtype=float)
+    vol_arr = (log_ret_s.rolling(w, min_periods=w).std(ddof=1) * ann).to_numpy(dtype=float)
+    if rw > 0:
+        vol_long_arr = (log_ret_s.rolling(rw, min_periods=rw).std(ddof=1) * ann).to_numpy(dtype=float)
+    else:
+        vol_long_arr = None
 
     state: str | None = None
-    last_sf = 0.0
-    last_ss = 0.0
-    last_vol = 0.0
-    last_vol_long = 0.0
-    last_ratio = 0.0
-    inv_f = 1.0 / float(fast_sma)
-    inv_s = 1.0 / float(slow_sma)
-    w = int(vol_window)
-    denom = float(w - 1)
-    rw_denom = float(rw - 1) if rw > 1 else 1.0
     hi_th = float(vol_cap) + float(vol_hyst)
     lo_th = max(0.0, float(vol_cap) - float(vol_hyst))
     vc = float(vol_cap)
 
     for i in range(min_bars - 1, n):
-        if use_trend_filter:
-            if mt == "ema" and ema_fast is not None and ema_slow is not None:
-                sf = float(ema_fast[i])
-                ss = float(ema_slow[i])
-            else:
-                sf = (cs[i + 1] - cs[i + 1 - fast_sma]) * inv_f
-                ss = (cs[i + 1] - cs[i + 1 - slow_sma]) * inv_s
-        else:
-            sf = 0.0
-            ss = 0.0
-        s1 = lr_cs[i + 1] - lr_cs[i + 1 - w]
-        s2 = lr2_cs[i + 1] - lr2_cs[i + 1 - w]
-        mu = s1 / float(w)
-        var = max(0.0, (s2 - float(w) * mu * mu) / denom)
-        vv = math.sqrt(var * 252.0)
+        sf = float(fast_arr[i])
+        ss = float(slow_arr[i])
+        s1 = float(ret_sum_arr[i])
+        vv = float(vol_arr[i])
 
-        if rw > 0:
-            ls1 = lr_cs[i + 1] - lr_cs[i + 1 - rw]
-            ls2 = lr2_cs[i + 1] - lr2_cs[i + 1 - rw]
-            lmu = ls1 / float(rw)
-            lvar = max(0.0, (ls2 - float(rw) * lmu * lmu) / rw_denom)
-            vl = math.sqrt(lvar * 252.0)
-            metric = (vv / vl) if vl > 1e-8 else 1.0
-            last_vol_long = vl
-            last_ratio = metric
+        if vol_long_arr is not None:
+            vl = float(vol_long_arr[i])
+            metric = (vv / vl) if (math.isfinite(vl) and vl > 1e-8) else 1.0
         else:
             metric = vv
 
@@ -246,48 +214,30 @@ def _compute_regime_state(
             vol_exit = metric > hi_th and (not require_neg_ret_for_vol_exit or s1 < 0.0)
             state = STATE_HIGH_VOL_BULL if vol_exit else STATE_CALM_BULL
         elif state == STATE_HIGH_VOL_BULL:
-            state = STATE_CALM_BULL if metric < lo_th else STATE_HIGH_VOL_BULL
+            vol_enter = metric < lo_th and (not require_pos_ret_for_vol_entry or s1 > 0.0)
+            state = STATE_CALM_BULL if vol_enter else STATE_HIGH_VOL_BULL
         else:
-            state = STATE_CALM_BULL if metric <= vc else STATE_HIGH_VOL_BULL
+            vol_enter = metric <= vc and (not require_pos_ret_for_vol_entry or s1 > 0.0)
+            state = STATE_CALM_BULL if vol_enter else STATE_HIGH_VOL_BULL
 
-        last_sf = sf
-        last_ss = ss
-        last_vol = vv
-
+    last_idx = n - 1
+    last_sf = float(fast_arr[last_idx])
+    last_ss = float(slow_arr[last_idx])
+    last_vol = float(vol_arr[last_idx])
     out_diag: dict[str, float] = {
-        "close": float(arr[-1]),
-        "sma_fast": float(last_sf),
-        "sma_slow": float(last_ss),
-        "ma_fast": float(last_sf),
-        "ma_slow": float(last_ss),
-        "vol_ann": float(last_vol),
+        "close": float(arr[last_idx]),
+        "sma_fast": last_sf,
+        "sma_slow": last_ss,
+        "ma_fast": last_sf,
+        "ma_slow": last_ss,
+        "vol_ann": last_vol,
         "spread_pct": float((last_sf / last_ss - 1.0) * 100.0) if last_ss > 0 else 0.0,
     }
-    if rw > 0:
-        out_diag["vol_long_ann"] = float(last_vol_long)
-        out_diag["vol_ratio"] = float(last_ratio)
+    if vol_long_arr is not None:
+        last_vl = float(vol_long_arr[last_idx])
+        out_diag["vol_long_ann"] = last_vl
+        out_diag["vol_ratio"] = float((last_vol / last_vl) if (math.isfinite(last_vl) and last_vl > 1e-8) else 1.0)
     return state, out_diag
-
-
-def _env_float(name: str, default: float) -> float:
-    raw = os.environ.get(name, "").strip()
-    return float(raw) if raw else float(default)
-
-
-def _env_int(name: str, default: int) -> int:
-    raw = os.environ.get(name, "").strip()
-    return int(raw) if raw else int(default)
-
-
-def _env_bool(name: str, default: bool) -> bool:
-    raw = os.environ.get(name, "").strip().lower()
-    if not raw:
-        return bool(default)
-    if raw in ("1", "true", "yes", "on"):
-        return True
-    if raw in ("0", "false", "no", "off"):
-        return False
-    return bool(default)
 
 
 class _RegimeLeverageBase(BaseStrategy):
@@ -307,6 +257,7 @@ class _RegimeLeverageBase(BaseStrategy):
     _default_vol_window: int = 20
     _default_rel_vol_window: int = 0
     _default_require_neg_ret_for_vol_exit: bool = False
+    _default_require_pos_ret_for_vol_entry: bool = False
     _default_use_trend_filter: bool = True
 
     def __init__(self) -> None:
@@ -322,17 +273,18 @@ class _RegimeLeverageBase(BaseStrategy):
     ) -> RegimeLeverageConfig:
         self.enforce_timeframe(timeframe)
         base = BaseStrategyConfig.from_env(timeframe=self.timeframe)
-        fast_sma = max(1, _env_int("RL_FAST_SMA", self._default_fast_sma))
-        slow_sma = max(fast_sma + 1, _env_int("RL_SLOW_SMA", self._default_slow_sma))
+        fast_sma = resolve_int_override("RL_FAST_SMA", self._default_fast_sma, lo=1, hi=10_000)
+        slow_sma = max(fast_sma + 1, resolve_int_override("RL_SLOW_SMA", self._default_slow_sma, lo=2, hi=10_000))
         ma_type_raw = os.environ.get("RL_MA_TYPE", "").strip()
         ma_type = _normalize_ma_type(ma_type_raw if ma_type_raw else self._default_ma_type)
-        vol_window = max(5, _env_int("RL_VOL_WINDOW", self._default_vol_window))
-        rel_vol_raw = _env_int("RL_REL_VOL_WINDOW", self._default_rel_vol_window)
+        vol_window = resolve_int_override("RL_VOL_WINDOW", self._default_vol_window, lo=5, hi=10_000)
+        rel_vol_raw = resolve_int_override("RL_REL_VOL_WINDOW", self._default_rel_vol_window, lo=0, hi=10_000)
         rel_vol_window = max(vol_window + 1, rel_vol_raw) if rel_vol_raw > 0 else 0
-        vol_cap = max(0.05, _env_float("RL_VOL_CAP", self._default_vol_cap))
-        vol_hyst = max(0.0, _env_float("RL_VOL_HYST", self._default_vol_hyst))
-        require_neg_ret = _env_bool("RL_REQUIRE_NEG_RET", self._default_require_neg_ret_for_vol_exit)
-        use_trend_filter = _env_bool("RL_USE_TREND_FILTER", self._default_use_trend_filter)
+        vol_cap = resolve_float_override("RL_VOL_CAP", self._default_vol_cap, lo=0.05, hi=100.0)
+        vol_hyst = resolve_float_override("RL_VOL_HYST", self._default_vol_hyst, lo=0.0, hi=100.0)
+        require_neg_ret = resolve_bool_override("RL_REQUIRE_NEG_RET", self._default_require_neg_ret_for_vol_exit)
+        require_pos_ret = resolve_bool_override("RL_REQUIRE_POS_RET", self._default_require_pos_ret_for_vol_entry)
+        use_trend_filter = resolve_bool_override("RL_USE_TREND_FILTER", self._default_use_trend_filter)
         max_pos = max(1, len({t for t, _ in self._default_defensive}))
         return RegimeLeverageConfig(
             timeframe=self.timeframe,
@@ -360,6 +312,7 @@ class _RegimeLeverageBase(BaseStrategy):
             vol_cap=vol_cap,
             vol_hyst=vol_hyst,
             require_neg_ret_for_vol_exit=require_neg_ret,
+            require_pos_ret_for_vol_entry=require_pos_ret,
             use_trend_filter=use_trend_filter,
             catastrophe_stop_pct=0.0,
             max_open_positions=max_pos,
@@ -450,6 +403,7 @@ class _RegimeLeverageBase(BaseStrategy):
         vol_cap = float(getattr(cfg, "vol_cap", self._default_vol_cap))
         vol_hyst = float(getattr(cfg, "vol_hyst", self._default_vol_hyst))
         require_neg_ret = bool(getattr(cfg, "require_neg_ret_for_vol_exit", self._default_require_neg_ret_for_vol_exit))
+        require_pos_ret = bool(getattr(cfg, "require_pos_ret_for_vol_entry", self._default_require_pos_ret_for_vol_entry))
         use_trend_filter = bool(getattr(cfg, "use_trend_filter", self._default_use_trend_filter))
         cache_key = (
             str(getattr(cfg, "signal_ticker", "QQQ")).upper().strip(),
@@ -464,6 +418,7 @@ class _RegimeLeverageBase(BaseStrategy):
             round(vol_cap, 6),
             round(vol_hyst, 6),
             require_neg_ret,
+            require_pos_ret,
             use_trend_filter,
         )
         hit = self._regime_cache.get(cache_key)
@@ -479,6 +434,7 @@ class _RegimeLeverageBase(BaseStrategy):
             rel_vol_window=rel_vol_window,
             ma_type=ma_type,
             require_neg_ret_for_vol_exit=require_neg_ret,
+            require_pos_ret_for_vol_entry=require_pos_ret,
             use_trend_filter=use_trend_filter,
         )
         # Keep cache bounded
@@ -767,4 +723,24 @@ class TqqqQqqNoMaStayRelVolStrategy(_RegimeLeverageBase):
     _default_vol_cap = 1.0
     _default_vol_hyst = 0.30
     _default_require_neg_ret_for_vol_exit = True
+    _default_use_trend_filter = False
+
+
+class TqqqQqqNoMaDirStayRelVolStrategy(_RegimeLeverageBase):
+    """Scale-free 3x pure relative-vol with symmetric directional exit & re-entry guards."""
+
+    name = "tqqq_qqq_no_ma_dir_stay_relvol"
+    description = (
+        "Scale-free QQQ relative vol only (no MA trend filter; vol20/vol252 <= 1.0 ±0.30, "
+        "exit only on negative 20d return and re-enter only on positive 20d return): "
+        "TQQQ (3x) when calm & rising, QQQ (1x) on downside vol spikes or calm downtrends."
+    )
+    _default_bull = "TQQQ"
+    _default_mid = "QQQ"
+    _default_defensive = (("QQQ", 1.0),)
+    _default_rel_vol_window = 252
+    _default_vol_cap = 1.0
+    _default_vol_hyst = 0.30
+    _default_require_neg_ret_for_vol_exit = True
+    _default_require_pos_ret_for_vol_entry = True
     _default_use_trend_filter = False

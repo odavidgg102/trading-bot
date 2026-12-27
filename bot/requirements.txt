@@ -1,5 +1,6 @@
 numpy>=1.26.0
 pandas>=2.2.0
+scipy>=1.11.0
 requests>=2.31.0
 yfinance>=0.2.40
 finvizfinance>=0.14.6
