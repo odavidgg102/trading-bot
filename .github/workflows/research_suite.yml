@@ -14,6 +14,8 @@ on:
           - tqqq_qqq_ema_stay_relvol
           - tqqq_qqq_stay_relvol
           - tqqq_qqq_ema_relvol
+          - tqqq_qqq_split_hedged_relvol
+          - tqqq_qqq_split_growth_relvol
       sim_start:
         description: 'Simulation start date (YYYY-MM-DD)'
         required: true

@@ -475,6 +475,8 @@ def test_built_in_strategies_registry_and_single_timeframe_enforcement():
         "tqqq_qqq_ema_stay_relvol",
         "tqqq_qqq_no_ma_dir_stay_relvol",
         "tqqq_qqq_no_ma_stay_relvol",
+        "tqqq_qqq_split_growth_relvol",
+        "tqqq_qqq_split_hedged_relvol",
         "tqqq_qqq_stay_relvol",
     ]
     assert DEFAULT_STRATEGY == "tqqq_qqq_no_ma_stay_relvol"
@@ -2701,6 +2703,87 @@ def test_tqqq_no_ma_dir_stay_relvol_requires_pos_ret_for_entry(monkeypatch):
     assert strat.prepare_config("daily").require_pos_ret_for_vol_entry is True
     monkeypatch.setenv("RL_REQUIRE_POS_RET", "0")
     assert strat.prepare_config("daily").require_pos_ret_for_vol_entry is False
+
+
+def test_split_regime_leverage_weights_and_transitions(monkeypatch):
+    from strategies.regime_leverage import (
+        STATE_CALM_BULL,
+        STATE_DEFENSIVE,
+        STATE_HIGH_VOL_BULL,
+        TqqqQqqSplitGrowthRelVolStrategy,
+        TqqqQqqSplitHedgedRelVolStrategy,
+    )
+
+    hedged = TqqqQqqSplitHedgedRelVolStrategy()
+    hcfg = hedged.prepare_config("daily")
+    assert hcfg.max_open_positions == 4
+    assert hcfg.universe_tickers() == ["QQQ", "TQQQ", "GLD", "SHY"]
+
+    growth = TqqqQqqSplitGrowthRelVolStrategy()
+    gcfg = growth.prepare_config("daily")
+    assert gcfg.max_open_positions == 2
+    assert gcfg.universe_tickers() == ["QQQ", "TQQQ"]
+
+    # Provide a valid QQQ close series so current_regime_and_weights can iterate sleeves
+    dates = pd.date_range("2024-01-02", periods=5, freq="B")
+    hedged.set_qqq_data(pd.DataFrame({"Date": dates, "Close": [100.0] * len(dates)}))
+    as_of = dates[-1]
+
+    # Sleeve outputs: SMA=defensive (0.5 QQQ), EMA=defensive (0.25 GLD + 0.25 SHY)
+    seq = iter([(STATE_DEFENSIVE, {"vol_ann": 0.25}), (STATE_DEFENSIVE, {"vol_ann": 0.25})])
+    monkeypatch.setattr(hedged, "_sleeve_state", lambda *_a, **_kw: next(seq))
+    st, weights, _ = hedged.current_regime_and_weights(as_of, hcfg)
+    assert st == f"{STATE_DEFENSIVE}|{STATE_DEFENSIVE}"
+    assert weights == pytest.approx({"QQQ": 0.5, "GLD": 0.25, "SHY": 0.25})
+
+    # Unchanged target_weight ignores market drift (zero drift-rebalance tax)
+    seq = iter([(STATE_DEFENSIVE, {}), (STATE_DEFENSIVE, {})])
+    assert hedged.manage_position(
+        {"ticker": "QQQ", "shares": 700, "current_price": 100.0, "target_weight": 0.5},
+        pd.DataFrame(),
+        as_of,
+        hcfg,
+        portfolio_equity=100_000.0,
+    ) is None
+
+    # Exits completely when target drops to 0.0
+    seq = iter([(STATE_DEFENSIVE, {}), (STATE_DEFENSIVE, {})])
+    res_exit = hedged.manage_position(
+        {"ticker": "TQQQ", "shares": 100, "current_price": 50.0, "target_weight": 0.5},
+        pd.DataFrame(),
+        as_of,
+        hcfg,
+        portfolio_equity=100_000.0,
+    )
+    assert res_exit == {"exit": True, "exit_reason": "SPLIT_EXIT_TQQQ"}
+
+    # Trims when sleeve target drops 1.0 -> 0.5 (calm|calm -> calm|high_vol)
+    seq = iter([(STATE_CALM_BULL, {}), (STATE_HIGH_VOL_BULL, {})])
+    res_trim = hedged.manage_position(
+        {"ticker": "TQQQ", "shares": 1000, "current_price": 100.0, "target_weight": 1.0},
+        pd.DataFrame(),
+        as_of,
+        hcfg,
+        portfolio_equity=100_000.0,
+    )
+    assert res_trim is not None
+    assert res_trim["trim_reason"] == "SPLIT_TRIM"
+    assert res_trim["trim_pct"] == pytest.approx(0.5)
+    assert res_trim["update_fields"]["target_weight"] == pytest.approx(0.5)
+
+    # Adds when sleeve target rises 0.5 -> 1.0 (calm|high_vol -> calm|calm)
+    seq = iter([(STATE_CALM_BULL, {}), (STATE_CALM_BULL, {})])
+    res_add = hedged.manage_position(
+        {"ticker": "TQQQ", "shares": 500, "current_price": 100.0, "target_weight": 0.5},
+        pd.DataFrame(),
+        as_of,
+        hcfg,
+        portfolio_equity=100_000.0,
+    )
+    assert res_add is not None
+    assert res_add["add_reason"] == "SPLIT_ADD"
+    assert res_add["add_pct"] == pytest.approx(0.5)
+    assert res_add["add_update_fields"]["target_weight"] == pytest.approx(1.0)
 
 
 def test_synthetic_leveraged_etf_backfill_and_splice():

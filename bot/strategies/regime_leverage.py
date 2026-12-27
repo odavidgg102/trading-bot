@@ -21,9 +21,18 @@ sharing one causal 3-state signal engine on `QQQ` (`vol20 / vol252 <= 1.0 ± 0.3
    `EMA 50/200` + `vol20/vol252 <= 1.0 (±0.30)` with `TQQQ` (3x) / `QQQ` (1x) /
    `50% GLD + 50% SHY` in death cross for secular-bear protection.
 
+6. `tqqq_qqq_split_hedged_relvol` (50/50 split: `stay_relvol` + `ema_relvol`) —
+   Allocates 50% to `SMA50/200` stay-in-equity (`QQQ`) and 50% to `EMA50/200`
+   `GLD/SHY` bear-hedged sleeves inside one account, resizing only on sleeve regime flips
+   (zero drift-rebalance tax).
+7. `tqqq_qqq_split_growth_relvol` (50/50 split: `stay_relvol` + `no_ma_stay_relvol`) —
+   Allocates 50% to `SMA50/200` stay-in-equity (`QQQ`) and 50% to pure relative-vol
+   (`no_ma_stay_relvol`) sleeves inside one account, resizing only on sleeve regime flips
+   (zero drift-rebalance tax).
+
 Pairing a stay-in-equity strategy with a `GLD/SHY` bear-hedged counterpart in
-separate accounts forms a zero-cross-rebalance-tax `50% QQQ / 25% GLD / 25% SHY`
-death-cross hybrid.
+separate accounts (or via `tqqq_qqq_split_hedged_relvol`) forms a
+`50% QQQ / 25% GLD / 25% SHY` death-cross hybrid.
 
 Signal Engine (computed strictly causally over `QQQ` closes <= `as_of_day`):
   - `MA_fast < MA_slow` (Death Cross; `SMA` or `EMA` via `ma_type`) -> `defensive`
@@ -744,3 +753,392 @@ class TqqqQqqNoMaDirStayRelVolStrategy(_RegimeLeverageBase):
     _default_require_neg_ret_for_vol_exit = True
     _default_require_pos_ret_for_vol_entry = True
     _default_use_trend_filter = False
+
+
+@dataclass(frozen=True)
+class _SplitSleeveSpec:
+    """Configuration for one sleeve inside a multi-sleeve split regime strategy."""
+
+    weight: float
+    ma_type: str = "sma"
+    use_trend_filter: bool = True
+    defensive_weights: tuple[tuple[str, float], ...] = (("QQQ", 1.0),)
+    require_neg_ret_for_vol_exit: bool = True
+    require_pos_ret_for_vol_entry: bool = False
+    bull_ticker: str = "TQQQ"
+    mid_ticker: str = "QQQ"
+
+    def target_weights_for_state(self, state: str) -> dict[str, float]:
+        if state == STATE_CALM_BULL:
+            return {self.bull_ticker.upper().strip(): self.weight}
+        if state == STATE_HIGH_VOL_BULL:
+            return {self.mid_ticker.upper().strip(): self.weight}
+        out: dict[str, float] = {}
+        for tk, w in self.defensive_weights:
+            t_up = str(tk).upper().strip()
+            if t_up and w > 0.0:
+                out[t_up] = out.get(t_up, 0.0) + float(w) * self.weight
+        return out
+
+
+class _SplitRegimeLeverageBase(_RegimeLeverageBase):
+    """
+    Single-account multi-sleeve regime strategy blending two `QQQ` relative-vol
+    sleeves (e.g., 50% `stay_relvol` + 50% `ema_relvol`).
+
+    Resizes overlapping tickers via `trim_pct` / `add_pct` strictly when a sleeve
+    changes regime (`target_weight != pos['target_weight']`) so ordinary market
+    drift never triggers taxable rebalancing.
+    """
+
+    _sleeves: tuple[_SplitSleeveSpec, ...] = ()
+    _rebalance_min_delta: float = 0.02
+
+    def _split_universe_tickers(self) -> list[str]:
+        seen: list[str] = ["QQQ"]
+        for sl in self._sleeves:
+            for tk in [sl.bull_ticker, sl.mid_ticker, *[t for t, _ in sl.defensive_weights]]:
+                t_up = str(tk).upper().strip()
+                if t_up and t_up not in seen:
+                    seen.append(t_up)
+        return seen
+
+    def prepare_config(
+        self,
+        timeframe: str | None = None,
+        max_tickers: int | None = None,
+    ) -> RegimeLeverageConfig:
+        cfg = super().prepare_config(timeframe=timeframe, max_tickers=max_tickers)
+        traded_count = max(2, len(self._split_universe_tickers()))
+        # Ensure defensive sleeves and universe_tickers() expose every sleeve ticker.
+        merged_def: list[tuple[str, float]] = []
+        seen_def: set[str] = set()
+        for sl in self._sleeves:
+            for tk, w in sl.defensive_weights:
+                t_up = str(tk).upper().strip()
+                if t_up and t_up not in seen_def and w > 0.0:
+                    merged_def.append((t_up, float(w) * sl.weight))
+                    seen_def.add(t_up)
+        return RegimeLeverageConfig(
+            timeframe=cfg.timeframe,
+            min_dollar_vol=cfg.min_dollar_vol,
+            min_price=cfg.min_price,
+            use_adjusted_data=cfg.use_adjusted_data,
+            history_calendar_days=cfg.history_calendar_days,
+            yf_max_workers=cfg.yf_max_workers,
+            yf_retries=cfg.yf_retries,
+            yf_backoff_seconds=cfg.yf_backoff_seconds,
+            yf_batch_size=cfg.yf_batch_size,
+            eval_max_workers=cfg.eval_max_workers,
+            request_sleep=cfg.request_sleep,
+            rs_benchmark=cfg.rs_benchmark,
+            max_tickers=cfg.max_tickers,
+            signal_ticker=cfg.signal_ticker,
+            bull_ticker=self._default_bull,
+            mid_ticker=self._default_mid,
+            defensive_weights=tuple(merged_def) if merged_def else (("QQQ", 1.0),),
+            fast_sma=cfg.fast_sma,
+            slow_sma=cfg.slow_sma,
+            ma_type=cfg.ma_type,
+            vol_window=cfg.vol_window,
+            rel_vol_window=cfg.rel_vol_window,
+            vol_cap=cfg.vol_cap,
+            vol_hyst=cfg.vol_hyst,
+            require_neg_ret_for_vol_exit=cfg.require_neg_ret_for_vol_exit,
+            require_pos_ret_for_vol_entry=cfg.require_pos_ret_for_vol_entry,
+            use_trend_filter=cfg.use_trend_filter,
+            catastrophe_stop_pct=0.0,
+            max_open_positions=traded_count,
+            max_pos_weight=1.0,
+        )
+
+    def _sleeve_state(
+        self,
+        sleeve_idx: int,
+        sleeve: _SplitSleeveSpec,
+        closes: np.ndarray,
+        as_of_d: int,
+        cfg: Any,
+    ) -> tuple[str | None, dict[str, float]]:
+        fast_sma = int(getattr(cfg, "fast_sma", self._default_fast_sma))
+        slow_sma = int(getattr(cfg, "slow_sma", self._default_slow_sma))
+        vol_window = int(getattr(cfg, "vol_window", self._default_vol_window))
+        rel_vol_window = int(getattr(cfg, "rel_vol_window", self._default_rel_vol_window))
+        vol_cap = float(getattr(cfg, "vol_cap", self._default_vol_cap))
+        vol_hyst = float(getattr(cfg, "vol_hyst", self._default_vol_hyst))
+        cache_key = (
+            "split",
+            sleeve_idx,
+            str(getattr(cfg, "signal_ticker", "QQQ")).upper().strip(),
+            as_of_d,
+            len(closes),
+            round(float(closes[-1]), 6),
+            fast_sma,
+            slow_sma,
+            sleeve.ma_type,
+            vol_window,
+            rel_vol_window,
+            round(vol_cap, 6),
+            round(vol_hyst, 6),
+            sleeve.require_neg_ret_for_vol_exit,
+            sleeve.require_pos_ret_for_vol_entry,
+            sleeve.use_trend_filter,
+        )
+        hit = self._regime_cache.get(cache_key)
+        if hit is not None:
+            return hit
+        res = _compute_regime_state(
+            closes,
+            fast_sma=fast_sma,
+            slow_sma=slow_sma,
+            vol_window=vol_window,
+            vol_cap=vol_cap,
+            vol_hyst=vol_hyst,
+            rel_vol_window=rel_vol_window,
+            ma_type=sleeve.ma_type,
+            require_neg_ret_for_vol_exit=sleeve.require_neg_ret_for_vol_exit,
+            require_pos_ret_for_vol_entry=sleeve.require_pos_ret_for_vol_entry,
+            use_trend_filter=sleeve.use_trend_filter,
+        )
+        if len(self._regime_cache) > 128:
+            self._regime_cache.clear()
+        self._regime_cache[cache_key] = res
+        return res
+
+    def current_regime_and_weights(
+        self,
+        as_of_day: pd.Timestamp,
+        cfg: Any,
+    ) -> tuple[str | None, dict[str, float], dict[str, float]]:
+        closes, as_of_d = self._signal_closes_at(as_of_day, cfg)
+        if closes is None or len(closes) == 0 or not self._sleeves:
+            return None, {}, {}
+        states: list[str] = []
+        merged_weights: dict[str, float] = {}
+        last_diag: dict[str, float] = {}
+        for idx, sleeve in enumerate(self._sleeves):
+            st, diag = self._sleeve_state(idx, sleeve, closes, as_of_d, cfg)
+            if st is None:
+                return None, {}, {}
+            states.append(st)
+            if diag:
+                last_diag = diag
+            for tk, w in sleeve.target_weights_for_state(st).items():
+                if w > 0.0:
+                    merged_weights[tk] = merged_weights.get(tk, 0.0) + float(w)
+        return "|".join(states), merged_weights, last_diag
+
+    def current_regime(self, as_of_day: pd.Timestamp, cfg: Any) -> tuple[str | None, dict[str, float]]:
+        state, _, diag = self.current_regime_and_weights(as_of_day, cfg)
+        return state, diag
+
+    def evaluate_precomputed_entry(
+        self,
+        precomp: dict[str, Any],
+        bar_idx: int,
+        cfg: Any,
+        bench_close: pd.Series | None = None,
+        sector: str = "",
+        sector_rs_pct: float | None = None,
+        is_backtest: bool = True,
+    ) -> dict[str, Any] | None:
+        if bar_idx < 0 or bar_idx + 1 < self.min_history_bars(cfg):
+            return None
+        arrays = precomp["arrays"]
+        vol_now = float(arrays["volume"][bar_idx])
+        close_now = float(arrays["close"][bar_idx])
+        if vol_now <= 0.0 or not math.isfinite(close_now) or close_now <= 0.0:
+            return None
+        tk = str(precomp.get("ticker") or precomp["work"].attrs.get("ticker", "")).upper().strip()
+        as_of_ts = pd.Timestamp(day_i64_to_str(int(precomp["dates_d"][bar_idx])))
+        state, target_map, diag = self.current_regime_and_weights(as_of_ts, cfg)
+        if state is None:
+            return None
+        target_w = target_map.get(tk, 0.0)
+        if target_w <= 0.0:
+            return None
+        return self._build_candidate(
+            ticker=tk,
+            as_of_ts=as_of_ts,
+            close_now=close_now,
+            vol_now=vol_now,
+            arrays=arrays,
+            bar_idx=bar_idx,
+            state=state,
+            target_w=target_w,
+            diag=diag,
+            sector=sector or _ETF_SECTORS.get(tk, "ETF"),
+            sector_rs_pct=sector_rs_pct,
+        )
+
+    def evaluate_entry(
+        self,
+        df: pd.DataFrame,
+        as_of_day: pd.Timestamp,
+        cfg: Any,
+        bench_close: pd.Series | None = None,
+        sector: str = "",
+        sector_rs_pct: float | None = None,
+        is_backtest: bool = False,
+        pre_cleaned: bool = False,
+    ) -> dict[str, Any]:
+        if df is None or df.empty:
+            return {"date": None}
+        work = df if pre_cleaned else prepare_ohlcv_df(df, as_of_day)
+        if len(work) < self.min_history_bars(cfg):
+            return {"date": None}
+        arrays = work.attrs.get("_ohlc_arrays")
+        if arrays is None:
+            arrays = {
+                "close": work["Close"].to_numpy(dtype=float),
+                "volume": work["Volume"].to_numpy(dtype=float),
+            }
+        bar_idx = len(arrays["close"]) - 1
+        close_now = float(arrays["close"][bar_idx])
+        vol_now = float(arrays["volume"][bar_idx])
+        if vol_now <= 0.0 or not math.isfinite(close_now) or close_now <= 0.0:
+            return {"date": None}
+        tk = str(df.attrs.get("ticker") or work.attrs.get("ticker", "")).upper().strip()
+        if not tk:
+            return {"date": None}
+        state, target_map, diag = self.current_regime_and_weights(as_of_day, cfg)
+        if state is None:
+            return {"date": None}
+        target_w = target_map.get(tk, 0.0)
+        if target_w <= 0.0:
+            return {"date": None}
+        return self._build_candidate(
+            ticker=tk,
+            as_of_ts=to_naive_market_ts(as_of_day),
+            close_now=close_now,
+            vol_now=vol_now,
+            arrays=arrays,
+            bar_idx=bar_idx,
+            state=state,
+            target_w=target_w,
+            diag=diag,
+            sector=sector or _ETF_SECTORS.get(tk, "ETF"),
+            sector_rs_pct=sector_rs_pct,
+        )
+
+    def manage_position(
+        self,
+        pos: dict[str, Any],
+        bars_df: pd.DataFrame,
+        as_of_day: pd.Timestamp,
+        cfg: Any,
+        precomputed: dict[str, Any] | None = None,
+        closed_trades: list[dict[str, Any]] | None = None,
+        portfolio_equity: float | None = None,
+    ) -> dict[str, Any] | None:
+        tk = str(pos.get("ticker", "")).upper().strip()
+        if not tk:
+            return None
+        state, target_map, _ = self.current_regime_and_weights(as_of_day, cfg)
+        if state is None:
+            return None
+        target_w = float(target_map.get(tk, 0.0))
+        if target_w <= 0.0:
+            return {"exit": True, "exit_reason": f"SPLIT_EXIT_{tk}"}
+
+        prev_target = float(pos.get("target_weight", target_w))
+        if abs(target_w - prev_target) <= 1e-6:
+            return None
+
+        update = {
+            "target_weight": round(target_w, 4),
+            "target_weight_pct": round(target_w * 100.0, 2),
+            "regime_state": state,
+        }
+        eq = float(portfolio_equity or 0.0)
+        if eq <= 0.0:
+            return {"update_fields": update}
+        cur_val = float(pos.get("shares", 0)) * float(pos.get("current_price", 0.0))
+        cur_w = cur_val / eq
+
+        if target_w < prev_target:
+            trim_delta = cur_w - target_w
+            if trim_delta > self._rebalance_min_delta:
+                return {
+                    "trim_pct": trim_delta,
+                    "trim_reason": "SPLIT_TRIM",
+                    "update_fields": update,
+                }
+            return {"update_fields": update}
+
+        add_delta = target_w - cur_w
+        if add_delta > self._rebalance_min_delta:
+            return {
+                "add_pct": add_delta,
+                "add_reason": "SPLIT_ADD",
+                "add_update_fields": update,
+            }
+        return {"update_fields": update}
+
+
+class TqqqQqqSplitHedgedRelVolStrategy(_SplitRegimeLeverageBase):
+    """50/50 split: SMA50/200 stay-in-equity (`QQQ`) + EMA50/200 `GLD/SHY` bear hedge."""
+
+    name = "tqqq_qqq_split_hedged_relvol"
+    description = (
+        "50/50 split combining QQQ SMA50/200 stay-in-equity (tqqq_qqq_stay_relvol) and "
+        "EMA50/200 GLD/SHY bear-hedged (tqqq_qqq_ema_relvol) sleeves with vol20/vol252 <= 1.0 "
+        "(±0.30, down-vol exit). Resizes only on sleeve regime flips."
+    )
+    _default_bull = "TQQQ"
+    _default_mid = "QQQ"
+    _default_defensive = (("QQQ", 0.5), ("GLD", 0.25), ("SHY", 0.25))
+    _default_rel_vol_window = 252
+    _default_vol_cap = 1.0
+    _default_vol_hyst = 0.30
+    _default_require_neg_ret_for_vol_exit = True
+    _sleeves = (
+        _SplitSleeveSpec(
+            weight=0.5,
+            ma_type="sma",
+            use_trend_filter=True,
+            defensive_weights=(("QQQ", 1.0),),
+            require_neg_ret_for_vol_exit=True,
+        ),
+        _SplitSleeveSpec(
+            weight=0.5,
+            ma_type="ema",
+            use_trend_filter=True,
+            defensive_weights=(("GLD", 0.5), ("SHY", 0.5)),
+            require_neg_ret_for_vol_exit=True,
+        ),
+    )
+
+
+class TqqqQqqSplitGrowthRelVolStrategy(_SplitRegimeLeverageBase):
+    """50/50 split: SMA50/200 stay-in-equity (`QQQ`) + pure relative-vol (`no_ma_stay_relvol`)."""
+
+    name = "tqqq_qqq_split_growth_relvol"
+    description = (
+        "50/50 split combining QQQ SMA50/200 stay-in-equity (tqqq_qqq_stay_relvol) and "
+        "pure relative-vol no-MA (tqqq_qqq_no_ma_stay_relvol) sleeves with vol20/vol252 <= 1.0 "
+        "(±0.30, down-vol exit). Resizes only on sleeve regime flips."
+    )
+    _default_bull = "TQQQ"
+    _default_mid = "QQQ"
+    _default_defensive = (("QQQ", 1.0),)
+    _default_rel_vol_window = 252
+    _default_vol_cap = 1.0
+    _default_vol_hyst = 0.30
+    _default_require_neg_ret_for_vol_exit = True
+    _sleeves = (
+        _SplitSleeveSpec(
+            weight=0.5,
+            ma_type="sma",
+            use_trend_filter=True,
+            defensive_weights=(("QQQ", 1.0),),
+            require_neg_ret_for_vol_exit=True,
+        ),
+        _SplitSleeveSpec(
+            weight=0.5,
+            ma_type="sma",
+            use_trend_filter=False,
+            defensive_weights=(("QQQ", 1.0),),
+            require_neg_ret_for_vol_exit=True,
+        ),
+    )

@@ -1,7 +1,7 @@
 """
 Strategy Registry (Per-Timeframe, Separate Accounts)
 ====================================================
-Registers the five empirically validated, scale-free `TQQQ` strategies, each
+Registers the seven empirically validated, scale-free `TQQQ` strategies, each
 running inside its own isolated $100,000 Daily (1D) account
 (`data/accounts/<account_id>/portfolio_state.json`):
 
@@ -15,6 +15,8 @@ running inside its own isolated $100,000 Daily (1D) account
   `TQQQ` (3x) calm / `QQQ` (1x) elevated & death cross (no GLD/SHY exit).
 - `tqqq_qqq_ema_relvol` — Scale-free `QQQ EMA50/200 Golden Cross + vol20/vol252 <= 1.0 (±0.30)`:
   `TQQQ` (3x) calm / `QQQ` (1x) elevated / `50% GLD + 50% SHY` death cross.
+- `tqqq_qqq_split_hedged_relvol` — 50/50 split of `tqqq_qqq_stay_relvol` + `tqqq_qqq_ema_relvol`.
+- `tqqq_qqq_split_growth_relvol` — 50/50 split of `tqqq_qqq_stay_relvol` + `tqqq_qqq_no_ma_stay_relvol`.
 """
 
 from __future__ import annotations
@@ -27,6 +29,8 @@ from strategies.regime_leverage import (
     TqqqQqqEmaStayRelVolStrategy,
     TqqqQqqNoMaDirStayRelVolStrategy,
     TqqqQqqNoMaStayRelVolStrategy,
+    TqqqQqqSplitGrowthRelVolStrategy,
+    TqqqQqqSplitHedgedRelVolStrategy,
     TqqqQqqStayRelVolStrategy,
 )
 
@@ -35,6 +39,8 @@ STRATEGIES: dict[str, type[BaseStrategy]] = {
     TqqqQqqEmaStayRelVolStrategy.name: TqqqQqqEmaStayRelVolStrategy,
     TqqqQqqNoMaDirStayRelVolStrategy.name: TqqqQqqNoMaDirStayRelVolStrategy,
     TqqqQqqNoMaStayRelVolStrategy.name: TqqqQqqNoMaStayRelVolStrategy,
+    TqqqQqqSplitGrowthRelVolStrategy.name: TqqqQqqSplitGrowthRelVolStrategy,
+    TqqqQqqSplitHedgedRelVolStrategy.name: TqqqQqqSplitHedgedRelVolStrategy,
     TqqqQqqStayRelVolStrategy.name: TqqqQqqStayRelVolStrategy,
 }
 
