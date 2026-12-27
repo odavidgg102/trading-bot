@@ -2,31 +2,21 @@
 Golden Cross + Realized-Volatility Step-Down Leveraged ETF Strategies
 =====================================================================
 Four empirically validated, scale-free, low-turnover daily regime strategies
-plus two ablation variants, sharing one causal 3-state signal engine on `QQQ`
-(`vol20 / vol252 <= 1.0 ± 0.30`):
+sharing one causal 3-state signal engine on `QQQ` (`vol20 / vol252 <= 1.0 ± 0.30`):
 
-1. `tqqq_qqq_ema_stay_relvol` (default, scale-free 3x EMA, stay-in-equity) —
+1. `tqqq_qqq_no_ma_stay_relvol` (default, scale-free 3x pure relative-vol, no MA filter) —
+   Switches purely on `vol20/vol252 <= 1.0 (±0.30)` with the directional negative 20d
+   return exit guard (`use_trend_filter = False`): `TQQQ` (3x) when calm, `QQQ` (1x)
+   on downside vol spikes.
+2. `tqqq_qqq_ema_stay_relvol` (scale-free 3x EMA, stay-in-equity) —
    `EMA 50/200` + `vol20/vol252 <= 1.0 (±0.30)` with `TQQQ` (3x) in calm bull
-   and `QQQ` (1x) in both elevated-vol bull and death cross. Tax-aware wider
-   hysteresis cuts mid-bull whipsaw turnover ~33% and sits in the center of the
-   `25/25` `lag=0`/`lag=1` plateau against `QLD`.
-2. `tqqq_qqq_stay_relvol` (scale-free 3x SMA, stay-in-equity) —
+   and `QQQ` (1x) in both elevated-vol bull and death cross.
+3. `tqqq_qqq_stay_relvol` (scale-free 3x SMA, stay-in-equity) —
    `SMA 50/200` + `vol20/vol252 <= 1.0 (±0.30)` with `TQQQ` (3x) in calm bull
-   and `QQQ` (1x) in both elevated-vol bull and death cross. Widening hysteresis
-   from `±0.15` to `±0.30` cuts turnover ~43% and removes the `lag=1` cliff.
-3. `tqqq_qqq_ema_relvol` (scale-free 3x EMA, `GLD/SHY` bear hedge) —
+   and `QQQ` (1x) in both elevated-vol bull and death cross.
+4. `tqqq_qqq_ema_relvol` (scale-free 3x EMA, `GLD/SHY` bear hedge) —
    `EMA 50/200` + `vol20/vol252 <= 1.0 (±0.30)` with `TQQQ` (3x) / `QQQ` (1x) /
    `50% GLD + 50% SHY` in death cross for secular-bear protection.
-4. `tqqq_qqq_relvol` (scale-free 3x SMA, `GLD/SHY` bear hedge) —
-   `SMA 50/200` + `vol20/vol252 <= 1.0 (±0.30)` with `TQQQ` (3x) / `QQQ` (1x) /
-   `50% GLD + 50% SHY` in death cross (strongest dot-com `2000-09` defense).
-5. `tqqq_qqq_px_ema200_stay_relvol` (scale-free 3x Close vs EMA200, stay-in-equity) —
-   Identical to `tqqq_qqq_ema_stay_relvol` except replaces `EMA50` with raw `Close`
-   (`fast_sma = 1`, where `EMA(1) == Close`).
-6. `tqqq_qqq_no_ma_stay_relvol` (scale-free 3x pure relative-vol, no MA filter) —
-   Identical to `tqqq_qqq_ema_stay_relvol` except disables the MA trend filter
-   (`use_trend_filter = False`); switches purely on `vol20/vol252 <= 1.0 (±0.30)`
-   with the directional negative 20d return exit guard.
 
 Pairing a stay-in-equity strategy with a `GLD/SHY` bear-hedged counterpart in
 separate accounts forms a zero-cross-rebalance-tax `50% QQQ / 25% GLD / 25% SHY`
@@ -704,25 +694,6 @@ class _RegimeLeverageBase(BaseStrategy):
         return None
 
 
-class TqqqQqqRelVolStrategy(_RegimeLeverageBase):
-    """Scale-free 3x SMA: QQQ SMA50/200 GC + vol20/vol252 <= 1.0 (±0.30, down-vol exit)."""
-
-    name = "tqqq_qqq_relvol"
-    description = (
-        "Scale-free QQQ SMA50/200 Golden Cross + relative vol (vol20/vol252 <= 1.0 ±0.30, "
-        "exit only on negative 20d return): TQQQ (3x) when calm vs trailing year, QQQ (1x) "
-        "on downside vol spikes, 50/50 GLD/SHY in death cross."
-    )
-    _default_bull = "TQQQ"
-    _default_mid = "QQQ"
-    _default_defensive = (("GLD", 0.5), ("SHY", 0.5))
-    _default_ma_type = "sma"
-    _default_rel_vol_window = 252
-    _default_vol_cap = 1.0
-    _default_vol_hyst = 0.30
-    _default_require_neg_ret_for_vol_exit = True
-
-
 class TqqqQqqEmaRelVolStrategy(_RegimeLeverageBase):
     """Scale-free 3x EMA: QQQ EMA50/200 GC + vol20/vol252 <= 1.0 (±0.30, down-vol exit)."""
 
@@ -773,27 +744,6 @@ class TqqqQqqEmaStayRelVolStrategy(_RegimeLeverageBase):
     _default_bull = "TQQQ"
     _default_mid = "QQQ"
     _default_defensive = (("QQQ", 1.0),)
-    _default_ma_type = "ema"
-    _default_rel_vol_window = 252
-    _default_vol_cap = 1.0
-    _default_vol_hyst = 0.30
-    _default_require_neg_ret_for_vol_exit = True
-
-
-class TqqqQqqPxEma200StayRelVolStrategy(_RegimeLeverageBase):
-    """Scale-free 3x Close vs EMA200 (stay-in-equity): TQQQ calm / QQQ downside-vol & below EMA200."""
-
-    name = "tqqq_qqq_px_ema200_stay_relvol"
-    description = (
-        "Scale-free QQQ Close vs EMA200 + relative vol (vol20/vol252 <= 1.0 ±0.30, "
-        "exit only on negative 20d return): TQQQ (3x) when QQQ >= EMA200 and calm vs trailing year, "
-        "QQQ (1x) on downside vol spikes or Close < EMA200 (replaces EMA50 with raw Close)."
-    )
-    _default_bull = "TQQQ"
-    _default_mid = "QQQ"
-    _default_defensive = (("QQQ", 1.0),)
-    _default_fast_sma = 1
-    _default_slow_sma = 200
     _default_ma_type = "ema"
     _default_rel_vol_window = 252
     _default_vol_cap = 1.0

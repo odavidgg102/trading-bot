@@ -1097,7 +1097,7 @@ def main() -> int:
     parser.add_argument("--out", default="", help="Optional path to save Markdown report (offline audit mode).")
     parser.add_argument("--json-out", default="", help="Optional path to save JSON report (offline audit mode).")
     parser.add_argument("--full-replay", action="store_true", help="Run full OHLCV replay attacks (luck, grid, costs, universes).")
-    parser.add_argument("--strategy", default="tqqq_qqq_ema_stay_relvol", help="Strategy name for --full-replay.")
+    parser.add_argument("--strategy", default="tqqq_qqq_no_ma_stay_relvol", help="Strategy name for --full-replay.")
     parser.add_argument("--sim-start", default="2014-01-01")
     parser.add_argument("--sim-end", default="2026-12-12")
     parser.add_argument("--luck-runs", type=int, default=20)

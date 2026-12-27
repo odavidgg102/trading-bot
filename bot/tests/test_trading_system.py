@@ -474,17 +474,15 @@ def test_built_in_strategies_registry_and_single_timeframe_enforcement():
         "tqqq_qqq_ema_relvol",
         "tqqq_qqq_ema_stay_relvol",
         "tqqq_qqq_no_ma_stay_relvol",
-        "tqqq_qqq_px_ema200_stay_relvol",
-        "tqqq_qqq_relvol",
         "tqqq_qqq_stay_relvol",
     ]
-    assert DEFAULT_STRATEGY == "tqqq_qqq_ema_stay_relvol"
+    assert DEFAULT_STRATEGY == "tqqq_qqq_no_ma_stay_relvol"
     assert list_strategies() == expected
     assert [s.name for s in get_all_strategies("daily")] == expected
     assert get_all_strategies("weekly") == []
 
     strat = get_strategy()
-    assert strat.name == "tqqq_qqq_ema_stay_relvol"
+    assert strat.name == "tqqq_qqq_no_ma_stay_relvol"
     assert strat.timeframe == "daily"
     with pytest.raises(ValueError, match="locked to timeframe 'daily'"):
         strat.prepare_config("weekly")
@@ -2068,19 +2066,15 @@ def test_regime_leverage_defaults_and_universe_contracts():
         TqqqQqqEmaRelVolStrategy,
         TqqqQqqEmaStayRelVolStrategy,
         TqqqQqqNoMaStayRelVolStrategy,
-        TqqqQqqPxEma200StayRelVolStrategy,
-        TqqqQqqRelVolStrategy,
         TqqqQqqStayRelVolStrategy,
     )
     from telegram_report import format_report_text
 
     cases = [
-        (TqqqQqqEmaStayRelVolStrategy(), "tqqq_qqq_ema_stay_relvol", 50, "ema", True, (("QQQ", 1.0),), 1, ["QQQ", "TQQQ"]),
         (TqqqQqqNoMaStayRelVolStrategy(), "tqqq_qqq_no_ma_stay_relvol", 50, "sma", False, (("QQQ", 1.0),), 1, ["QQQ", "TQQQ"]),
-        (TqqqQqqPxEma200StayRelVolStrategy(), "tqqq_qqq_px_ema200_stay_relvol", 1, "ema", True, (("QQQ", 1.0),), 1, ["QQQ", "TQQQ"]),
+        (TqqqQqqEmaStayRelVolStrategy(), "tqqq_qqq_ema_stay_relvol", 50, "ema", True, (("QQQ", 1.0),), 1, ["QQQ", "TQQQ"]),
         (TqqqQqqStayRelVolStrategy(), "tqqq_qqq_stay_relvol", 50, "sma", True, (("QQQ", 1.0),), 1, ["QQQ", "TQQQ"]),
         (TqqqQqqEmaRelVolStrategy(), "tqqq_qqq_ema_relvol", 50, "ema", True, (("GLD", 0.5), ("SHY", 0.5)), 2, ["QQQ", "TQQQ", "GLD", "SHY"]),
-        (TqqqQqqRelVolStrategy(), "tqqq_qqq_relvol", 50, "sma", True, (("GLD", 0.5), ("SHY", 0.5)), 2, ["QQQ", "TQQQ", "GLD", "SHY"]),
     ]
     for strat, exp_name, exp_fast, exp_ma, exp_trend, exp_def, exp_max_pos, exp_univ in cases:
         cfg = strat.prepare_config()
@@ -2246,7 +2240,7 @@ def test_regime_leverage_state_machine_hysteresis_and_causality(monkeypatch):
 
 
 def test_regime_leverage_manage_position_exit_reasons(monkeypatch):
-    from strategies.regime_leverage import TqqqQqqRelVolStrategy
+    from strategies.regime_leverage import TqqqQqqEmaRelVolStrategy
 
     closes, idx_calm, _, idx_high_vol, idx_bear = _make_regime_closes()
     dates = pd.bdate_range("2023-01-02", periods=len(closes))
@@ -2255,7 +2249,8 @@ def test_regime_leverage_manage_position_exit_reasons(monkeypatch):
     monkeypatch.setenv("RL_VOL_CAP", "0.28")
     monkeypatch.setenv("RL_VOL_HYST", "0.04")
     monkeypatch.setenv("RL_REQUIRE_NEG_RET", "0")
-    strat = TqqqQqqRelVolStrategy()
+    monkeypatch.setenv("RL_MA_TYPE", "sma")
+    strat = TqqqQqqEmaRelVolStrategy()
     cfg = strat.prepare_config()
     strat.set_qqq_data(qqq_df)
 
@@ -2347,7 +2342,7 @@ def test_compact_v2_portfolio_state_round_trip(tmp_path):
 
 
 def test_regime_leverage_step_portfolio_session_rotations(monkeypatch):
-    from strategies.regime_leverage import TqqqQqqRelVolStrategy
+    from strategies.regime_leverage import TqqqQqqEmaRelVolStrategy
 
     closes, idx_calm, _, idx_high_vol, idx_bear = _make_regime_closes()
     dates = pd.bdate_range("2023-01-02", periods=len(closes))
@@ -2359,7 +2354,8 @@ def test_regime_leverage_step_portfolio_session_rotations(monkeypatch):
     monkeypatch.setenv("RL_VOL_CAP", "0.28")
     monkeypatch.setenv("RL_VOL_HYST", "0.04")
     monkeypatch.setenv("RL_REQUIRE_NEG_RET", "0")
-    strat = TqqqQqqRelVolStrategy()
+    monkeypatch.setenv("RL_MA_TYPE", "sma")
+    strat = TqqqQqqEmaRelVolStrategy()
     cfg = strat.prepare_config()
     tickers, sector_map = strat.custom_universe(cfg)
 
@@ -2445,12 +2441,12 @@ def test_tqqq_qqq_ema_and_sma_relvol_strategies(monkeypatch):
         STATE_DEFENSIVE,
         STATE_HIGH_VOL_BULL,
         TqqqQqqEmaRelVolStrategy,
-        TqqqQqqRelVolStrategy,
+        TqqqQqqStayRelVolStrategy,
         _compute_regime_state,
     )
 
     ema_strat = TqqqQqqEmaRelVolStrategy()
-    sma_strat = TqqqQqqRelVolStrategy()
+    sma_strat = TqqqQqqStayRelVolStrategy()
     ema_cfg = ema_strat.prepare_config()
     sma_cfg = sma_strat.prepare_config()
 
@@ -2463,13 +2459,13 @@ def test_tqqq_qqq_ema_and_sma_relvol_strategies(monkeypatch):
     assert ema_cfg.mid_ticker == "QQQ"
     assert ema_strat.custom_universe(ema_cfg)[0] == ["QQQ", "TQQQ", "GLD", "SHY"]
 
-    assert sma_strat.name == "tqqq_qqq_relvol"
+    assert sma_strat.name == "tqqq_qqq_stay_relvol"
     assert sma_cfg.ma_type == "sma"
     assert sma_cfg.rel_vol_window == 252
     assert sma_cfg.vol_cap == pytest.approx(1.0)
     assert sma_cfg.vol_hyst == pytest.approx(0.30)
     assert sma_cfg.bull_ticker == "TQQQ"
-    assert sma_strat.custom_universe(sma_cfg)[0] == ["QQQ", "TQQQ", "GLD", "SHY"]
+    assert sma_strat.custom_universe(sma_cfg)[0] == ["QQQ", "TQQQ"]
 
     # Too short for trailing 252d vol baseline -> None
     short_closes = np.array([100.0 * (1.001 ** i) for i in range(252)], dtype=float)
@@ -2603,44 +2599,6 @@ def test_directional_volatility_guard_skips_meltup_exits(monkeypatch):
     assert strat.prepare_config().require_neg_ret_for_vol_exit is True
     monkeypatch.setenv("RL_REQUIRE_NEG_RET", "0")
     assert strat.prepare_config().require_neg_ret_for_vol_exit is False
-
-
-def test_tqqq_px_ema200_stay_relvol_uses_raw_close_vs_ema200():
-    from strategies.regime_leverage import (
-        STATE_CALM_BULL,
-        STATE_DEFENSIVE,
-        TqqqQqqEmaStayRelVolStrategy,
-        TqqqQqqPxEma200StayRelVolStrategy,
-    )
-
-    # Strong calm uptrend followed by a sharp drop below EMA200 while EMA50 stays above EMA200
-    closes = [100.0]
-    for _ in range(260):
-        closes.append(closes[-1] * 1.0015)
-    closes.append(closes[-1] * 0.80)
-    dates = pd.date_range("2020-01-01", periods=len(closes), freq="B")
-    qqq_df = pd.DataFrame({"Date": dates, "Close": closes})
-
-    px_strat = TqqqQqqPxEma200StayRelVolStrategy()
-    px_cfg = px_strat.prepare_config("daily")
-    assert px_cfg.fast_sma == 1
-    assert px_cfg.slow_sma == 200
-    assert px_cfg.ma_type == "ema"
-    px_strat.set_qqq_data(qqq_df)
-    st_px, diag_px = px_strat.current_regime(dates[-1], px_cfg)
-    assert diag_px["ma_fast"] == pytest.approx(closes[-1])
-    assert closes[-1] < diag_px["ma_slow"]
-    assert st_px == STATE_DEFENSIVE
-    assert px_strat.manage_position({"ticker": "QQQ"}, qqq_df, dates[-1], px_cfg) is None
-    assert px_strat.manage_position({"ticker": "TQQQ"}, qqq_df, dates[-1], px_cfg)["exit"] is True
-
-    # Confirm EMA50/200 still stays above death cross on the exact same bar
-    ema_strat = TqqqQqqEmaStayRelVolStrategy()
-    ema_cfg = ema_strat.prepare_config("daily")
-    ema_strat.set_qqq_data(qqq_df)
-    _, diag_ema = ema_strat.current_regime(dates[-1], ema_cfg)
-    assert diag_ema["ma_fast"] > diag_ema["ma_slow"]
-    assert st_px != STATE_CALM_BULL
 
 
 def test_tqqq_no_ma_stay_relvol_ignores_death_cross(monkeypatch):

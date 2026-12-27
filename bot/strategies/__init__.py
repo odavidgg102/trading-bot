@@ -5,17 +5,13 @@ Registers the four empirically validated, scale-free `TQQQ` strategies, each
 running inside its own isolated $100,000 Daily (1D) account
 (`data/accounts/<account_id>/portfolio_state.json`):
 
-- `tqqq_qqq_ema_stay_relvol` (default) — Scale-free `QQQ EMA50/200 Golden Cross + vol20/vol252 <= 1.0 (±0.30)`:
-  `TQQQ` (3x) calm / `QQQ` (1x) elevated & death cross (no GLD/SHY exit).
-- `tqqq_qqq_px_ema200_stay_relvol` — Scale-free `QQQ Close vs EMA200 + vol20/vol252 <= 1.0 (±0.30)`:
-  `TQQQ` (3x) calm / `QQQ` (1x) elevated & below `EMA200` (replaces `EMA50` with raw `Close`).
-- `tqqq_qqq_no_ma_stay_relvol` — Scale-free `QQQ vol20/vol252 <= 1.0 (±0.30)` (no MA trend filter):
+- `tqqq_qqq_no_ma_stay_relvol` (default) — Scale-free `QQQ vol20/vol252 <= 1.0 (±0.30)` (no MA trend filter):
   `TQQQ` (3x) calm / `QQQ` (1x) elevated downside vol.
+- `tqqq_qqq_ema_stay_relvol` — Scale-free `QQQ EMA50/200 Golden Cross + vol20/vol252 <= 1.0 (±0.30)`:
+  `TQQQ` (3x) calm / `QQQ` (1x) elevated & death cross (no GLD/SHY exit).
 - `tqqq_qqq_stay_relvol` — Scale-free `QQQ SMA50/200 Golden Cross + vol20/vol252 <= 1.0 (±0.30)`:
   `TQQQ` (3x) calm / `QQQ` (1x) elevated & death cross (no GLD/SHY exit).
 - `tqqq_qqq_ema_relvol` — Scale-free `QQQ EMA50/200 Golden Cross + vol20/vol252 <= 1.0 (±0.30)`:
-  `TQQQ` (3x) calm / `QQQ` (1x) elevated / `50% GLD + 50% SHY` death cross.
-- `tqqq_qqq_relvol` — Scale-free `QQQ SMA50/200 Golden Cross + vol20/vol252 <= 1.0 (±0.30)`:
   `TQQQ` (3x) calm / `QQQ` (1x) elevated / `50% GLD + 50% SHY` death cross.
 """
 
@@ -28,8 +24,6 @@ from strategies.regime_leverage import (
     TqqqQqqEmaRelVolStrategy,
     TqqqQqqEmaStayRelVolStrategy,
     TqqqQqqNoMaStayRelVolStrategy,
-    TqqqQqqPxEma200StayRelVolStrategy,
-    TqqqQqqRelVolStrategy,
     TqqqQqqStayRelVolStrategy,
 )
 
@@ -37,12 +31,10 @@ STRATEGIES: dict[str, type[BaseStrategy]] = {
     TqqqQqqEmaRelVolStrategy.name: TqqqQqqEmaRelVolStrategy,
     TqqqQqqEmaStayRelVolStrategy.name: TqqqQqqEmaStayRelVolStrategy,
     TqqqQqqNoMaStayRelVolStrategy.name: TqqqQqqNoMaStayRelVolStrategy,
-    TqqqQqqPxEma200StayRelVolStrategy.name: TqqqQqqPxEma200StayRelVolStrategy,
-    TqqqQqqRelVolStrategy.name: TqqqQqqRelVolStrategy,
     TqqqQqqStayRelVolStrategy.name: TqqqQqqStayRelVolStrategy,
 }
 
-DEFAULT_STRATEGY: str | None = TqqqQqqEmaStayRelVolStrategy.name
+DEFAULT_STRATEGY: str | None = TqqqQqqNoMaStayRelVolStrategy.name
 
 
 def register_strategy(strategy_cls: type[BaseStrategy], name: str | None = None) -> None:

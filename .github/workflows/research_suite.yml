@@ -6,15 +6,13 @@ on:
       strategy:
         description: 'Strategy to stress-test'
         required: true
-        default: tqqq_qqq_ema_stay_relvol
+        default: tqqq_qqq_no_ma_stay_relvol
         type: choice
         options:
-          - tqqq_qqq_ema_stay_relvol
           - tqqq_qqq_no_ma_stay_relvol
-          - tqqq_qqq_px_ema200_stay_relvol
+          - tqqq_qqq_ema_stay_relvol
           - tqqq_qqq_stay_relvol
           - tqqq_qqq_ema_relvol
-          - tqqq_qqq_relvol
       sim_start:
         description: 'Simulation start date (YYYY-MM-DD)'
         required: true
