@@ -473,6 +473,8 @@ def test_built_in_strategies_registry_and_single_timeframe_enforcement():
     expected = [
         "tqqq_qqq_ema_relvol",
         "tqqq_qqq_ema_stay_relvol",
+        "tqqq_qqq_no_ma_stay_relvol",
+        "tqqq_qqq_px_ema200_stay_relvol",
         "tqqq_qqq_relvol",
         "tqqq_qqq_stay_relvol",
     ]
@@ -2065,18 +2067,22 @@ def test_regime_leverage_defaults_and_universe_contracts():
     from strategies.regime_leverage import (
         TqqqQqqEmaRelVolStrategy,
         TqqqQqqEmaStayRelVolStrategy,
+        TqqqQqqNoMaStayRelVolStrategy,
+        TqqqQqqPxEma200StayRelVolStrategy,
         TqqqQqqRelVolStrategy,
         TqqqQqqStayRelVolStrategy,
     )
     from telegram_report import format_report_text
 
     cases = [
-        (TqqqQqqEmaStayRelVolStrategy(), "tqqq_qqq_ema_stay_relvol", "ema", (("QQQ", 1.0),), 1, ["QQQ", "TQQQ"]),
-        (TqqqQqqStayRelVolStrategy(), "tqqq_qqq_stay_relvol", "sma", (("QQQ", 1.0),), 1, ["QQQ", "TQQQ"]),
-        (TqqqQqqEmaRelVolStrategy(), "tqqq_qqq_ema_relvol", "ema", (("GLD", 0.5), ("SHY", 0.5)), 2, ["QQQ", "TQQQ", "GLD", "SHY"]),
-        (TqqqQqqRelVolStrategy(), "tqqq_qqq_relvol", "sma", (("GLD", 0.5), ("SHY", 0.5)), 2, ["QQQ", "TQQQ", "GLD", "SHY"]),
+        (TqqqQqqEmaStayRelVolStrategy(), "tqqq_qqq_ema_stay_relvol", 50, "ema", True, (("QQQ", 1.0),), 1, ["QQQ", "TQQQ"]),
+        (TqqqQqqNoMaStayRelVolStrategy(), "tqqq_qqq_no_ma_stay_relvol", 50, "sma", False, (("QQQ", 1.0),), 1, ["QQQ", "TQQQ"]),
+        (TqqqQqqPxEma200StayRelVolStrategy(), "tqqq_qqq_px_ema200_stay_relvol", 1, "ema", True, (("QQQ", 1.0),), 1, ["QQQ", "TQQQ"]),
+        (TqqqQqqStayRelVolStrategy(), "tqqq_qqq_stay_relvol", 50, "sma", True, (("QQQ", 1.0),), 1, ["QQQ", "TQQQ"]),
+        (TqqqQqqEmaRelVolStrategy(), "tqqq_qqq_ema_relvol", 50, "ema", True, (("GLD", 0.5), ("SHY", 0.5)), 2, ["QQQ", "TQQQ", "GLD", "SHY"]),
+        (TqqqQqqRelVolStrategy(), "tqqq_qqq_relvol", 50, "sma", True, (("GLD", 0.5), ("SHY", 0.5)), 2, ["QQQ", "TQQQ", "GLD", "SHY"]),
     ]
-    for strat, exp_name, exp_ma, exp_def, exp_max_pos, exp_univ in cases:
+    for strat, exp_name, exp_fast, exp_ma, exp_trend, exp_def, exp_max_pos, exp_univ in cases:
         cfg = strat.prepare_config()
         assert strat.name == exp_name
         assert strat.timeframe == "daily"
@@ -2084,9 +2090,10 @@ def test_regime_leverage_defaults_and_universe_contracts():
         assert cfg.bull_ticker == "TQQQ"
         assert cfg.mid_ticker == "QQQ"
         assert cfg.defensive_weights == exp_def
-        assert cfg.fast_sma == 50
+        assert cfg.fast_sma == exp_fast
         assert cfg.slow_sma == 200
         assert cfg.ma_type == exp_ma
+        assert cfg.use_trend_filter is exp_trend
         assert cfg.vol_window == 20
         assert cfg.rel_vol_window == 252
         assert cfg.vol_cap == pytest.approx(1.0)
@@ -2596,6 +2603,81 @@ def test_directional_volatility_guard_skips_meltup_exits(monkeypatch):
     assert strat.prepare_config().require_neg_ret_for_vol_exit is True
     monkeypatch.setenv("RL_REQUIRE_NEG_RET", "0")
     assert strat.prepare_config().require_neg_ret_for_vol_exit is False
+
+
+def test_tqqq_px_ema200_stay_relvol_uses_raw_close_vs_ema200():
+    from strategies.regime_leverage import (
+        STATE_CALM_BULL,
+        STATE_DEFENSIVE,
+        TqqqQqqEmaStayRelVolStrategy,
+        TqqqQqqPxEma200StayRelVolStrategy,
+    )
+
+    # Strong calm uptrend followed by a sharp drop below EMA200 while EMA50 stays above EMA200
+    closes = [100.0]
+    for _ in range(260):
+        closes.append(closes[-1] * 1.0015)
+    closes.append(closes[-1] * 0.80)
+    dates = pd.date_range("2020-01-01", periods=len(closes), freq="B")
+    qqq_df = pd.DataFrame({"Date": dates, "Close": closes})
+
+    px_strat = TqqqQqqPxEma200StayRelVolStrategy()
+    px_cfg = px_strat.prepare_config("daily")
+    assert px_cfg.fast_sma == 1
+    assert px_cfg.slow_sma == 200
+    assert px_cfg.ma_type == "ema"
+    px_strat.set_qqq_data(qqq_df)
+    st_px, diag_px = px_strat.current_regime(dates[-1], px_cfg)
+    assert diag_px["ma_fast"] == pytest.approx(closes[-1])
+    assert closes[-1] < diag_px["ma_slow"]
+    assert st_px == STATE_DEFENSIVE
+    assert px_strat.manage_position({"ticker": "QQQ"}, qqq_df, dates[-1], px_cfg) is None
+    assert px_strat.manage_position({"ticker": "TQQQ"}, qqq_df, dates[-1], px_cfg)["exit"] is True
+
+    # Confirm EMA50/200 still stays above death cross on the exact same bar
+    ema_strat = TqqqQqqEmaStayRelVolStrategy()
+    ema_cfg = ema_strat.prepare_config("daily")
+    ema_strat.set_qqq_data(qqq_df)
+    _, diag_ema = ema_strat.current_regime(dates[-1], ema_cfg)
+    assert diag_ema["ma_fast"] > diag_ema["ma_slow"]
+    assert st_px != STATE_CALM_BULL
+
+
+def test_tqqq_no_ma_stay_relvol_ignores_death_cross(monkeypatch):
+    from strategies.regime_leverage import (
+        STATE_CALM_BULL,
+        STATE_DEFENSIVE,
+        TqqqQqqEmaStayRelVolStrategy,
+        TqqqQqqNoMaStayRelVolStrategy,
+    )
+
+    # Steady rise then calm, low-vol downtrend into death cross
+    closes = [100.0]
+    for _ in range(250):
+        closes.append(closes[-1] * 1.001)
+    for _ in range(120):
+        closes.append(closes[-1] * 0.9985)
+    dates = pd.date_range("2020-01-01", periods=len(closes), freq="B")
+    qqq_df = pd.DataFrame({"Date": dates, "Close": closes})
+
+    ema_strat = TqqqQqqEmaStayRelVolStrategy()
+    ema_cfg = ema_strat.prepare_config("daily")
+    ema_strat.set_qqq_data(qqq_df)
+    st_ema, _ = ema_strat.current_regime(dates[-1], ema_cfg)
+    assert st_ema == STATE_DEFENSIVE
+
+    no_ma_strat = TqqqQqqNoMaStayRelVolStrategy()
+    no_ma_cfg = no_ma_strat.prepare_config("daily")
+    assert no_ma_cfg.use_trend_filter is False
+    no_ma_strat.set_qqq_data(qqq_df)
+    st_no_ma, diag_no_ma = no_ma_strat.current_regime(dates[-1], no_ma_cfg)
+    assert diag_no_ma["ma_fast"] == 0.0
+    assert diag_no_ma["ma_slow"] == 0.0
+    assert st_no_ma == STATE_CALM_BULL
+
+    # Env override can re-enable the trend filter cleanly
+    monkeypatch.setenv("RL_USE_TREND_FILTER", "1")
+    assert no_ma_strat.prepare_config("daily").use_trend_filter is True
 
 
 

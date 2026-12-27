@@ -2,7 +2,8 @@
 Golden Cross + Realized-Volatility Step-Down Leveraged ETF Strategies
 =====================================================================
 Four empirically validated, scale-free, low-turnover daily regime strategies
-sharing one causal 3-state signal engine on `QQQ` (`vol20 / vol252 <= 1.0 ± 0.30`):
+plus two ablation variants, sharing one causal 3-state signal engine on `QQQ`
+(`vol20 / vol252 <= 1.0 ± 0.30`):
 
 1. `tqqq_qqq_ema_stay_relvol` (default, scale-free 3x EMA, stay-in-equity) —
    `EMA 50/200` + `vol20/vol252 <= 1.0 (±0.30)` with `TQQQ` (3x) in calm bull
@@ -19,6 +20,13 @@ sharing one causal 3-state signal engine on `QQQ` (`vol20 / vol252 <= 1.0 ± 0.3
 4. `tqqq_qqq_relvol` (scale-free 3x SMA, `GLD/SHY` bear hedge) —
    `SMA 50/200` + `vol20/vol252 <= 1.0 (±0.30)` with `TQQQ` (3x) / `QQQ` (1x) /
    `50% GLD + 50% SHY` in death cross (strongest dot-com `2000-09` defense).
+5. `tqqq_qqq_px_ema200_stay_relvol` (scale-free 3x Close vs EMA200, stay-in-equity) —
+   Identical to `tqqq_qqq_ema_stay_relvol` except replaces `EMA50` with raw `Close`
+   (`fast_sma = 1`, where `EMA(1) == Close`).
+6. `tqqq_qqq_no_ma_stay_relvol` (scale-free 3x pure relative-vol, no MA filter) —
+   Identical to `tqqq_qqq_ema_stay_relvol` except disables the MA trend filter
+   (`use_trend_filter = False`); switches purely on `vol20/vol252 <= 1.0 (±0.30)`
+   with the directional negative 20d return exit guard.
 
 Pairing a stay-in-equity strategy with a `GLD/SHY` bear-hedged counterpart in
 separate accounts forms a zero-cross-rebalance-tax `50% QQQ / 25% GLD / 25% SHY`
@@ -82,6 +90,7 @@ class RegimeLeverageConfig(BaseStrategyConfig):
     vol_cap: float = 0.28
     vol_hyst: float = 0.04
     require_neg_ret_for_vol_exit: bool = False  # Only step down on vol spike when vol_window return < 0
+    use_trend_filter: bool = True  # False disables the MA trend gate (pure relative-vol switching)
     catastrophe_stop_pct: float = 0.0  # 0.0 = pure regime exits (no hard stop)
     max_open_positions: int = 2
     max_pos_weight: float = 1.0
@@ -130,6 +139,7 @@ def _compute_regime_state(
     rel_vol_window: int = 0,
     ma_type: str = "sma",
     require_neg_ret_for_vol_exit: bool = False,
+    use_trend_filter: bool = True,
 ) -> tuple[str | None, dict[str, float]]:
     """
     Walk the causal 3-state Golden Cross (`sma` or `ema`) + volatility-hysteresis
@@ -140,12 +150,15 @@ def _compute_regime_state(
     When `require_neg_ret_for_vol_exit` is True, a `calm_bull -> high_vol_bull`
     volatility step-down only fires if the trailing `vol_window`-bar log return
     is negative (avoids selling leveraged uptrends into bullish melt-up vol).
+    When `use_trend_filter` is False, skips the MA trend gate and switches purely
+    between `calm_bull` and `high_vol_bull` using the volatility hysteresis rule.
     """
     mt = _normalize_ma_type(ma_type)
     n = int(len(closes))
     rw = int(rel_vol_window)
-    min_bars = max(int(slow_sma), int(vol_window) + 1, (rw + 1) if rw > 0 else 0)
-    if n < min_bars or fast_sma <= 0 or slow_sma <= 0 or vol_window < 2 or (rw > 0 and rw < 2):
+    trend_bars = int(slow_sma) if use_trend_filter else 0
+    min_bars = max(trend_bars, int(vol_window) + 1, (rw + 1) if rw > 0 else 0)
+    if n < min_bars or (use_trend_filter and (fast_sma <= 0 or slow_sma <= 0)) or vol_window < 2 or (rw > 0 and rw < 2):
         return None, {}
 
     arr = np.asarray(closes, dtype=float)
@@ -163,7 +176,7 @@ def _compute_regime_state(
 
     ema_fast: np.ndarray | None = None
     ema_slow: np.ndarray | None = None
-    if mt == "ema":
+    if use_trend_filter and mt == "ema":
         kf = 2.0 / (float(fast_sma) + 1.0)
         ks = 2.0 / (float(slow_sma) + 1.0)
         ef_arr = np.empty(n, dtype=float)
@@ -209,12 +222,16 @@ def _compute_regime_state(
     vc = float(vol_cap)
 
     for i in range(min_bars - 1, n):
-        if mt == "ema" and ema_fast is not None and ema_slow is not None:
-            sf = float(ema_fast[i])
-            ss = float(ema_slow[i])
+        if use_trend_filter:
+            if mt == "ema" and ema_fast is not None and ema_slow is not None:
+                sf = float(ema_fast[i])
+                ss = float(ema_slow[i])
+            else:
+                sf = (cs[i + 1] - cs[i + 1 - fast_sma]) * inv_f
+                ss = (cs[i + 1] - cs[i + 1 - slow_sma]) * inv_s
         else:
-            sf = (cs[i + 1] - cs[i + 1 - fast_sma]) * inv_f
-            ss = (cs[i + 1] - cs[i + 1 - slow_sma]) * inv_s
+            sf = 0.0
+            ss = 0.0
         s1 = lr_cs[i + 1] - lr_cs[i + 1 - w]
         s2 = lr2_cs[i + 1] - lr2_cs[i + 1 - w]
         mu = s1 / float(w)
@@ -233,7 +250,7 @@ def _compute_regime_state(
         else:
             metric = vv
 
-        if sf < ss:
+        if use_trend_filter and sf < ss:
             state = STATE_DEFENSIVE
         elif state == STATE_CALM_BULL:
             vol_exit = metric > hi_th and (not require_neg_ret_for_vol_exit or s1 < 0.0)
@@ -300,6 +317,7 @@ class _RegimeLeverageBase(BaseStrategy):
     _default_vol_window: int = 20
     _default_rel_vol_window: int = 0
     _default_require_neg_ret_for_vol_exit: bool = False
+    _default_use_trend_filter: bool = True
 
     def __init__(self) -> None:
         self._qqq_dates_d: np.ndarray | None = None
@@ -314,7 +332,7 @@ class _RegimeLeverageBase(BaseStrategy):
     ) -> RegimeLeverageConfig:
         self.enforce_timeframe(timeframe)
         base = BaseStrategyConfig.from_env(timeframe=self.timeframe)
-        fast_sma = max(5, _env_int("RL_FAST_SMA", self._default_fast_sma))
+        fast_sma = max(1, _env_int("RL_FAST_SMA", self._default_fast_sma))
         slow_sma = max(fast_sma + 1, _env_int("RL_SLOW_SMA", self._default_slow_sma))
         ma_type_raw = os.environ.get("RL_MA_TYPE", "").strip()
         ma_type = _normalize_ma_type(ma_type_raw if ma_type_raw else self._default_ma_type)
@@ -324,6 +342,7 @@ class _RegimeLeverageBase(BaseStrategy):
         vol_cap = max(0.05, _env_float("RL_VOL_CAP", self._default_vol_cap))
         vol_hyst = max(0.0, _env_float("RL_VOL_HYST", self._default_vol_hyst))
         require_neg_ret = _env_bool("RL_REQUIRE_NEG_RET", self._default_require_neg_ret_for_vol_exit)
+        use_trend_filter = _env_bool("RL_USE_TREND_FILTER", self._default_use_trend_filter)
         max_pos = max(1, len({t for t, _ in self._default_defensive}))
         return RegimeLeverageConfig(
             timeframe=self.timeframe,
@@ -351,6 +370,7 @@ class _RegimeLeverageBase(BaseStrategy):
             vol_cap=vol_cap,
             vol_hyst=vol_hyst,
             require_neg_ret_for_vol_exit=require_neg_ret,
+            use_trend_filter=use_trend_filter,
             catastrophe_stop_pct=0.0,
             max_open_positions=max_pos,
             max_pos_weight=1.0,
@@ -440,6 +460,7 @@ class _RegimeLeverageBase(BaseStrategy):
         vol_cap = float(getattr(cfg, "vol_cap", self._default_vol_cap))
         vol_hyst = float(getattr(cfg, "vol_hyst", self._default_vol_hyst))
         require_neg_ret = bool(getattr(cfg, "require_neg_ret_for_vol_exit", self._default_require_neg_ret_for_vol_exit))
+        use_trend_filter = bool(getattr(cfg, "use_trend_filter", self._default_use_trend_filter))
         cache_key = (
             str(getattr(cfg, "signal_ticker", "QQQ")).upper().strip(),
             as_of_d,
@@ -453,6 +474,7 @@ class _RegimeLeverageBase(BaseStrategy):
             round(vol_cap, 6),
             round(vol_hyst, 6),
             require_neg_ret,
+            use_trend_filter,
         )
         hit = self._regime_cache.get(cache_key)
         if hit is not None:
@@ -467,6 +489,7 @@ class _RegimeLeverageBase(BaseStrategy):
             rel_vol_window=rel_vol_window,
             ma_type=ma_type,
             require_neg_ret_for_vol_exit=require_neg_ret,
+            use_trend_filter=use_trend_filter,
         )
         # Keep cache bounded
         if len(self._regime_cache) > 64:
@@ -755,3 +778,43 @@ class TqqqQqqEmaStayRelVolStrategy(_RegimeLeverageBase):
     _default_vol_cap = 1.0
     _default_vol_hyst = 0.30
     _default_require_neg_ret_for_vol_exit = True
+
+
+class TqqqQqqPxEma200StayRelVolStrategy(_RegimeLeverageBase):
+    """Scale-free 3x Close vs EMA200 (stay-in-equity): TQQQ calm / QQQ downside-vol & below EMA200."""
+
+    name = "tqqq_qqq_px_ema200_stay_relvol"
+    description = (
+        "Scale-free QQQ Close vs EMA200 + relative vol (vol20/vol252 <= 1.0 ±0.30, "
+        "exit only on negative 20d return): TQQQ (3x) when QQQ >= EMA200 and calm vs trailing year, "
+        "QQQ (1x) on downside vol spikes or Close < EMA200 (replaces EMA50 with raw Close)."
+    )
+    _default_bull = "TQQQ"
+    _default_mid = "QQQ"
+    _default_defensive = (("QQQ", 1.0),)
+    _default_fast_sma = 1
+    _default_slow_sma = 200
+    _default_ma_type = "ema"
+    _default_rel_vol_window = 252
+    _default_vol_cap = 1.0
+    _default_vol_hyst = 0.30
+    _default_require_neg_ret_for_vol_exit = True
+
+
+class TqqqQqqNoMaStayRelVolStrategy(_RegimeLeverageBase):
+    """Scale-free 3x pure relative-vol (no MA filter): TQQQ calm / QQQ downside-vol."""
+
+    name = "tqqq_qqq_no_ma_stay_relvol"
+    description = (
+        "Scale-free QQQ relative vol only (no MA trend filter; vol20/vol252 <= 1.0 ±0.30, "
+        "exit only on negative 20d return): TQQQ (3x) when calm vs trailing year, QQQ (1x) "
+        "on downside vol spikes."
+    )
+    _default_bull = "TQQQ"
+    _default_mid = "QQQ"
+    _default_defensive = (("QQQ", 1.0),)
+    _default_rel_vol_window = 252
+    _default_vol_cap = 1.0
+    _default_vol_hyst = 0.30
+    _default_require_neg_ret_for_vol_exit = True
+    _default_use_trend_filter = False

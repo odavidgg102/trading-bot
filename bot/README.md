@@ -4,9 +4,11 @@ This folder (`bot/`), together with `.github/workflows/` and `data/`, is complet
 
 ## Active Strategies
 
-Four empirically validated, scale-free Daily (`1D`) strategies each run in their own isolated `$100,000` account (`data/accounts/<account_id>/portfolio_state.json`):
+Six Daily (`1D`) strategies each run in their own isolated `$100,000` account (`data/accounts/<account_id>/portfolio_state.json`):
 
 - **`tqqq_qqq_ema_stay_relvol` (default, scale-free 3x EMA, stay-in-equity)** — `QQQ EMA50/200 GC + vol20/vol252 <= 1.0 (±0.30)`: `TQQQ` (3x) in calm bull, `QQQ` (1x) in high-vol bull and death cross (avoids V-bottom whipsaws & extra taxable round-trips).
+- **`tqqq_qqq_no_ma_stay_relvol` (scale-free 3x pure relative-vol, no MA filter)** — Same as `tqqq_qqq_ema_stay_relvol` except disables the MA trend filter (`use_trend_filter = False`).
+- **`tqqq_qqq_px_ema200_stay_relvol` (scale-free 3x Close vs EMA200, stay-in-equity)** — Same as `tqqq_qqq_ema_stay_relvol` except replaces `EMA50` with raw `Close` (`fast_sma = 1`, `EMA(1) == Close`).
 - **`tqqq_qqq_stay_relvol` (scale-free 3x SMA, stay-in-equity)** — `QQQ SMA50/200 GC + vol20/vol252 <= 1.0 (±0.30)`: `TQQQ` (3x) in calm bull, `QQQ` (1x) in high-vol bull and death cross.
 - **`tqqq_qqq_ema_relvol` (scale-free 3x EMA, `GLD/SHY` bear hedge)** — `QQQ EMA50/200 GC + vol20/vol252 <= 1.0 (±0.30)`: `TQQQ` (3x) / `QQQ` (1x) / `50% GLD + 50% SHY` in death cross.
 - **`tqqq_qqq_relvol` (scale-free 3x SMA, `GLD/SHY` bear hedge)** — `QQQ SMA50/200 GC + vol20/vol252 <= 1.0 (±0.30)`: `TQQQ` (3x) / `QQQ` (1x) / `50% GLD + 50% SHY` in death cross (strongest dot-com `2000-09` defense).
@@ -20,7 +22,7 @@ Four empirically validated, scale-free Daily (`1D`) strategies each run in their
   - **Directional volatility guard (`require_neg_ret_for_vol_exit = True`, zero new parameters):** steps down from `TQQQ` on a volatility spike only when the trailing `vol_window`-day (`20d`) return is negative, avoiding selling leveraged uptrends into bullish melt-up volatility while keeping crash exits (e.g., 2020 COVID, 2022 bear) day-for-day identical.
   - Widening `vol_hyst` to `0.30` cuts taxable mid-bull whipsaw turnover ~28%–43% and eliminates `lag=1` execution-delay cliffs while keeping crash protection intact.
 - **Pure regime exits** (`catastrophe_stop_pct = 0.0`, no hard stop); Phase 1 exits free cash before Phase 2 buys the new target on the same session.
-- **Env overrides**: `RL_FAST_SMA` (`50`), `RL_SLOW_SMA` (`200`), `RL_MA_TYPE` (`sma` / `ema`), `RL_VOL_WINDOW` (`20`), `RL_REL_VOL_WINDOW` (`252`), `RL_VOL_CAP` (`1.0`), `RL_VOL_HYST` (`0.30`), `RL_REQUIRE_NEG_RET` (`1`).
+- **Env overrides**: `RL_FAST_SMA` (`50`), `RL_SLOW_SMA` (`200`), `RL_MA_TYPE` (`sma` / `ema`), `RL_VOL_WINDOW` (`20`), `RL_REL_VOL_WINDOW` (`252`), `RL_VOL_CAP` (`1.0`), `RL_VOL_HYST` (`0.30`), `RL_REQUIRE_NEG_RET` (`1`), `RL_USE_TREND_FILTER` (`1`).
 
 ### Why `vol_hyst = 0.30` (Calibrated 2015–2026 After-Tax Check vs `QLD` `$1.25M` & `TQQQ` `$1.74M`)
 - `tqqq_qqq_ema_stay_relvol`: `h=0.20 → 0.30` cuts trades `36 → 24`, lifts `lag=0` `$1.73M → $2.16M` (`lag=1` `$1.53M → $1.85M`), and achieves **`25/25`** > `QLD` on the `5×5` `(slow_ma × vol_cap)` grid at both `lag=0` (min `$1.80M`) and `lag=1` (min `$1.67M`).
@@ -31,7 +33,7 @@ Four empirically validated, scale-free Daily (`1D`) strategies each run in their
 
 ## Directory Layout
 - `strategies/base.py` — `BaseStrategy` & `BaseStrategyConfig` contract.
-- `strategies/regime_leverage.py` — `_RegimeLeverageBase` + `TqqqQqqEmaStayRelVolStrategy`, `TqqqQqqStayRelVolStrategy`, `TqqqQqqEmaRelVolStrategy`, `TqqqQqqRelVolStrategy`.
+- `strategies/regime_leverage.py` — `_RegimeLeverageBase` + `TqqqQqqEmaStayRelVolStrategy`, `TqqqQqqNoMaStayRelVolStrategy`, `TqqqQqqPxEma200StayRelVolStrategy`, `TqqqQqqStayRelVolStrategy`, `TqqqQqqEmaRelVolStrategy`, `TqqqQqqRelVolStrategy`.
 - `strategies/_common.py` — Shared causal vectorized indicators, split-alignment helpers, and ETF exclusion list.
 - `strategies/_sec_fundamentals.py` — Keyless, rate-limited, point-in-time SEC EDGAR XBRL utility module (retained for research utilities).
 - `strategies/__init__.py` — Strategy registry (`STRATEGIES`, `DEFAULT_STRATEGY = "tqqq_qqq_ema_stay_relvol"`).

@@ -10,6 +10,8 @@ on:
         type: choice
         options:
           - tqqq_qqq_ema_stay_relvol
+          - tqqq_qqq_no_ma_stay_relvol
+          - tqqq_qqq_px_ema200_stay_relvol
           - tqqq_qqq_stay_relvol
           - tqqq_qqq_ema_relvol
           - tqqq_qqq_relvol
