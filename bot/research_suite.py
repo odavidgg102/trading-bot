@@ -739,14 +739,31 @@ def run_full_replay_research(
         sp500_set = set(sp500_u) & universe_set
     strategy.prepare_universe_metadata(universe, end_ts, cfg=base_cfg, sector_map=sector_map)
 
+    from synthetic_etfs import IRX_TICKER, backfill_leveraged_etfs, extra_calendar_days_for_span
+
     ref_etf_tickers = sorted(set(pb.SECTOR_TO_ETF.values()) | set(strategy.extra_reference_tickers(base_cfg)) | set(pb._BENCHMARK_TICKERS))
     sim_span_days = max(3000, int((end_ts - start_ts).days) + 450)
+    batch_extra_days = extra_calendar_days_for_span(sim_span_days, int(getattr(base_cfg, "history_calendar_days", 3000)))
     spy_raw = pb.fetch_single_symbol_daily("SPY", end_ts, lookback_days=sim_span_days, auto_adjust=base_cfg.use_adjusted_data)
-    etf_raw = pb.fetch_daily_raw_batch(ref_etf_tickers, end_ts, base_cfg, extra_calendar_days=400, label="sector/reference ETFs", use_cache=True)
+    etf_raw = pb.fetch_daily_raw_batch(ref_etf_tickers, end_ts, base_cfg, extra_calendar_days=batch_extra_days, label="sector/reference ETFs", use_cache=True)
     raw_data = {tk: etf_raw[tk] for tk in universe if tk in etf_raw and etf_raw[tk] is not None}
     missing = [tk for tk in universe if tk not in raw_data]
     if missing:
-        raw_data.update(pb.fetch_daily_raw_batch(missing, end_ts, base_cfg, extra_calendar_days=400, label="tradable universe", use_cache=True))
+        raw_data.update(pb.fetch_daily_raw_batch(missing, end_ts, base_cfg, extra_calendar_days=batch_extra_days, label="tradable universe", use_cache=True))
+    synthetic_meta = backfill_leveraged_etfs(
+        etf_raw=etf_raw,
+        spy_raw=spy_raw,
+        start_ts=start_ts,
+        end_ts=end_ts,
+        cfg=base_cfg,
+        raw_data=raw_data,
+        required_tickers=ref_etf_tickers,
+        universe_tickers=universe,
+        fetch_rf_fn=lambda: pb.fetch_single_symbol_daily(IRX_TICKER, end_ts, lookback_days=sim_span_days, auto_adjust=False),
+        fetch_underlying_fn=lambda u_tk: pb.fetch_single_symbol_daily(
+            u_tk, end_ts, lookback_days=sim_span_days, auto_adjust=base_cfg.use_adjusted_data
+        ),
+    )
 
     finalized_etfs: dict[str, tuple[Any, Any]] = {}
     finalized_ref_bars: dict[str, Any] = {}
@@ -833,6 +850,8 @@ def run_full_replay_research(
 
     sections: list[str] = []
     report_data: dict[str, Any] = {"strategy": strategy.name, "window": f"{sim_start} -> {sim_end}"}
+    if synthetic_meta:
+        report_data["synthetic_etfs"] = synthetic_meta
 
     # Attack 1: Random-Entry Luck Control (applicable to stock-selection strategies)
     if luck_runs > 0 and not is_custom_scope:

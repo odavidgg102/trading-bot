@@ -37,8 +37,9 @@ Five Daily (`1D`) strategies each run in their own isolated `$100,000` account (
 - `strategies/_sec_fundamentals.py` — Keyless, rate-limited, point-in-time SEC EDGAR XBRL utility module (retained for research utilities).
 - `strategies/__init__.py` — Strategy registry (`STRATEGIES`, `DEFAULT_STRATEGY = "tqqq_qqq_no_ma_stay_relvol"`).
 - `research_suite.py` — Offline JSON audit & full-replay robustness suite (custom-universe fast path, 25-point plateau grid + ablations, 1x–8x slippage stress, SPY/QQQ/QLD/TQQQ after-tax comparison).
+- `synthetic_etfs.py` — Pre-inception leveraged ETF simulation (`TQQQ`, `QLD`, `SSO`, `UPRO`) using underlying total return + `^IRX` financing, backward-chained to splice seamlessly onto real ETF bars with overlap validation.
 - `time_utils.py`, `scanner.py`, `israeli_tax.py`, `telegram_report.py`, `portfolio_bot.py` — Market data/universe engine, execution loop, Israeli Section 92 tax accounting, and Telegram/PNG alerts.
-- `tests/test_trading_system.py` — Core engine, Israeli tax, SEC EDGAR causality, registry, and `regime_leverage` `pytest` suite.
+- `tests/test_trading_system.py` — Core engine, Israeli tax, SEC EDGAR causality, registry, synthetic ETF backfill, and `regime_leverage` `pytest` suite.
 
 ## Installation
 ```bash
@@ -56,6 +57,9 @@ python bot/portfolio_bot.py --all --sim-start 2014-01-01 --sim-end 2026-12-12 --
 
 # Single-strategy replay (e.g. default tqqq_qqq_no_ma_stay_relvol)
 python bot/portfolio_bot.py --strategy tqqq_qqq_no_ma_stay_relvol --sim-start 2011-01-01 --sim-end 2026-12-27 --dry-run
+
+# Extended 1999–2026 replay (auto-simulates TQQQ/QLD from QQQ + ^IRX until real launch, then switches to real ETFs)
+python bot/portfolio_bot.py --strategy tqqq_qqq_no_ma_stay_relvol --sim-start 1999-03-10 --sim-end 2026-12-27 --dry-run
 
 # Full robustness & stress-test suite
 python bot/research_suite.py --full-replay --strategy tqqq_qqq_no_ma_stay_relvol --sim-start 2011-01-01 --sim-end 2026-12-27 --out-dir accounts/research

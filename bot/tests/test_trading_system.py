@@ -2703,6 +2703,109 @@ def test_tqqq_no_ma_dir_stay_relvol_requires_pos_ret_for_entry(monkeypatch):
     assert strat.prepare_config("daily").require_pos_ret_for_vol_entry is False
 
 
+def test_synthetic_leveraged_etf_backfill_and_splice():
+    from synthetic_etfs import (
+        SYNTHETIC_LEVERAGED_ETFS,
+        backfill_leveraged_etfs,
+        extra_calendar_days_for_span,
+        synthesize_leveraged_etf_bars,
+        validate_synthetic_match,
+    )
+
+    # Lookback helper keeps standard post-2008 cache window intact and expands cleanly for 1999
+    assert extra_calendar_days_for_span(3000, 3000) == 400
+    assert extra_calendar_days_for_span(10604, 3000) > 2400
+
+    dates = pd.date_range("2000-01-03", periods=80, freq="B")
+    rng = np.random.default_rng(7)
+    u_rets = rng.normal(0.0005, 0.015, size=len(dates))
+    u_close = np.empty(len(dates), dtype=float)
+    u_close[0] = 100.0
+    for i in range(1, len(dates)):
+        u_close[i] = u_close[i - 1] * (1.0 + u_rets[i])
+    u_df = pd.DataFrame({
+        "Date": dates,
+        "Open": u_close * 0.998,
+        "High": u_close * 1.008,
+        "Low": u_close * 0.992,
+        "Close": u_close,
+        "Volume": np.full(len(dates), 50_000_000.0),
+        "Dividends": np.zeros(len(dates)),
+        "Stock Splits": np.zeros(len(dates)),
+    })
+    rf_df = pd.DataFrame({"Date": dates, "Close": np.full(len(dates), 4.50)})  # 4.50% T-Bill
+
+    # Construct exact "real" TQQQ starting at bar 40 using the same daily-reset model
+    spec = SYNTHETIC_LEVERAGED_ETFS["TQQQ"]
+    full_syn, full_meta = synthesize_leveraged_etf_bars(spec, u_df, real_df=None, rf_df=rf_df, anchor_price=10.0)
+    assert full_meta["n_synthetic_bars"] == len(dates)
+    assert full_meta["n_real_bars"] == 0
+
+    real_tqqq = full_syn.iloc[40:].reset_index(drop=True).copy()
+    real_tqqq["Stock Splits"] = 0.0
+    real_tqqq["Dividends"] = 0.0
+    real_tqqq.loc[real_tqqq.index[10], "Stock Splits"] = 2.0  # preserve real column & split events
+
+    spliced, meta = synthesize_leveraged_etf_bars(spec, u_df, real_df=real_tqqq, rf_df=rf_df)
+    assert len(spliced) == len(dates)
+    assert meta["n_synthetic_bars"] == 40
+    assert meta["n_real_bars"] == len(real_tqqq)
+    assert meta["first_real_date"] == real_tqqq["Date"].iloc[0].strftime("%Y-%m-%d")
+    assert meta["rf_source"] == "^IRX"
+
+    # Pre-inception synthetic bars match exact backward-chained prices & OHLC invariants
+    assert np.allclose(spliced["Close"].iloc[:40].to_numpy(), full_syn["Close"].iloc[:40].to_numpy(), rtol=1e-9)
+    assert np.all(spliced["High"] >= np.maximum(spliced["Open"], spliced["Close"]))
+    assert np.all(spliced["Low"] <= np.minimum(spliced["Open"], spliced["Close"]))
+    assert np.all(spliced["Low"] > 0.0)
+    # Post-inception bars switch verbatim to real ETF data
+    assert np.allclose(spliced["Close"].iloc[40:].to_numpy(), real_tqqq["Close"].to_numpy(), rtol=0.0, atol=0.0)
+    assert float(spliced["Stock Splits"].iloc[50]) == 2.0
+    assert np.all(spliced["Stock Splits"].iloc[:40] == 0.0)
+
+    # Dollar volume matches underlying on synthetic rows
+    u_dv = (u_df["Close"].iloc[:40] * u_df["Volume"].iloc[:40]).to_numpy()
+    s_dv = (spliced["Close"].iloc[:40] * spliced["Volume"].iloc[:40]).to_numpy()
+    assert np.allclose(s_dv, u_dv, rtol=1e-6)
+
+    # Overlap validation detects near-exact replication
+    ov = validate_synthetic_match(spec, real_tqqq, u_df, rf_df=rf_df)
+    assert ov is not None
+    assert ov["corr"] > 0.999999
+    assert ov["rmse_bps"] < 0.01
+    assert abs(ov["ann_bias_bps"]) < 1.0
+    assert ov["real_beta"] == pytest.approx(3.0, abs=0.01)
+
+    # Orchestrator backfills only when real start > sim start
+    etf_raw = {"QQQ": u_df, "TQQQ": real_tqqq}
+    raw_data = {"QQQ": u_df, "TQQQ": real_tqqq}
+    meta_map = backfill_leveraged_etfs(
+        etf_raw=etf_raw,
+        spy_raw=None,
+        start_ts=dates[0],
+        end_ts=dates[-1],
+        cfg=type("Cfg", (), {"use_adjusted_data": False})(),
+        raw_data=raw_data,
+        required_tickers=("QQQ", "TQQQ"),
+        universe_tickers=("QQQ", "TQQQ"),
+        fetch_rf_fn=lambda: rf_df,
+    )
+    assert "TQQQ" in meta_map
+    assert len(etf_raw["TQQQ"]) == len(dates)
+    assert len(raw_data["TQQQ"]) == len(dates)
+
+    # Window starting on/after inception skips synthetic backfill completely
+    meta_skip = backfill_leveraged_etfs(
+        etf_raw={"QQQ": u_df, "TQQQ": real_tqqq},
+        spy_raw=None,
+        start_ts=dates[40],
+        end_ts=dates[-1],
+        cfg=type("Cfg", (), {"use_adjusted_data": False})(),
+        required_tickers=("QQQ", "TQQQ"),
+    )
+    assert meta_skip == {}
+
+
 
 def test_github_get_json_retries_transient_503_and_fails_fast_on_404():
     import requests

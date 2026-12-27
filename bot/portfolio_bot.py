@@ -66,6 +66,7 @@ from strategies import (
     list_strategies,
 )
 from strategies._common import extract_split_events, split_mult_after
+from synthetic_etfs import IRX_TICKER, backfill_leveraged_etfs, extra_calendar_days_for_span
 from telegram_report import format_report_text, send_failure_alert, send_telegram_report
 from time_utils import (
     _log,
@@ -2836,19 +2837,23 @@ def run_historical_simulation(
         f"and historical OHLCV for {len(universe)} symbols...",
     )
     sim_span_days = max(3000, int((end_ts - start_ts).days) + 450)
+    batch_extra_days = extra_calendar_days_for_span(sim_span_days, int(getattr(cfg, "history_calendar_days", 3000)))
     spy_raw = fetch_single_symbol_daily(
         "SPY", end_ts, lookback_days=sim_span_days, auto_adjust=cfg.use_adjusted_data
     )
     etf_raw = fetch_daily_raw_batch(
-        ref_etf_tickers, end_ts, cfg, extra_calendar_days=400, label="sector/reference ETFs", use_cache=True
+        ref_etf_tickers, end_ts, cfg, extra_calendar_days=batch_extra_days, label="sector/reference ETFs", use_cache=True
     )
     for b_tk in _BENCHMARK_TICKERS:
         if etf_raw.get(b_tk) is None or etf_raw[b_tk].empty:
-            b_fb = fetch_single_symbol_daily(
-                b_tk, end_ts, lookback_days=sim_span_days, auto_adjust=cfg.use_adjusted_data
-            )
-            if b_fb is not None and not b_fb.empty:
-                etf_raw[b_tk] = b_fb
+            try:
+                b_fb = fetch_single_symbol_daily(
+                    b_tk, end_ts, lookback_days=sim_span_days, auto_adjust=cfg.use_adjusted_data
+                )
+                if b_fb is not None and not b_fb.empty:
+                    etf_raw[b_tk] = b_fb
+            except Exception as exc:
+                _log("sim", f"[{strategy.account_id}] Real {b_tk} unavailable for window ({type(exc).__name__}: {exc}); will synthesize if supported.")
     missing_from_etf = [tk for tk in universe if tk not in etf_raw or etf_raw[tk] is None]
     raw_data: dict[str, pd.DataFrame] = {
         tk: etf_raw[tk] for tk in universe if tk in etf_raw and etf_raw[tk] is not None
@@ -2856,9 +2861,23 @@ def run_historical_simulation(
     if missing_from_etf:
         raw_data.update(
             fetch_daily_raw_batch(
-                missing_from_etf, end_ts, cfg, extra_calendar_days=400, label="tradable universe", use_cache=True
+                missing_from_etf, end_ts, cfg, extra_calendar_days=batch_extra_days, label="tradable universe", use_cache=True
             )
         )
+    synthetic_meta = backfill_leveraged_etfs(
+        etf_raw=etf_raw,
+        spy_raw=spy_raw,
+        start_ts=start_ts,
+        end_ts=end_ts,
+        cfg=cfg,
+        raw_data=raw_data,
+        required_tickers=ref_etf_tickers,
+        universe_tickers=universe,
+        fetch_rf_fn=lambda: fetch_single_symbol_daily(IRX_TICKER, end_ts, lookback_days=sim_span_days, auto_adjust=False),
+        fetch_underlying_fn=lambda u_tk: fetch_single_symbol_daily(
+            u_tk, end_ts, lookback_days=sim_span_days, auto_adjust=cfg.use_adjusted_data
+        ),
+    )
 
     _log(
         "sim",
@@ -2996,6 +3015,8 @@ def run_historical_simulation(
         strategy_name=strategy.name,
         account_id=strategy.account_id,
     )
+    if synthetic_meta:
+        state["metadata"]["synthetic_etfs"] = synthetic_meta
     total_sessions = len(sessions)
     if total_sessions:
         _log(
