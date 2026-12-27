@@ -2806,6 +2806,62 @@ def test_synthetic_leveraged_etf_backfill_and_splice():
     assert meta_skip == {}
 
 
+def test_yfinance_sqlite_lock_retry_and_single_inflight_dedup(monkeypatch):
+    import sqlite3
+    import threading
+    import time
+    from scanner import _history_daily, _is_transient_yf_message, fetch_single_symbol_daily
+
+    assert _is_transient_yf_message("OperationalError: database is locked") is True
+
+    sample = pd.DataFrame(
+        {"Open": [100.0], "High": [101.0], "Low": [99.0], "Close": [100.5], "Volume": [1_000_000.0]},
+        index=pd.DatetimeIndex(["2026-12-24"], name="Date"),
+    )
+    calls = {"n": 0}
+
+    class _FakeTicker:
+        def __init__(self, symbol: str):
+            self.symbol = symbol
+
+        def history(self, **kwargs):
+            calls["n"] += 1
+            if calls["n"] < 3:
+                raise sqlite3.OperationalError("database is locked")
+            return sample.copy()
+
+    monkeypatch.setattr("scanner.yf.Ticker", _FakeTicker)
+    monkeypatch.setattr("scanner.time.sleep", lambda _s: None)
+    out = _history_daily("SPY", "2020-01-01", "2026-12-25", auto_adjust=False)
+    assert not out.empty
+    assert calls["n"] == 3
+
+    # Concurrent fetch_single_symbol_daily calls share one in-flight download
+    inflight_calls = {"n": 0}
+    lock = threading.Lock()
+    results = []
+
+    def fake_hist(symbol, start, end, auto_adjust):
+        with lock:
+            inflight_calls["n"] += 1
+        time.sleep(0.05)
+        return sample.copy()
+
+    monkeypatch.setattr("scanner._history_daily", fake_hist)
+
+    def _worker():
+        results.append(fetch_single_symbol_daily("SPY", pd.Timestamp("2026-12-24"), lookback_days=100, auto_adjust=False))
+
+    threads = [threading.Thread(target=_worker) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert len(results) == 4
+    assert inflight_calls["n"] == 1
+
+
 
 def test_github_get_json_retries_transient_503_and_fails_fast_on_404():
     import requests

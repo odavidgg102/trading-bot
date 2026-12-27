@@ -1346,6 +1346,8 @@ _TRANSIENT_YF_RE = re.compile(
     r"\bcrumb\b|"
     r"\bunauthorized\b|"
     r"reset\s+by\s+peer|"
+    r"database\s+is\s+(?:locked|busy)|"
+    r"operationalerror|"
     r"\bssl(?:error|_error|eofexception|eof|[:\s]+(?:error|cert|handshake|timeout|connection|protocol|module|version))|\bsslexception\b"
     r")",
     re.IGNORECASE,
@@ -1367,27 +1369,44 @@ def _is_definitive_unavailable_yf_message(msg: str) -> bool:
     )
 
 
+def _is_sqlite_lock_error(exc: BaseException) -> bool:
+    msg = str(exc).lower()
+    return "database is locked" in msg or "database is busy" in msg
+
+
 def _history_daily(symbol: str, start: str, end: str, auto_adjust: bool) -> pd.DataFrame:
-    """Thread-safe daily OHLCV fetch using per-Ticker session state."""
-    try:
-        return yf.Ticker(symbol).history(
-            interval="1d",
-            start=start,
-            end=end,
-            auto_adjust=auto_adjust,
-            actions=True,
-        )
-    except (AttributeError, TypeError, KeyError):
-        return yf.download(
-            symbol,
-            interval="1d",
-            start=start,
-            end=end,
-            progress=False,
-            auto_adjust=auto_adjust,
-            actions=True,
-            threads=False,
-        )
+    """Thread-safe daily OHLCV fetch with jittered retry on yfinance SQLite cache locks."""
+    max_lock_attempts = 6
+    for attempt in range(max_lock_attempts):
+        try:
+            try:
+                return yf.Ticker(symbol).history(
+                    interval="1d",
+                    start=start,
+                    end=end,
+                    auto_adjust=auto_adjust,
+                    actions=True,
+                )
+            except (AttributeError, TypeError, KeyError):
+                return yf.download(
+                    symbol,
+                    interval="1d",
+                    start=start,
+                    end=end,
+                    progress=False,
+                    auto_adjust=auto_adjust,
+                    actions=True,
+                    threads=False,
+                )
+        except Exception as exc:
+            if not _is_sqlite_lock_error(exc) or attempt + 1 >= max_lock_attempts:
+                raise
+            time.sleep(0.2 * (2 ** attempt) + random.uniform(0.05, 0.35))
+    raise RuntimeError(f"Unreachable retry loop exit for '{symbol}'.")
+
+
+_SINGLE_INFLIGHT_LOCK = threading.Lock()
+_SINGLE_INFLIGHT: dict[tuple[str, str, str, bool], dict[str, Any]] = {}
 
 
 def fetch_single_symbol_daily(
@@ -1399,18 +1418,46 @@ def fetch_single_symbol_daily(
     target_day = to_naive_market_ts(as_of_day)
     start = (target_day - timedelta(days=lookback_days * 2)).strftime("%Y-%m-%d")
     end = (target_day + timedelta(days=1)).strftime("%Y-%m-%d")
-    data = _history_daily(symbol, start=start, end=end, auto_adjust=auto_adjust)
-    if data is None or data.empty:
-        raise RuntimeError(f"yfinance returned no data for '{symbol}'.")
-    data = _flatten_single_ticker_columns(data).dropna(how="all").reset_index()
-    data = data.rename(columns={data.columns[0]: "Date"})
-    data["Date"] = to_naive_market_series(data["Date"])
-    req_cols = [c for c in ("Date", "Open", "High", "Low", "Close") if c in data.columns]
-    data = data.dropna(subset=req_cols)
-    data = data[data["Date"] <= target_day].sort_values("Date").drop_duplicates("Date", keep="last").reset_index(drop=True)
-    if data.empty:
-        raise RuntimeError(f"No rows for '{symbol}' on or before {target_day.date()}.")
-    return data
+    key = (str(symbol).upper().strip(), start, end, bool(auto_adjust))
+
+    with _SINGLE_INFLIGHT_LOCK:
+        existing = _SINGLE_INFLIGHT.get(key)
+        if existing is not None:
+            inflight = existing
+            is_leader = False
+        else:
+            inflight = {"event": threading.Event(), "data": None, "error": None}
+            _SINGLE_INFLIGHT[key] = inflight
+            is_leader = True
+
+    if not is_leader:
+        inflight["event"].wait()
+        if inflight["error"] is not None:
+            raise inflight["error"]
+        return inflight["data"].copy()
+
+    try:
+        data = _history_daily(symbol, start=start, end=end, auto_adjust=auto_adjust)
+        if data is None or data.empty:
+            raise RuntimeError(f"yfinance returned no data for '{symbol}'.")
+        data = _flatten_single_ticker_columns(data).dropna(how="all").reset_index()
+        data = data.rename(columns={data.columns[0]: "Date"})
+        data["Date"] = to_naive_market_series(data["Date"])
+        req_cols = [c for c in ("Date", "Open", "High", "Low", "Close") if c in data.columns]
+        data = data.dropna(subset=req_cols)
+        data = data[data["Date"] <= target_day].sort_values("Date").drop_duplicates("Date", keep="last").reset_index(drop=True)
+        if data.empty:
+            raise RuntimeError(f"No rows for '{symbol}' on or before {target_day.date()}.")
+        inflight["data"] = data
+        return data.copy()
+    except Exception as exc:
+        inflight["error"] = exc
+        raise
+    finally:
+        with _SINGLE_INFLIGHT_LOCK:
+            if _SINGLE_INFLIGHT.get(key) is inflight:
+                _SINGLE_INFLIGHT.pop(key, None)
+        inflight["event"].set()
 
 
 def _clear_yf_thread_errors() -> None:
