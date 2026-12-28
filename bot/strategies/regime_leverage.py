@@ -56,11 +56,21 @@ _ETF_SECTORS: dict[str, str] = {
     "QLD": "ETF - 2x Nasdaq-100",
     "TQQQ": "ETF - 3x Nasdaq-100",
     "GLD": "ETF - Gold",
+    "UGL": "ETF - 2x Gold",
     "SHY": "ETF - Short Treasury",
     "IEF": "ETF - Treasury",
+    "TLT": "ETF - Long Treasury",
+    "TMF": "ETF - 3x Long Treasury",
+    "UBT": "ETF - 2x Long Treasury",
     "SPY": "ETF - S&P 500",
     "SSO": "ETF - 2x S&P 500",
     "UPRO": "ETF - 3x S&P 500",
+    "IWM": "ETF - Russell 2000",
+    "UWM": "ETF - 2x Russell 2000",
+    "TNA": "ETF - 3x Russell 2000",
+    "EEM": "ETF - Emerging Markets",
+    "EET": "ETF - 2x Emerging Markets",
+    "EDC": "ETF - 3x Emerging Markets",
 }
 
 
@@ -732,6 +742,7 @@ class _SplitRegimeLeverageBase(_RegimeLeverageBase):
 
     _sleeves: tuple[_SplitSleeveSpec, ...] = ()
     _rebalance_min_delta: float = 0.02
+    _allow_partial_sleeves: bool = False
 
     def _sleeve_signal_ticker(self, sleeve: _SplitSleeveSpec, cfg: Any = None) -> str:
         raw = sleeve.signal_ticker or (getattr(cfg, "signal_ticker", None) if cfg is not None else None) or self._default_signal_ticker
@@ -877,22 +888,35 @@ class _SplitRegimeLeverageBase(_RegimeLeverageBase):
         if not self._sleeves:
             return None, {}, {}
         states: list[str] = []
-        merged_weights: dict[str, float] = {}
+        active_specs: list[tuple[_SplitSleeveSpec, str]] = []
         last_diag: dict[str, float] = {}
         for idx, sleeve in enumerate(self._sleeves):
             sig_tk = self._sleeve_signal_ticker(sleeve, cfg)
             _, closes, as_of_d = self._signal_series_for(sig_tk, as_of_day)
             if closes is None or len(closes) == 0:
+                if self._allow_partial_sleeves:
+                    states.append("na")
+                    continue
                 return None, {}, {}
             st, diag = self._sleeve_state(idx, sleeve, closes, as_of_d, cfg)
             if st is None:
+                if self._allow_partial_sleeves:
+                    states.append("na")
+                    continue
                 return None, {}, {}
             states.append(st)
+            active_specs.append((sleeve, st))
             if diag:
                 last_diag = diag
+        if not active_specs:
+            return None, {}, {}
+        active_weight_sum = sum(float(sl.weight) for sl, _ in active_specs)
+        scale = (1.0 / active_weight_sum) if (self._allow_partial_sleeves and active_weight_sum > 0.0) else 1.0
+        merged_weights: dict[str, float] = {}
+        for sleeve, st in active_specs:
             for tk, w in sleeve.target_weights_for_state(st).items():
                 if w > 0.0:
-                    merged_weights[tk] = merged_weights.get(tk, 0.0) + float(w)
+                    merged_weights[tk] = merged_weights.get(tk, 0.0) + float(w) * scale
         return "|".join(states), merged_weights, last_diag
 
     def current_regime(self, as_of_day: pd.Timestamp, cfg: Any) -> tuple[str | None, dict[str, float]]:
@@ -1111,4 +1135,56 @@ class TqqqQqqSplitGrowthRelVolStrategy(_SplitRegimeLeverageBase):
     )
 
 
+class Xasset3xSplitRelVolStrategy(_SplitRegimeLeverageBase):
+    """Equal-weight 3-pillar cross-asset split: SPY->UPRO (3x), GLD->UGL (2x), TLT->TMF (3x)."""
 
+    name = "xasset_3x_split_relvol"
+    description = (
+        "Equal-weight 3-pillar cross-asset leveraged split (zero Nasdaq-100): "
+        "US Large-Cap (SPY->UPRO 3x), Gold (GLD->UGL 2x), and Long Treasuries (TLT->TMF 3x), "
+        "each governed independently by EMA50/200 Golden Cross + vol20/vol252 <= 1.0 (±0.30, "
+        "down-vol exit) with 1x in high-vol bull and SHY in death cross. Zero drift-rebalance tax; "
+        "pre-inception active-sleeve scaling activates TLT (~2003) and GLD (~2005) as they launch."
+    )
+    _default_signal_ticker = "SPY"
+    _default_bull = "UPRO"
+    _default_mid = "SPY"
+    _default_defensive = (("SHY", 1.0),)
+    _default_ma_type = "ema"
+    _default_rel_vol_window = 252
+    _default_vol_cap = 1.0
+    _default_vol_hyst = 0.30
+    _default_require_neg_ret_for_vol_exit = True
+    _allow_partial_sleeves = True
+    _sleeves = (
+        _SplitSleeveSpec(
+            weight=1.0 / 3.0,
+            ma_type="ema",
+            use_trend_filter=True,
+            defensive_weights=(("SHY", 1.0),),
+            require_neg_ret_for_vol_exit=True,
+            bull_ticker="UPRO",
+            mid_ticker="SPY",
+            signal_ticker="SPY",
+        ),
+        _SplitSleeveSpec(
+            weight=1.0 / 3.0,
+            ma_type="ema",
+            use_trend_filter=True,
+            defensive_weights=(("SHY", 1.0),),
+            require_neg_ret_for_vol_exit=True,
+            bull_ticker="UGL",
+            mid_ticker="GLD",
+            signal_ticker="GLD",
+        ),
+        _SplitSleeveSpec(
+            weight=1.0 / 3.0,
+            ma_type="ema",
+            use_trend_filter=True,
+            defensive_weights=(("SHY", 1.0),),
+            require_neg_ret_for_vol_exit=True,
+            bull_ticker="TMF",
+            mid_ticker="TLT",
+            signal_ticker="TLT",
+        ),
+    )

@@ -4,7 +4,7 @@ This folder (`bot/`), together with `.github/workflows/` and `data/`, is complet
 
 ## Active Strategies
 
-Six Daily (`1D`) strategies each run in their own isolated `$100,000` account (`data/accounts/<account_id>/portfolio_state.json`):
+Seven Daily (`1D`) strategies each run in their own isolated `$100,000` account (`data/accounts/<account_id>/portfolio_state.json`):
 
 ### Nasdaq-100 (`QQQ -> TQQQ`)
 - **`tqqq_qqq_split_hedged_relvol` (default, 50/50 split: all-weather)** — Blends 50% `tqqq_qqq_stay_relvol` + 50% `tqqq_qqq_ema_relvol` inside one account (`trim_pct`/`add_pct` only on sleeve regime flips, zero drift-rebalance tax). #1 after-tax on `1999–2026` (`$5.95M`, `74.7%` MDD, `0.58` SR, `0.21` Cal).
@@ -12,11 +12,12 @@ Six Daily (`1D`) strategies each run in their own isolated `$100,000` account (`
 - **`tqqq_qqq_ema_relvol` (scale-free 3x EMA, `GLD/SHY` bear hedge)** — `QQQ EMA50/200 GC + vol20/vol252 <= 1.0 (±0.30)`: `TQQQ` (3x) / `QQQ` (1x) / `50% GLD + 50% SHY` in death cross. Lowest full-cycle MDD (`$5.10M` AT, `73.2%` MDD, `0.57` SR, `0.21` Cal).
 - **`tqqq_qqq_split_growth_relvol` (50/50 split: growth + survival)** — Blends 50% `tqqq_qqq_stay_relvol` + 50% pure relative-vol (no MA filter) inside one account (`trim_pct`/`add_pct` only on sleeve regime flips, zero drift-rebalance tax). (`$3.19M` AT `1999–2026`, `$50.74M` `2003–2026`, `$9.68M` `2011–2026`).
 
-### Concentrated S&P 500 Stock Momentum (point-in-time, all sectors, low-turnover)
-- **`sp500_top5_mom_ema`** — Top-5 S&P 500 stocks (`20%` each, max `2`/sector) by raw Jegadeesh-Titman `12-1` momentum (`EMA50 >= EMA200`, `Close > SMA200`, `ret_12_1 > 0`). Held tax-deferred until `EMA50 < EMA200` (zero forced rebalancing, `SHY` cash sweep).
-- **`sp500_top5_smooth_mom_ema`** — Same concentrated tax-deferred engine ranked by risk-adjusted `12-1` momentum (`ret_12_1 / vol_126`).
+### Leveraged Cross-Asset Trend Rotation (2x/3x ETFs, low-turnover)
+- **`xasset_3x_split_relvol`** — Equal-weight 3-pillar uncorrelated split (`SPY->UPRO` 3x, `GLD->UGL` 2x, `TLT->TMF` 3x), governed independently by `EMA50/200` + `vol20/vol252 <= 1.0 (±0.30)` with `1x` in high-vol bull and `SHY` in death cross. Zero drift-rebalance tax; active-sleeve scaling activates `TLT` (~2003) and `GLD` (~2005) as they launch.
+- **`xasset_lev_top2_relvol`** — Concentrated Top-2 trend rotator across 5 non-Nasdaq macro assets (`SPY->UPRO`, `IWM->TNA`, `GLD->UGL`, `TLT->TMF`, `EEM->EDC`). Enters top-2 positive `12-1` momentum assets with `EMA50 >= EMA200`; `3x/2x` calm vs `1x` high-vol; held until death cross or vol-regime flip; `SHY` cash sweep for unfilled slots.
+- **`xasset_global_top2_relvol`** — Same Top-2 leveraged trend rotator across 6 global macro assets, adding `QQQ->TQQQ` alongside `SPY`, `IWM`, `GLD`, `TLT`, and `EEM`.
 
-*Pruned strategies*: `macro_aaa_invvol` (`$388K` AT, `4.97%` CAGR, 330 tr / `$58K` tax), `global_allweather_trend` (`$267K` AT, `3.57%`), and `sector_rot_mom_ema` (`$324K` AT, `4.29%`, `0.36` SR) all trailed `SPY` (`$483K` AT, `5.79%`) on raw return after monthly tax drag; `tqqq_qqq_no_ma_stay_relvol`, `tqqq_qqq_no_ma_dir_stay_relvol`, and `tqqq_qqq_ema_stay_relvol` were removed earlier. Previously pruned: `tqqq_qqq_px_ema200_stay_relvol`, `tqqq_qqq_relvol`, `qld_qqq_relvol`, `qld_qqq_shy`, `qld_qqq_gld_shy`, `qld_qqq_5050`, and `tqqq_qqq_gld_shy`.
+*Pruned strategies*: `sp500_top5_mom_ema` (`$545K` AT `1999–2026`, `6.25%` CAGR, `69.9%` MDD, `0.37` SR; `2008 -61.6%`) and `sp500_top5_smooth_mom_ema` (`$818K` AT, `7.81%`, `64.4%` MDD, `0.46` SR; `2008 -54.8%`) trailed `QQQ` and `tqqq_qqq_split_hedged_relvol` (and `SPY` from 2007+); `macro_aaa_invvol` (`$388K` AT, `4.97%` CAGR), `global_allweather_trend` (`$267K` AT, `3.57%`), and `sector_rot_mom_ema` (`$324K` AT, `4.29%`) were removed earlier. Also previously pruned: `tqqq_qqq_no_ma_stay_relvol`, `tqqq_qqq_no_ma_dir_stay_relvol`, `tqqq_qqq_ema_stay_relvol`, `tqqq_qqq_px_ema200_stay_relvol`, `tqqq_qqq_relvol`, `qld_qqq_relvol`, `qld_qqq_shy`, `qld_qqq_gld_shy`, `qld_qqq_5050`, and `tqqq_qqq_gld_shy`.
 
 ### Shared Causal Signal Rules (`QQQ` closes `<= session_date`)
 - **`MA50 < MA200`** (Death Cross; `SMA` or `EMA` via `ma_type`) -> `defensive` (`QQQ` for `stay` variants; `50% GLD / 50% SHY` for bear-hedged variants)
@@ -36,13 +37,13 @@ Six Daily (`1D`) strategies each run in their own isolated `$100,000` account (`
 
 ## Directory Layout
 - `strategies/base.py` — `BaseStrategy` & `BaseStrategyConfig` contract.
-- `strategies/regime_leverage.py` — `_RegimeLeverageBase`, `_SplitRegimeLeverageBase`, `TqqqQqqSplitHedgedRelVolStrategy`, `TqqqQqqStayRelVolStrategy`, `TqqqQqqEmaRelVolStrategy`, `TqqqQqqSplitGrowthRelVolStrategy`.
-- `strategies/sp500_momentum.py` — `_Sp500MomentumBase`, `Sp500Top5MomEmaStrategy`, `Sp500Top5SmoothMomEmaStrategy`.
+- `strategies/regime_leverage.py` — `_RegimeLeverageBase`, `_SplitRegimeLeverageBase`, `TqqqQqqSplitHedgedRelVolStrategy`, `TqqqQqqStayRelVolStrategy`, `TqqqQqqEmaRelVolStrategy`, `TqqqQqqSplitGrowthRelVolStrategy`, `Xasset3xSplitRelVolStrategy`.
+- `strategies/xasset_trend.py` — `_XassetLevTopNBase`, `XassetLevTop2RelVolStrategy`, `XassetGlobalTop2RelVolStrategy`.
 - `strategies/_common.py` — Shared causal vectorized indicators, split-alignment helpers, and ETF exclusion list.
 - `strategies/_sec_fundamentals.py` — Keyless, rate-limited, point-in-time SEC EDGAR XBRL utility module (retained for research utilities).
 - `strategies/__init__.py` — Strategy registry (`STRATEGIES`, `DEFAULT_STRATEGY = "tqqq_qqq_split_hedged_relvol"`).
 - `research_suite.py` — Offline JSON audit & full-replay robustness suite (custom-universe fast path, 25-point plateau grid + ablations, 1x–8x slippage stress, SPY/QQQ/QLD/TQQQ after-tax comparison).
-- `synthetic_etfs.py` — Pre-inception leveraged ETF simulation (`TQQQ`, `QLD`, `SSO`, `UPRO`) using underlying total return + `^IRX` financing, backward-chained to splice seamlessly onto real ETF bars with overlap validation.
+- `synthetic_etfs.py` — Pre-inception leveraged ETF simulation (`TQQQ`, `QLD`, `SSO`, `UPRO`, `UGL`, `TMF`, `UBT`, `TNA`, `UWM`, `EDC`, `EET`) using underlying total return + `^IRX` financing, backward-chained to splice seamlessly onto real ETF bars with overlap validation.
 - `time_utils.py`, `scanner.py`, `israeli_tax.py`, `telegram_report.py`, `portfolio_bot.py` — Market data/universe engine, execution loop, Israeli Section 92 tax accounting, and Telegram/PNG alerts.
 - `tests/test_trading_system.py` — Core engine, Israeli tax, SEC EDGAR causality, registry, synthetic ETF backfill, and `regime_leverage` `pytest` suite.
 
@@ -57,7 +58,7 @@ pip install -r bot/requirements.txt
 Full historical OHLCV replay and stress testing run via GitHub Actions workflows (`.github/workflows/run_strategies.yml` and `.github/workflows/research_suite.yml`) or locally in the venv below. Open positions remain invested at `sim_end` (`close_positions_at_end=False`).
 
 ```bash
-# Run all 6 active strategies in separate $100,000 Daily accounts
+# Run all 7 active strategies in separate $100,000 Daily accounts
 python bot/portfolio_bot.py --all --sim-start 2014-01-01 --sim-end 2026-12-12 --dry-run
 
 # Single-strategy replay (e.g. default tqqq_qqq_split_hedged_relvol)

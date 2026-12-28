@@ -57,6 +57,13 @@ SYNTHETIC_LEVERAGED_ETFS: dict[str, LeveragedEtfSpec] = {
     "QLD": LeveragedEtfSpec("QLD", "QQQ", leverage=2.0, expense_ratio=0.0095, swap_spread=0.0040),
     "SSO": LeveragedEtfSpec("SSO", "SPY", leverage=2.0, expense_ratio=0.0091, swap_spread=0.0040),
     "UPRO": LeveragedEtfSpec("UPRO", "SPY", leverage=3.0, expense_ratio=0.0095, swap_spread=0.0040),
+    "UGL": LeveragedEtfSpec("UGL", "GLD", leverage=2.0, expense_ratio=0.0095, swap_spread=0.0045),
+    "TMF": LeveragedEtfSpec("TMF", "TLT", leverage=3.0, expense_ratio=0.0104, swap_spread=0.0040),
+    "UBT": LeveragedEtfSpec("UBT", "TLT", leverage=2.0, expense_ratio=0.0095, swap_spread=0.0040),
+    "TNA": LeveragedEtfSpec("TNA", "IWM", leverage=3.0, expense_ratio=0.0108, swap_spread=0.0050),
+    "UWM": LeveragedEtfSpec("UWM", "IWM", leverage=2.0, expense_ratio=0.0095, swap_spread=0.0045),
+    "EDC": LeveragedEtfSpec("EDC", "EEM", leverage=3.0, expense_ratio=0.0118, swap_spread=0.0065),
+    "EET": LeveragedEtfSpec("EET", "EEM", leverage=2.0, expense_ratio=0.0095, swap_spread=0.0055),
 }
 
 

@@ -13,8 +13,9 @@ on:
           - tqqq_qqq_stay_relvol
           - tqqq_qqq_ema_relvol
           - tqqq_qqq_split_growth_relvol
-          - sp500_top5_mom_ema
-          - sp500_top5_smooth_mom_ema
+          - xasset_3x_split_relvol
+          - xasset_lev_top2_relvol
+          - xasset_global_top2_relvol
       sim_start:
         description: 'Simulation start date (YYYY-MM-DD)'
         required: true

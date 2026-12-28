@@ -1,7 +1,7 @@
 """
 Strategy Registry (Per-Timeframe, Separate Accounts)
 ====================================================
-Registers the six daily strategies, each running inside its own isolated
+Registers the seven daily strategies, each running inside its own isolated
 $100,000 Daily (1D) account (`data/accounts/<account_id>/portfolio_state.json`):
 
 Nasdaq-100 (`QQQ -> TQQQ`):
@@ -12,9 +12,10 @@ Nasdaq-100 (`QQQ -> TQQQ`):
   `TQQQ` (3x) calm / `QQQ` (1x) elevated / `50% GLD + 50% SHY` death cross.
 - `tqqq_qqq_split_growth_relvol` — 50/50 split of `tqqq_qqq_stay_relvol` + pure relative-vol (no MA filter).
 
-Point-in-Time S&P 500 Individual Stocks (all sectors, concentrated low-turnover):
-- `sp500_top5_mom_ema` — Top-5 S&P 500 raw `12-1` momentum (`20%` each, max 2/sector), held until `EMA50 < EMA200`.
-- `sp500_top5_smooth_mom_ema` — Top-5 S&P 500 risk-adjusted `12-1` momentum (`ret_12_1 / vol_126`), held until `EMA50 < EMA200`.
+Leveraged Cross-Asset Trend Rotation (2x/3x ETFs, low-turnover):
+- `xasset_3x_split_relvol` — Equal-weight 3-pillar split (`SPY->UPRO`, `GLD->UGL`, `TLT->TMF`), `SHY` death cross.
+- `xasset_lev_top2_relvol` — Top-2 non-Nasdaq macro rotator (`SPY/IWM/GLD/TLT/EEM` 3x/2x calm, 1x high-vol, `SHY` sweep).
+- `xasset_global_top2_relvol` — Top-2 global macro rotator adding `QQQ->TQQQ` (`QQQ/SPY/IWM/GLD/TLT/EEM`).
 """
 
 from __future__ import annotations
@@ -27,19 +28,21 @@ from strategies.regime_leverage import (
     TqqqQqqSplitGrowthRelVolStrategy,
     TqqqQqqSplitHedgedRelVolStrategy,
     TqqqQqqStayRelVolStrategy,
+    Xasset3xSplitRelVolStrategy,
 )
-from strategies.sp500_momentum import (
-    Sp500Top5MomEmaStrategy,
-    Sp500Top5SmoothMomEmaStrategy,
+from strategies.xasset_trend import (
+    XassetGlobalTop2RelVolStrategy,
+    XassetLevTop2RelVolStrategy,
 )
 
 STRATEGIES: dict[str, type[BaseStrategy]] = {
-    Sp500Top5MomEmaStrategy.name: Sp500Top5MomEmaStrategy,
-    Sp500Top5SmoothMomEmaStrategy.name: Sp500Top5SmoothMomEmaStrategy,
     TqqqQqqEmaRelVolStrategy.name: TqqqQqqEmaRelVolStrategy,
     TqqqQqqSplitGrowthRelVolStrategy.name: TqqqQqqSplitGrowthRelVolStrategy,
     TqqqQqqSplitHedgedRelVolStrategy.name: TqqqQqqSplitHedgedRelVolStrategy,
     TqqqQqqStayRelVolStrategy.name: TqqqQqqStayRelVolStrategy,
+    Xasset3xSplitRelVolStrategy.name: Xasset3xSplitRelVolStrategy,
+    XassetGlobalTop2RelVolStrategy.name: XassetGlobalTop2RelVolStrategy,
+    XassetLevTop2RelVolStrategy.name: XassetLevTop2RelVolStrategy,
 }
 
 DEFAULT_STRATEGY: str | None = TqqqQqqSplitHedgedRelVolStrategy.name

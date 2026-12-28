@@ -471,12 +471,13 @@ def test_close_all_positions_at_test_period_end():
 
 def test_built_in_strategies_registry_and_single_timeframe_enforcement():
     expected = [
-        "sp500_top5_mom_ema",
-        "sp500_top5_smooth_mom_ema",
         "tqqq_qqq_ema_relvol",
         "tqqq_qqq_split_growth_relvol",
         "tqqq_qqq_split_hedged_relvol",
         "tqqq_qqq_stay_relvol",
+        "xasset_3x_split_relvol",
+        "xasset_global_top2_relvol",
+        "xasset_lev_top2_relvol",
     ]
     assert DEFAULT_STRATEGY == "tqqq_qqq_split_hedged_relvol"
     assert list_strategies() == expected
@@ -2764,83 +2765,104 @@ def test_split_regime_leverage_weights_and_transitions(monkeypatch):
     assert res_add["add_update_fields"]["target_weight"] == pytest.approx(1.0)
 
 
-def test_sp500_momentum_strategies():
-    from strategies.sp500_momentum import (
-        Sp500Top5MomEmaStrategy,
-        Sp500Top5SmoothMomEmaStrategy,
-        _compute_stock_indicators,
-        _score_from_metrics,
+def test_leveraged_cross_asset_strategies():
+    from strategies.regime_leverage import Xasset3xSplitRelVolStrategy
+    from strategies.xasset_trend import (
+        XassetGlobalTop2RelVolStrategy,
+        XassetLevTop2RelVolStrategy,
+        _compute_mom_12_1,
     )
+    from synthetic_etfs import SYNTHETIC_LEVERAGED_ETFS
 
-    raw_s = Sp500Top5MomEmaStrategy()
-    smooth_s = Sp500Top5SmoothMomEmaStrategy()
-    rcfg = raw_s.prepare_config("daily")
-    scfg = smooth_s.prepare_config("daily")
+    for tk, expected_u, expected_l in (
+        ("UGL", "GLD", 2.0),
+        ("TMF", "TLT", 3.0),
+        ("UBT", "TLT", 2.0),
+        ("TNA", "IWM", 3.0),
+        ("UWM", "IWM", 2.0),
+        ("EDC", "EEM", 3.0),
+        ("EET", "EEM", 2.0),
+    ):
+        assert tk in SYNTHETIC_LEVERAGED_ETFS
+        assert SYNTHETIC_LEVERAGED_ETFS[tk].underlying == expected_u
+        assert SYNTHETIC_LEVERAGED_ETFS[tk].leverage == expected_l
 
-    assert raw_s.universe_scope == "sp500"
-    assert smooth_s.universe_scope == "sp500"
-    assert raw_s.max_positions(rcfg) == 5
-    assert raw_s.max_positions_per_sector(rcfg) == 2
-    assert raw_s.entry_notional_pct({}, rcfg) == pytest.approx(0.20)
-    assert raw_s.cash_sweep_ticker(rcfg) == "SHY"
-    assert rcfg.rank_mode == "raw"
-    assert scfg.rank_mode == "smooth"
+    # 1. Partial-sleeve scaling on xasset_3x_split_relvol (SPY active before TLT/GLD launch)
+    split_s = Xasset3xSplitRelVolStrategy()
+    split_cfg = split_s.prepare_config("daily")
+    dates = pd.date_range("1999-01-04", periods=320, freq="B")
+    up_closes = np.array([100.0 * (1.002 ** i) for i in range(320)], dtype=float)
+    flat_dn = np.concatenate([up_closes[:200], up_closes[199] * (0.992 ** np.arange(1, 121))])
 
-    # Non-positive 12-1 return rejected
-    assert _score_from_metrics(-0.05, 0.25, "raw") is None
-    assert _score_from_metrics(0.0, 0.25, "smooth") is None
-    # Smooth mode favors lower-vol stock with same raw return
-    assert _score_from_metrics(0.50, 0.20, "smooth") > _score_from_metrics(0.50, 0.40, "smooth")
+    def _mk(cl: np.ndarray, tk: str) -> pd.DataFrame:
+        df = pd.DataFrame({
+            "Date": dates,
+            "Open": cl,
+            "High": cl * 1.01,
+            "Low": cl * 0.99,
+            "Close": cl,
+            "Volume": np.full(len(cl), 5_000_000.0, dtype=float),
+        })
+        df.attrs["ticker"] = tk
+        return df
 
-    # Build 320-bar uptrend then verify entry triggers and ETFs are rejected
-    dates = pd.date_range("2022-01-03", periods=320, freq="B")
-    up_closes = np.array([50.0 * (1.002 ** i) for i in range(320)], dtype=float)
-    vols = np.full(320, 2_000_000.0, dtype=float)
-    df_up = pd.DataFrame({
-        "Date": dates,
-        "Open": up_closes,
-        "High": up_closes * 1.01,
-        "Low": up_closes * 0.99,
-        "Close": up_closes,
-        "Volume": vols,
-    })
-    df_up.attrs["ticker"] = "NVDA"
-    pre = raw_s.precompute_history(df_up, dates[-1], rcfg)
-    assert pre is not None
-    cand = raw_s.evaluate_precomputed_entry(pre, 319, rcfg, sector="Technology")
-    assert cand is not None
-    assert cand["ticker"] == "NVDA"
-    assert cand["ret_12_1_pct"] > 0.0
-    # Hold while EMA50 >= EMA200
-    assert raw_s.manage_position({"ticker": "NVDA"}, df_up, dates[-1], rcfg, precomputed=pre) is None
+    spy_df = _mk(up_closes, "SPY")
+    split_s.set_reference_data({"SPY": spy_df}, cfg=split_cfg)
+    st1, w1, _ = split_s.current_regime_and_weights(dates[-1], split_cfg)
+    assert st1 == "calm_bull|na|na"
+    assert w1 == pytest.approx({"UPRO": 1.0})
 
-    # ETF must be rejected even with strong uptrend
-    df_etf = df_up.copy()
-    df_etf.attrs["ticker"] = "QQQ"
-    assert raw_s.precompute_history(df_etf, dates[-1], rcfg) is None
+    # Adding TLT (death cross -> SHY) splits 50% UPRO / 50% SHY
+    tlt_df = _mk(flat_dn, "TLT")
+    split_s.set_reference_data({"SPY": spy_df, "TLT": tlt_df}, cfg=split_cfg)
+    st2, w2, _ = split_s.current_regime_and_weights(dates[-1], split_cfg)
+    assert st2 == "calm_bull|na|defensive"
+    assert w2 == pytest.approx({"UPRO": 0.5, "SHY": 0.5})
 
-    # Death cross triggers pure EMA_DEATH_CROSS exit
-    dn_closes = np.concatenate([up_closes[:220], up_closes[219] * (0.992 ** np.arange(1, 161))])
-    dn_dates = pd.date_range("2022-01-03", periods=len(dn_closes), freq="B")
-    df_dn = pd.DataFrame({
-        "Date": dn_dates,
-        "Open": dn_closes,
-        "High": dn_closes * 1.01,
-        "Low": dn_closes * 0.99,
-        "Close": dn_closes,
-        "Volume": np.full(len(dn_closes), 2_000_000.0, dtype=float),
-    })
-    df_dn.attrs["ticker"] = "ACME"
-    pre_dn = raw_s.precompute_history(df_dn, dn_dates[-1], rcfg)
-    assert pre_dn is not None
-    assert raw_s.manage_position({"ticker": "ACME"}, df_dn, dn_dates[-1], rcfg, precomputed=pre_dn) == {
+    # Adding GLD (calm bull -> UGL) gives 1/3 each: UPRO, UGL, SHY
+    gld_df = _mk(up_closes, "GLD")
+    split_s.set_reference_data({"SPY": spy_df, "TLT": tlt_df, "GLD": gld_df}, cfg=split_cfg)
+    st3, w3, _ = split_s.current_regime_and_weights(dates[-1], split_cfg)
+    assert st3 == "calm_bull|calm_bull|defensive"
+    assert w3 == pytest.approx({"UPRO": 1.0 / 3.0, "UGL": 1.0 / 3.0, "SHY": 1.0 / 3.0})
+
+    # 2. Top-2 non-Nasdaq and Global rotators
+    non_nq = XassetLevTop2RelVolStrategy()
+    glob = XassetGlobalTop2RelVolStrategy()
+    ncfg = non_nq.prepare_config("daily")
+    gcfg = glob.prepare_config("daily")
+    assert non_nq.max_positions(ncfg) == 2
+    assert non_nq.max_positions_per_sector(ncfg) == 1
+    assert non_nq.cash_sweep_ticker(ncfg) == "SHY"
+    u_non, smap_non = non_nq.custom_universe(ncfg)
+    assert "QQQ" not in u_non and "TQQQ" not in u_non
+    assert smap_non["SPY"] == smap_non["UPRO"]
+    assert smap_non["GLD"] == smap_non["UGL"]
+    assert smap_non["TLT"] == smap_non["TMF"]
+
+    u_glob, smap_glob = glob.custom_universe(gcfg)
+    assert "QQQ" in u_glob and "TQQQ" in u_glob
+    assert smap_glob["QQQ"] == smap_glob["TQQQ"]
+
+    # Verify exact 12-1 momentum calculation
+    assert _compute_mom_12_1(up_closes) == pytest.approx(up_closes[-22] / up_closes[-253] - 1.0, rel=1e-9)
+
+    non_nq.set_reference_data({"SPY": spy_df, "GLD": gld_df, "TLT": tlt_df}, cfg=ncfg)
+    upro_df = _mk(up_closes, "UPRO")
+    pre_upro = non_nq.precompute_history(upro_df, dates[-1], ncfg)
+    cand_upro = non_nq.evaluate_precomputed_entry(pre_upro, len(dates) - 1, ncfg)
+    assert cand_upro is not None
+    assert cand_upro["ticker"] == "UPRO"
+    assert cand_upro["target_weight"] == pytest.approx(0.5)
+    # 1x SPY must NOT emit entry while SPY is in calm_bull (UPRO is active)
+    pre_spy = non_nq.precompute_history(spy_df, dates[-1], ncfg)
+    assert non_nq.evaluate_precomputed_entry(pre_spy, len(dates) - 1, ncfg) is None
+    # Hold UPRO while calm_bull; exit TMF on TLT death cross
+    assert non_nq.manage_position({"ticker": "UPRO"}, upro_df, dates[-1], ncfg) is None
+    assert non_nq.manage_position({"ticker": "TMF"}, tlt_df, dates[-1], ncfg) == {
         "exit": True,
-        "exit_reason": "EMA_DEATH_CROSS",
+        "exit_reason": "TLT_DEATH_CROSS",
     }
-    # Verify exact 12-1 skip-month definition: ret_12_1[t] == close[t-21]/close[t-252] - 1
-    inds = _compute_stock_indicators(up_closes, vols)
-    expected_12_1 = up_closes[319 - 21] / up_closes[319 - 252] - 1.0
-    assert inds["ret_12_1"][319] == pytest.approx(expected_12_1, rel=1e-9)
 
 
 def test_synthetic_leveraged_etf_backfill_and_splice():
