@@ -6,16 +6,10 @@ on:
       strategy:
         description: 'Strategy to stress-test'
         required: true
-        default: tqqq_qqq_split_hedged_relvol
+        default: ultimate_relvol
         type: choice
         options:
-          - tqqq_qqq_split_hedged_relvol
-          - tqqq_qqq_stay_relvol
-          - tqqq_qqq_ema_relvol
-          - tqqq_qqq_split_growth_relvol
-          - xasset_3x_split_relvol
-          - xasset_lev_top2_relvol
-          - xasset_global_top2_relvol
+          - ultimate_relvol
       sim_start:
         description: 'Simulation start date (YYYY-MM-DD)'
         required: true

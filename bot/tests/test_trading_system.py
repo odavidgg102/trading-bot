@@ -470,22 +470,14 @@ def test_close_all_positions_at_test_period_end():
 
 
 def test_built_in_strategies_registry_and_single_timeframe_enforcement():
-    expected = [
-        "tqqq_qqq_ema_relvol",
-        "tqqq_qqq_split_growth_relvol",
-        "tqqq_qqq_split_hedged_relvol",
-        "tqqq_qqq_stay_relvol",
-        "xasset_3x_split_relvol",
-        "xasset_global_top2_relvol",
-        "xasset_lev_top2_relvol",
-    ]
-    assert DEFAULT_STRATEGY == "tqqq_qqq_split_hedged_relvol"
+    expected = ["ultimate_relvol"]
+    assert DEFAULT_STRATEGY == "ultimate_relvol"
     assert list_strategies() == expected
     assert [s.name for s in get_all_strategies("daily")] == expected
     assert get_all_strategies("weekly") == []
 
     strat = get_strategy()
-    assert strat.name == "tqqq_qqq_split_hedged_relvol"
+    assert strat.name == "ultimate_relvol"
     assert strat.timeframe == "daily"
     with pytest.raises(ValueError, match="locked to timeframe 'daily'"):
         strat.prepare_config("weekly")
@@ -2765,34 +2757,30 @@ def test_split_regime_leverage_weights_and_transitions(monkeypatch):
     assert res_add["add_update_fields"]["target_weight"] == pytest.approx(1.0)
 
 
-def test_leveraged_cross_asset_strategies():
-    from strategies.regime_leverage import Xasset3xSplitRelVolStrategy
-    from strategies.xasset_trend import (
-        XassetGlobalTop2RelVolStrategy,
-        XassetLevTop2RelVolStrategy,
-        _compute_mom_12_1,
-    )
+def test_ultimate_relvol_strategy():
+    from strategies.regime_leverage import UltimateRelVolStrategy, Xasset3xSplitRelVolStrategy
     from synthetic_etfs import SYNTHETIC_LEVERAGED_ETFS
 
     for tk, expected_u, expected_l in (
+        ("TQQQ", "QQQ", 3.0),
+        ("UPRO", "SPY", 3.0),
         ("UGL", "GLD", 2.0),
         ("TMF", "TLT", 3.0),
-        ("UBT", "TLT", 2.0),
-        ("TNA", "IWM", 3.0),
-        ("UWM", "IWM", 2.0),
-        ("EDC", "EEM", 3.0),
-        ("EET", "EEM", 2.0),
     ):
         assert tk in SYNTHETIC_LEVERAGED_ETFS
         assert SYNTHETIC_LEVERAGED_ETFS[tk].underlying == expected_u
         assert SYNTHETIC_LEVERAGED_ETFS[tk].leverage == expected_l
 
-    # 1. Partial-sleeve scaling on xasset_3x_split_relvol (SPY active before TLT/GLD launch)
-    split_s = Xasset3xSplitRelVolStrategy()
-    split_cfg = split_s.prepare_config("daily")
+    ult = UltimateRelVolStrategy()
+    cfg = ult.prepare_config("daily")
+    assert ult.name == "ultimate_relvol"
+    assert set(ult.extra_reference_tickers(cfg)) == {"QQQ", "SPY", "GLD"}
+    u_tks, _ = ult.custom_universe(cfg)
+    assert set(u_tks) == {"QQQ", "SPY", "GLD", "TQQQ", "SHY", "UPRO", "UGL"}
+
     dates = pd.date_range("1999-01-04", periods=320, freq="B")
     up_closes = np.array([100.0 * (1.002 ** i) for i in range(320)], dtype=float)
-    flat_dn = np.concatenate([up_closes[:200], up_closes[199] * (0.992 ** np.arange(1, 121))])
+    dn_closes = np.concatenate([up_closes[:200], up_closes[199] * (0.992 ** np.arange(1, 121))])
 
     def _mk(cl: np.ndarray, tk: str) -> pd.DataFrame:
         df = pd.DataFrame({
@@ -2806,63 +2794,37 @@ def test_leveraged_cross_asset_strategies():
         df.attrs["ticker"] = tk
         return df
 
-    spy_df = _mk(up_closes, "SPY")
-    split_s.set_reference_data({"SPY": spy_df}, cfg=split_cfg)
-    st1, w1, _ = split_s.current_regime_and_weights(dates[-1], split_cfg)
-    assert st1 == "calm_bull|na|na"
-    assert w1 == pytest.approx({"UPRO": 1.0})
+    qqq_up = _mk(up_closes, "QQQ")
+    spy_up = _mk(up_closes, "SPY")
+    gld_up = _mk(up_closes, "GLD")
+    qqq_dn = _mk(dn_closes, "QQQ")
+    spy_dn = _mk(dn_closes, "SPY")
+    gld_dn = _mk(dn_closes, "GLD")
 
-    # Adding TLT (death cross -> SHY) splits 50% UPRO / 50% SHY
-    tlt_df = _mk(flat_dn, "TLT")
-    split_s.set_reference_data({"SPY": spy_df, "TLT": tlt_df}, cfg=split_cfg)
-    st2, w2, _ = split_s.current_regime_and_weights(dates[-1], split_cfg)
-    assert st2 == "calm_bull|na|defensive"
-    assert w2 == pytest.approx({"UPRO": 0.5, "SHY": 0.5})
+    # Pre-GLD (1999-2004): 3 active sleeves scale cleanly to 1/3 each -> 2/3 TQQQ + 1/3 UPRO
+    ult.set_reference_data({"QQQ": qqq_up, "SPY": spy_up}, cfg=cfg)
+    st_pre, w_pre, _ = ult.current_regime_and_weights(dates[-1], cfg)
+    assert st_pre == "calm_bull|calm_bull|calm_bull|na"
+    assert w_pre == pytest.approx({"TQQQ": 2.0 / 3.0, "UPRO": 1.0 / 3.0})
 
-    # Adding GLD (calm bull -> UGL) gives 1/3 each: UPRO, UGL, SHY
-    gld_df = _mk(up_closes, "GLD")
-    split_s.set_reference_data({"SPY": spy_df, "TLT": tlt_df, "GLD": gld_df}, cfg=split_cfg)
-    st3, w3, _ = split_s.current_regime_and_weights(dates[-1], split_cfg)
-    assert st3 == "calm_bull|calm_bull|defensive"
-    assert w3 == pytest.approx({"UPRO": 1.0 / 3.0, "UGL": 1.0 / 3.0, "SHY": 1.0 / 3.0})
+    # Full calm bull (post-GLD): 50% TQQQ + 25% UPRO + 25% UGL
+    ult.set_reference_data({"QQQ": qqq_up, "SPY": spy_up, "GLD": gld_up}, cfg=cfg)
+    st_bull, w_bull, _ = ult.current_regime_and_weights(dates[-1], cfg)
+    assert st_bull == "calm_bull|calm_bull|calm_bull|calm_bull"
+    assert w_bull == pytest.approx({"TQQQ": 0.50, "UPRO": 0.25, "UGL": 0.25})
 
-    # 2. Top-2 non-Nasdaq and Global rotators
-    non_nq = XassetLevTop2RelVolStrategy()
-    glob = XassetGlobalTop2RelVolStrategy()
-    ncfg = non_nq.prepare_config("daily")
-    gcfg = glob.prepare_config("daily")
-    assert non_nq.max_positions(ncfg) == 2
-    assert non_nq.max_positions_per_sector(ncfg) == 1
-    assert non_nq.cash_sweep_ticker(ncfg) == "SHY"
-    u_non, smap_non = non_nq.custom_universe(ncfg)
-    assert "QQQ" not in u_non and "TQQQ" not in u_non
-    assert smap_non["SPY"] == smap_non["UPRO"]
-    assert smap_non["GLD"] == smap_non["UGL"]
-    assert smap_non["TLT"] == smap_non["TMF"]
+    # All-bear death cross: 25% QQQ stay + 12.5% GLD + 62.5% SHY
+    ult.set_reference_data({"QQQ": qqq_dn, "SPY": spy_dn, "GLD": gld_dn}, cfg=cfg)
+    st_bear, w_bear, _ = ult.current_regime_and_weights(dates[-1], cfg)
+    assert st_bear == "defensive|defensive|defensive|defensive"
+    assert w_bear == pytest.approx({"QQQ": 0.25, "GLD": 0.125, "SHY": 0.625})
 
-    u_glob, smap_glob = glob.custom_universe(gcfg)
-    assert "QQQ" in u_glob and "TQQQ" in u_glob
-    assert smap_glob["QQQ"] == smap_glob["TQQQ"]
-
-    # Verify exact 12-1 momentum calculation
-    assert _compute_mom_12_1(up_closes) == pytest.approx(up_closes[-22] / up_closes[-253] - 1.0, rel=1e-9)
-
-    non_nq.set_reference_data({"SPY": spy_df, "GLD": gld_df, "TLT": tlt_df}, cfg=ncfg)
-    upro_df = _mk(up_closes, "UPRO")
-    pre_upro = non_nq.precompute_history(upro_df, dates[-1], ncfg)
-    cand_upro = non_nq.evaluate_precomputed_entry(pre_upro, len(dates) - 1, ncfg)
-    assert cand_upro is not None
-    assert cand_upro["ticker"] == "UPRO"
-    assert cand_upro["target_weight"] == pytest.approx(0.5)
-    # 1x SPY must NOT emit entry while SPY is in calm_bull (UPRO is active)
-    pre_spy = non_nq.precompute_history(spy_df, dates[-1], ncfg)
-    assert non_nq.evaluate_precomputed_entry(pre_spy, len(dates) - 1, ncfg) is None
-    # Hold UPRO while calm_bull; exit TMF on TLT death cross
-    assert non_nq.manage_position({"ticker": "UPRO"}, upro_df, dates[-1], ncfg) is None
-    assert non_nq.manage_position({"ticker": "TMF"}, tlt_df, dates[-1], ncfg) == {
-        "exit": True,
-        "exit_reason": "TLT_DEATH_CROSS",
-    }
+    # Ensure Xasset3xSplitRelVolStrategy partial-sleeve scaling stays intact
+    split_s = Xasset3xSplitRelVolStrategy()
+    split_cfg = split_s.prepare_config("daily")
+    split_s.set_reference_data({"SPY": spy_up}, cfg=split_cfg)
+    _, w_xa, _ = split_s.current_regime_and_weights(dates[-1], split_cfg)
+    assert w_xa == pytest.approx({"UPRO": 1.0})
 
 
 def test_synthetic_leveraged_etf_backfill_and_splice():

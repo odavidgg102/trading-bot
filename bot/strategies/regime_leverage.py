@@ -1188,3 +1188,70 @@ class Xasset3xSplitRelVolStrategy(_SplitRegimeLeverageBase):
             signal_ticker="TLT",
         ),
     )
+
+
+class UltimateRelVolStrategy(_SplitRegimeLeverageBase):
+    """Unified 4-sleeve single-account strategy: 50% QQQ (split-hedged) + 25% SPY + 25% GLD."""
+
+    name = "ultimate_relvol"
+    description = (
+        "Single unified low-turnover strategy combining 4 equal 25% sleeves across the 3 proven "
+        "compounding pillars (zero TLT drag, zero IWM/EEM chop, zero drift-rebalance tax): "
+        "25% QQQ SMA50/200 stay-in-equity (TQQQ/QQQ), 25% QQQ EMA50/200 hedged (TQQQ/QQQ/GLD+SHY), "
+        "25% SPY EMA50/200 (UPRO/SPY/SHY), and 25% GLD EMA50/200 (UGL/GLD/SHY). All sleeves share "
+        "scale-free vol20/vol252 <= 1.0 (±0.30, down-vol exit). Pre-inception active-sleeve scaling "
+        "activates GLD (~2005) automatically."
+    )
+    _default_signal_ticker = "QQQ"
+    _default_bull = "TQQQ"
+    _default_mid = "QQQ"
+    _default_defensive = (("QQQ", 0.25), ("GLD", 0.125), ("SHY", 0.625))
+    _default_ma_type = "ema"
+    _default_rel_vol_window = 252
+    _default_vol_cap = 1.0
+    _default_vol_hyst = 0.30
+    _default_require_neg_ret_for_vol_exit = True
+    _allow_partial_sleeves = True
+    _sleeves = (
+        _SplitSleeveSpec(
+            weight=0.25,
+            ma_type="sma",
+            use_trend_filter=True,
+            defensive_weights=(("QQQ", 1.0),),
+            require_neg_ret_for_vol_exit=True,
+            bull_ticker="TQQQ",
+            mid_ticker="QQQ",
+            signal_ticker="QQQ",
+        ),
+        _SplitSleeveSpec(
+            weight=0.25,
+            ma_type="ema",
+            use_trend_filter=True,
+            defensive_weights=(("GLD", 0.5), ("SHY", 0.5)),
+            require_neg_ret_for_vol_exit=True,
+            bull_ticker="TQQQ",
+            mid_ticker="QQQ",
+            signal_ticker="QQQ",
+        ),
+        _SplitSleeveSpec(
+            weight=0.25,
+            ma_type="ema",
+            use_trend_filter=True,
+            defensive_weights=(("SHY", 1.0),),
+            require_neg_ret_for_vol_exit=True,
+            bull_ticker="UPRO",
+            mid_ticker="SPY",
+            signal_ticker="SPY",
+        ),
+        _SplitSleeveSpec(
+            weight=0.25,
+            ma_type="ema",
+            use_trend_filter=True,
+            defensive_weights=(("SHY", 1.0),),
+            require_neg_ret_for_vol_exit=True,
+            bull_ticker="UGL",
+            mid_ticker="GLD",
+            signal_ticker="GLD",
+        ),
+    )
+

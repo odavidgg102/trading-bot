@@ -1,21 +1,14 @@
 """
 Strategy Registry (Per-Timeframe, Separate Accounts)
 ====================================================
-Registers the seven daily strategies, each running inside its own isolated
+Registers the single unified daily strategy running inside its own isolated
 $100,000 Daily (1D) account (`data/accounts/<account_id>/portfolio_state.json`):
 
-Nasdaq-100 (`QQQ -> TQQQ`):
-- `tqqq_qqq_split_hedged_relvol` (default) — 50/50 split of `tqqq_qqq_stay_relvol` + `tqqq_qqq_ema_relvol`.
-- `tqqq_qqq_stay_relvol` — Scale-free `QQQ SMA50/200 Golden Cross + vol20/vol252 <= 1.0 (±0.30)`:
-  `TQQQ` (3x) calm / `QQQ` (1x) elevated & death cross (no GLD/SHY exit).
-- `tqqq_qqq_ema_relvol` — Scale-free `QQQ EMA50/200 Golden Cross + vol20/vol252 <= 1.0 (±0.30)`:
-  `TQQQ` (3x) calm / `QQQ` (1x) elevated / `50% GLD + 50% SHY` death cross.
-- `tqqq_qqq_split_growth_relvol` — 50/50 split of `tqqq_qqq_stay_relvol` + pure relative-vol (no MA filter).
-
-Leveraged Cross-Asset Trend Rotation (2x/3x ETFs, low-turnover):
-- `xasset_3x_split_relvol` — Equal-weight 3-pillar split (`SPY->UPRO`, `GLD->UGL`, `TLT->TMF`), `SHY` death cross.
-- `xasset_lev_top2_relvol` — Top-2 non-Nasdaq macro rotator (`SPY/IWM/GLD/TLT/EEM` 3x/2x calm, 1x high-vol, `SHY` sweep).
-- `xasset_global_top2_relvol` — Top-2 global macro rotator adding `QQQ->TQQQ` (`QQQ/SPY/IWM/GLD/TLT/EEM`).
+- `ultimate_relvol` (default) — 4 equal `25%` sleeves inside one account (zero drift-rebalance tax):
+  - `25%`: `QQQ` `SMA50/200` stay-in-equity (`TQQQ` 3x calm / `QQQ` 1x elevated & death cross)
+  - `25%`: `QQQ` `EMA50/200` hedged (`TQQQ` 3x calm / `QQQ` 1x elevated / `50% GLD + 50% SHY` death cross)
+  - `25%`: `SPY` `EMA50/200` (`UPRO` 3x calm / `SPY` 1x elevated / `SHY` death cross)
+  - `25%`: `GLD` `EMA50/200` (`UGL` 2x calm / `GLD` 1x elevated / `SHY` death cross)
 """
 
 from __future__ import annotations
@@ -23,29 +16,13 @@ from __future__ import annotations
 import os
 
 from strategies.base import VALID_TIMEFRAMES, BaseStrategy, BaseStrategyConfig
-from strategies.regime_leverage import (
-    TqqqQqqEmaRelVolStrategy,
-    TqqqQqqSplitGrowthRelVolStrategy,
-    TqqqQqqSplitHedgedRelVolStrategy,
-    TqqqQqqStayRelVolStrategy,
-    Xasset3xSplitRelVolStrategy,
-)
-from strategies.xasset_trend import (
-    XassetGlobalTop2RelVolStrategy,
-    XassetLevTop2RelVolStrategy,
-)
+from strategies.regime_leverage import UltimateRelVolStrategy
 
 STRATEGIES: dict[str, type[BaseStrategy]] = {
-    TqqqQqqEmaRelVolStrategy.name: TqqqQqqEmaRelVolStrategy,
-    TqqqQqqSplitGrowthRelVolStrategy.name: TqqqQqqSplitGrowthRelVolStrategy,
-    TqqqQqqSplitHedgedRelVolStrategy.name: TqqqQqqSplitHedgedRelVolStrategy,
-    TqqqQqqStayRelVolStrategy.name: TqqqQqqStayRelVolStrategy,
-    Xasset3xSplitRelVolStrategy.name: Xasset3xSplitRelVolStrategy,
-    XassetGlobalTop2RelVolStrategy.name: XassetGlobalTop2RelVolStrategy,
-    XassetLevTop2RelVolStrategy.name: XassetLevTop2RelVolStrategy,
+    UltimateRelVolStrategy.name: UltimateRelVolStrategy,
 }
 
-DEFAULT_STRATEGY: str | None = TqqqQqqSplitHedgedRelVolStrategy.name
+DEFAULT_STRATEGY: str | None = UltimateRelVolStrategy.name
 
 
 def register_strategy(strategy_cls: type[BaseStrategy], name: str | None = None) -> None:
