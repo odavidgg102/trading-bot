@@ -4,20 +4,19 @@ This folder (`bot/`), together with `.github/workflows/` and `data/`, is complet
 
 ## Active Strategies
 
-Seven Daily (`1D`) strategies each run in their own isolated `$100,000` account (`data/accounts/<account_id>/portfolio_state.json`):
+Six Daily (`1D`) strategies each run in their own isolated `$100,000` account (`data/accounts/<account_id>/portfolio_state.json`):
 
 ### Nasdaq-100 (`QQQ -> TQQQ`)
 - **`tqqq_qqq_split_hedged_relvol` (default, 50/50 split: all-weather)** — Blends 50% `tqqq_qqq_stay_relvol` + 50% `tqqq_qqq_ema_relvol` inside one account (`trim_pct`/`add_pct` only on sleeve regime flips, zero drift-rebalance tax). #1 after-tax on `1999–2026` (`$5.95M`, `74.7%` MDD, `0.58` SR, `0.21` Cal).
 - **`tqqq_qqq_stay_relvol` (scale-free 3x SMA, stay-in-equity)** — `QQQ SMA50/200 GC + vol20/vol252 <= 1.0 (±0.30)`: `TQQQ` (3x) in calm bull, `QQQ` (1x) in high-vol bull and death cross. (`$5.74M` AT `1999–2026`, `85.5%` MDD, `0.56` SR).
-- **`tqqq_qqq_ema_relvol` (scale-free 3x EMA, `GLD/SHY` bear hedge)** — `QQQ EMA50/200 GC + vol20/vol252 <= 1.0 (±0.30)`: `TQQQ` (3x) / `QQQ` (1x) / `50% GLD + 50% SHY` in death cross. Lowest Nasdaq-only full-cycle MDD (`$5.10M` AT, `73.2%` MDD, `0.57` SR, `0.21` Cal).
+- **`tqqq_qqq_ema_relvol` (scale-free 3x EMA, `GLD/SHY` bear hedge)** — `QQQ EMA50/200 GC + vol20/vol252 <= 1.0 (±0.30)`: `TQQQ` (3x) / `QQQ` (1x) / `50% GLD + 50% SHY` in death cross. Lowest full-cycle MDD (`$5.10M` AT, `73.2%` MDD, `0.57` SR, `0.21` Cal).
 - **`tqqq_qqq_split_growth_relvol` (50/50 split: growth + survival)** — Blends 50% `tqqq_qqq_stay_relvol` + 50% pure relative-vol (no MA filter) inside one account (`trim_pct`/`add_pct` only on sleeve regime flips, zero drift-rebalance tax). (`$3.19M` AT `1999–2026`, `$50.74M` `2003–2026`, `$9.68M` `2011–2026`).
 
-### Multi-Asset & Cross-Sector (zero `QQQ`/`TQQQ` exposure)
-- **`macro_aaa_invvol` (8-asset Adaptive Asset Allocation, monthly)** — Ranks `SPY`, `EFA`, `EEM`, `TLT`, `IEF`, `GLD`, `DBC`, `VNQ` by `126d` risk-adjusted return (`ret_126 / vol_60`), keeps top 3 passing `close > SMA200`, weights inversely to `60d` vol (failing slots -> `SHY`).
-- **`global_allweather_trend` (3-sleeve structural trend, monthly)** — Forces cross-asset diversification: `1/3` best global equity (`SPY`, `EFA`, `EEM`, `IWM`), `1/3` best real asset (`GLD`, `DBC`, `VNQ`), `1/3` best Treasury (`TLT`, `IEF`), each gated by `close > SMA200` (failing sleeves -> `SHY`).
-- **`sector_rot_mom_ema` (9-sector SPDR rotation, real ETFs since Dec 1998)** — Ranks `XLK`, `XLE`, `XLF`, `XLV`, `XLI`, `XLP`, `XLU`, `XLY`, `XLB` by `126d` risk-adjusted return, holds top 2 passing `EMA50 >= EMA200` (`50%` each), rotating failing slots to `50% GLD + 50% SHY` (normalizes to available defensive ETF pre-2004).
+### Concentrated S&P 500 Stock Momentum (point-in-time, all sectors, low-turnover)
+- **`sp500_top5_mom_ema`** — Top-5 S&P 500 stocks (`20%` each, max `2`/sector) by raw Jegadeesh-Titman `12-1` momentum (`EMA50 >= EMA200`, `Close > SMA200`, `ret_12_1 > 0`). Held tax-deferred until `EMA50 < EMA200` (zero forced rebalancing, `SHY` cash sweep).
+- **`sp500_top5_smooth_mom_ema`** — Same concentrated tax-deferred engine ranked by risk-adjusted `12-1` momentum (`ret_12_1 / vol_126`).
 
-*Pruned strategies*: `tqqq_qqq_no_ma_stay_relvol` (`$826K` AT, `99.4%` MDD, lost to `QQQ` `$1.03M` on `1999–2026`), `tqqq_qqq_no_ma_dir_stay_relvol` (`$1.44M` AT, `98.9%` MDD, failed OOS on `SPY 3x`), and `tqqq_qqq_ema_stay_relvol` (`$3.73M` AT, `90.3%` MDD, dominated by `tqqq_qqq_stay_relvol` on both `1999–2026` and `2003–2026`) were removed. Previously pruned: `tqqq_qqq_px_ema200_stay_relvol`, `tqqq_qqq_relvol`, `qld_qqq_relvol`, `qld_qqq_shy`, `qld_qqq_gld_shy`, `qld_qqq_5050`, and `tqqq_qqq_gld_shy`.
+*Pruned strategies*: `macro_aaa_invvol` (`$388K` AT, `4.97%` CAGR, 330 tr / `$58K` tax), `global_allweather_trend` (`$267K` AT, `3.57%`), and `sector_rot_mom_ema` (`$324K` AT, `4.29%`, `0.36` SR) all trailed `SPY` (`$483K` AT, `5.79%`) on raw return after monthly tax drag; `tqqq_qqq_no_ma_stay_relvol`, `tqqq_qqq_no_ma_dir_stay_relvol`, and `tqqq_qqq_ema_stay_relvol` were removed earlier. Previously pruned: `tqqq_qqq_px_ema200_stay_relvol`, `tqqq_qqq_relvol`, `qld_qqq_relvol`, `qld_qqq_shy`, `qld_qqq_gld_shy`, `qld_qqq_5050`, and `tqqq_qqq_gld_shy`.
 
 ### Shared Causal Signal Rules (`QQQ` closes `<= session_date`)
 - **`MA50 < MA200`** (Death Cross; `SMA` or `EMA` via `ma_type`) -> `defensive` (`QQQ` for `stay` variants; `50% GLD / 50% SHY` for bear-hedged variants)
@@ -37,8 +36,8 @@ Seven Daily (`1D`) strategies each run in their own isolated `$100,000` account 
 
 ## Directory Layout
 - `strategies/base.py` — `BaseStrategy` & `BaseStrategyConfig` contract.
-- `strategies/regime_leverage.py` — `_RegimeLeverageBase`, `_SplitRegimeLeverageBase`, and the 4 active Nasdaq-100 strategies.
-- `strategies/multi_asset.py` — `_MultiAssetMonthlyBase`, `MacroAaaInvVolStrategy`, `GlobalAllWeatherTrendStrategy`, and `SectorRotMomEmaStrategy`.
+- `strategies/regime_leverage.py` — `_RegimeLeverageBase`, `_SplitRegimeLeverageBase`, `TqqqQqqSplitHedgedRelVolStrategy`, `TqqqQqqStayRelVolStrategy`, `TqqqQqqEmaRelVolStrategy`, `TqqqQqqSplitGrowthRelVolStrategy`.
+- `strategies/sp500_momentum.py` — `_Sp500MomentumBase`, `Sp500Top5MomEmaStrategy`, `Sp500Top5SmoothMomEmaStrategy`.
 - `strategies/_common.py` — Shared causal vectorized indicators, split-alignment helpers, and ETF exclusion list.
 - `strategies/_sec_fundamentals.py` — Keyless, rate-limited, point-in-time SEC EDGAR XBRL utility module (retained for research utilities).
 - `strategies/__init__.py` — Strategy registry (`STRATEGIES`, `DEFAULT_STRATEGY = "tqqq_qqq_split_hedged_relvol"`).
@@ -58,7 +57,7 @@ pip install -r bot/requirements.txt
 Full historical OHLCV replay and stress testing run via GitHub Actions workflows (`.github/workflows/run_strategies.yml` and `.github/workflows/research_suite.yml`) or locally in the venv below. Open positions remain invested at `sim_end` (`close_positions_at_end=False`).
 
 ```bash
-# Run all 7 active strategies in separate $100,000 Daily accounts
+# Run all 6 active strategies in separate $100,000 Daily accounts
 python bot/portfolio_bot.py --all --sim-start 2014-01-01 --sim-end 2026-12-12 --dry-run
 
 # Single-strategy replay (e.g. default tqqq_qqq_split_hedged_relvol)

@@ -13,9 +13,8 @@ on:
           - tqqq_qqq_stay_relvol
           - tqqq_qqq_ema_relvol
           - tqqq_qqq_split_growth_relvol
-          - macro_aaa_invvol
-          - global_allweather_trend
-          - sector_rot_mom_ema
+          - sp500_top5_mom_ema
+          - sp500_top5_smooth_mom_ema
       sim_start:
         description: 'Simulation start date (YYYY-MM-DD)'
         required: true

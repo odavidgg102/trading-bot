@@ -471,9 +471,8 @@ def test_close_all_positions_at_test_period_end():
 
 def test_built_in_strategies_registry_and_single_timeframe_enforcement():
     expected = [
-        "global_allweather_trend",
-        "macro_aaa_invvol",
-        "sector_rot_mom_ema",
+        "sp500_top5_mom_ema",
+        "sp500_top5_smooth_mom_ema",
         "tqqq_qqq_ema_relvol",
         "tqqq_qqq_split_growth_relvol",
         "tqqq_qqq_split_hedged_relvol",
@@ -2765,120 +2764,83 @@ def test_split_regime_leverage_weights_and_transitions(monkeypatch):
     assert res_add["add_update_fields"]["target_weight"] == pytest.approx(1.0)
 
 
-def test_multi_asset_monthly_strategies():
-    from strategies.multi_asset import (
-        GlobalAllWeatherTrendStrategy,
-        MacroAaaInvVolStrategy,
-        SectorRotMomEmaStrategy,
-        _allocate_defensive,
-        _compute_asset_metrics,
-        _inverse_vol_weights,
+def test_sp500_momentum_strategies():
+    from strategies.sp500_momentum import (
+        Sp500Top5MomEmaStrategy,
+        Sp500Top5SmoothMomEmaStrategy,
+        _compute_stock_indicators,
+        _score_from_metrics,
     )
 
-    # 1. Verify defensive pre-launch normalization (2002-2004: no GLD yet -> 100% SHY; 1999-2002: cash)
-    w_no_gld: dict[str, float] = {}
-    _allocate_defensive(w_no_gld, 0.5, (("GLD", 0.5), ("SHY", 0.5)), {"SHY", "SPY"})
-    assert w_no_gld == pytest.approx({"SHY": 0.5})
-    w_none: dict[str, float] = {}
-    _allocate_defensive(w_none, 0.5, (("GLD", 0.5), ("SHY", 0.5)), {"SPY"})
-    assert w_none == {}
+    raw_s = Sp500Top5MomEmaStrategy()
+    smooth_s = Sp500Top5SmoothMomEmaStrategy()
+    rcfg = raw_s.prepare_config("daily")
+    scfg = smooth_s.prepare_config("daily")
 
-    # 2. Verify inverse-vol weighting favors lower-volatility asset
-    iv = _inverse_vol_weights(
-        [("TLT", {"vol_ann": 0.10}), ("EEM", {"vol_ann": 0.30})],
-        budget=1.0,
-    )
-    assert iv["TLT"] == pytest.approx(0.75)
-    assert iv["EEM"] == pytest.approx(0.25)
+    assert raw_s.universe_scope == "sp500"
+    assert smooth_s.universe_scope == "sp500"
+    assert raw_s.max_positions(rcfg) == 5
+    assert raw_s.max_positions_per_sector(rcfg) == 2
+    assert raw_s.entry_notional_pct({}, rcfg) == pytest.approx(0.20)
+    assert raw_s.cash_sweep_ticker(rcfg) == "SHY"
+    assert rcfg.rank_mode == "raw"
+    assert scfg.rank_mode == "smooth"
 
-    # 3. Verify strictly causal month-end snapshot: mid-month crash does NOT flip current month targets
-    dates = pd.date_range("2022-01-03", periods=330, freq="B")
-    def _make_df(closes):
-        return pd.DataFrame({"Date": dates, "Close": closes, "Volume": [1_000_000.0] * len(dates)})
+    # Non-positive 12-1 return rejected
+    assert _score_from_metrics(-0.05, 0.25, "raw") is None
+    assert _score_from_metrics(0.0, 0.25, "smooth") is None
+    # Smooth mode favors lower-vol stock with same raw return
+    assert _score_from_metrics(0.50, 0.20, "smooth") > _score_from_metrics(0.50, 0.40, "smooth")
 
-    # Build strong uptrends for DBC, GLD, TLT through end of Feb 2023, then crash DBC in March 2023
-    up_fast = [100.0 * (1.002 ** i) for i in range(len(dates))]
-    up_mid = [100.0 * (1.0012 ** i) for i in range(len(dates))]
-    up_slow = [100.0 * (1.0006 ** i) for i in range(len(dates))]
-    down_arr = [100.0 * (0.998 ** i) for i in range(len(dates))]
-    mar_mask = (dates.year == 2023) & (dates.month == 3)
-    first_mar = dates[mar_mask][0]
-    last_mar = dates[mar_mask][-1]
-    dbc_c = [c * 0.5 if (d >= first_mar) else c for d, c in zip(dates, up_fast)]
+    # Build 320-bar uptrend then verify entry triggers and ETFs are rejected
+    dates = pd.date_range("2022-01-03", periods=320, freq="B")
+    up_closes = np.array([50.0 * (1.002 ** i) for i in range(320)], dtype=float)
+    vols = np.full(320, 2_000_000.0, dtype=float)
+    df_up = pd.DataFrame({
+        "Date": dates,
+        "Open": up_closes,
+        "High": up_closes * 1.01,
+        "Low": up_closes * 0.99,
+        "Close": up_closes,
+        "Volume": vols,
+    })
+    df_up.attrs["ticker"] = "NVDA"
+    pre = raw_s.precompute_history(df_up, dates[-1], rcfg)
+    assert pre is not None
+    cand = raw_s.evaluate_precomputed_entry(pre, 319, rcfg, sector="Technology")
+    assert cand is not None
+    assert cand["ticker"] == "NVDA"
+    assert cand["ret_12_1_pct"] > 0.0
+    # Hold while EMA50 >= EMA200
+    assert raw_s.manage_position({"ticker": "NVDA"}, df_up, dates[-1], rcfg, precomputed=pre) is None
 
-    aaa = MacroAaaInvVolStrategy()
-    acfg = aaa.prepare_config("daily")
-    assert aaa.custom_universe(acfg)[0] == ["SPY", "EFA", "EEM", "TLT", "IEF", "GLD", "DBC", "VNQ", "SHY"]
-    assert aaa.extra_reference_tickers(acfg) == ["SPY", "EFA", "EEM", "TLT", "IEF", "GLD", "DBC", "VNQ", "SHY"]
-    aaa.set_reference_data({
-        "SPY": _make_df(down_arr),
-        "EFA": _make_df(down_arr),
-        "EEM": _make_df(down_arr),
-        "TLT": _make_df(up_slow),
-        "IEF": _make_df(down_arr),
-        "GLD": _make_df(up_mid),
-        "DBC": _make_df(dbc_c),
-        "VNQ": _make_df(down_arr),
-        "SHY": _make_df([100.0] * len(dates)),
-    }, cfg=acfg)
-    st_m1, w_m1, _ = aaa.current_targets(first_mar, acfg)
-    st_m2, w_m2, _ = aaa.current_targets(last_mar, acfg)
-    # Exact same frozen month-end targets throughout March (zero lookahead / zero mid-month churn)
-    assert st_m1 == st_m2
-    assert w_m1 == pytest.approx(w_m2)
-    assert set(w_m1.keys()) == {"DBC", "GLD", "TLT"}
-    assert sum(w_m1.values()) == pytest.approx(1.0)
-    # Unchanged target_weight ignores ordinary drift
-    assert aaa.manage_position(
-        {"ticker": "DBC", "shares": 500, "current_price": 100.0, "target_weight": round(w_m1["DBC"], 4)},
-        pd.DataFrame(),
-        last_mar,
-        acfg,
-        portfolio_equity=100_000.0,
-    ) is None
+    # ETF must be rejected even with strong uptrend
+    df_etf = df_up.copy()
+    df_etf.attrs["ticker"] = "QQQ"
+    assert raw_s.precompute_history(df_etf, dates[-1], rcfg) is None
 
-    # 4. Global all-weather guarantees 1/3 per sleeve (failing equity sleeve -> SHY)
-    gaw = GlobalAllWeatherTrendStrategy()
-    gcfg = gaw.prepare_config("daily")
-    gaw.set_reference_data({
-        "SPY": _make_df(down_arr),
-        "EFA": _make_df(down_arr),
-        "EEM": _make_df(down_arr),
-        "IWM": _make_df(down_arr),
-        "GLD": _make_df(up_mid),
-        "DBC": _make_df(up_slow),
-        "VNQ": _make_df(down_arr),
-        "TLT": _make_df(up_slow),
-        "IEF": _make_df(down_arr),
-        "SHY": _make_df([100.0] * len(dates)),
-    }, cfg=gcfg)
-    g_st, g_w, _ = gaw.current_targets(first_mar, gcfg)
-    assert g_st == "EQ:SHY|REAL:GLD|RATE:TLT"
-    assert g_w == pytest.approx({"SHY": 1.0 / 3.0, "GLD": 1.0 / 3.0, "TLT": 1.0 / 3.0})
-
-    # 5. 9-sector SPDR rotation uses EMA50/200 and rotates failing slots to GLD/SHY
-    sec = SectorRotMomEmaStrategy()
-    scfg = sec.prepare_config("daily")
-    assert set(sec.custom_universe(scfg)[0]) == {
-        "XLK", "XLE", "XLF", "XLV", "XLI", "XLP", "XLU", "XLY", "XLB", "GLD", "SHY",
+    # Death cross triggers pure EMA_DEATH_CROSS exit
+    dn_closes = np.concatenate([up_closes[:220], up_closes[219] * (0.992 ** np.arange(1, 161))])
+    dn_dates = pd.date_range("2022-01-03", periods=len(dn_closes), freq="B")
+    df_dn = pd.DataFrame({
+        "Date": dn_dates,
+        "Open": dn_closes,
+        "High": dn_closes * 1.01,
+        "Low": dn_closes * 0.99,
+        "Close": dn_closes,
+        "Volume": np.full(len(dn_closes), 2_000_000.0, dtype=float),
+    })
+    df_dn.attrs["ticker"] = "ACME"
+    pre_dn = raw_s.precompute_history(df_dn, dn_dates[-1], rcfg)
+    assert pre_dn is not None
+    assert raw_s.manage_position({"ticker": "ACME"}, df_dn, dn_dates[-1], rcfg, precomputed=pre_dn) == {
+        "exit": True,
+        "exit_reason": "EMA_DEATH_CROSS",
     }
-    sec.set_reference_data({
-        "XLK": _make_df(down_arr),
-        "XLE": _make_df(up_fast),
-        "XLF": _make_df(down_arr),
-        "XLV": _make_df(down_arr),
-        "XLI": _make_df(down_arr),
-        "XLP": _make_df(down_arr),
-        "XLU": _make_df(down_arr),
-        "XLY": _make_df(down_arr),
-        "XLB": _make_df(down_arr),
-        "GLD": _make_df([100.0] * len(dates)),
-        "SHY": _make_df([100.0] * len(dates)),
-    }, cfg=scfg)
-    s_st, s_w, _ = sec.current_targets(first_mar, scfg)
-    assert s_st == "SEC:XLE,DEF"
-    assert s_w == pytest.approx({"XLE": 0.5, "GLD": 0.25, "SHY": 0.25})
-    assert _compute_asset_metrics(np.array(up_fast), trend_mode="ema50_200")["trend_ok"] == 1.0
+    # Verify exact 12-1 skip-month definition: ret_12_1[t] == close[t-21]/close[t-252] - 1
+    inds = _compute_stock_indicators(up_closes, vols)
+    expected_12_1 = up_closes[319 - 21] / up_closes[319 - 252] - 1.0
+    assert inds["ret_12_1"][319] == pytest.approx(expected_12_1, rel=1e-9)
 
 
 def test_synthetic_leveraged_etf_backfill_and_splice():
