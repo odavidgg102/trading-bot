@@ -1,22 +1,24 @@
 """
 Strategy Registry (Per-Timeframe, Separate Accounts)
 ====================================================
-Registers the seven empirically validated, scale-free `TQQQ` strategies, each
-running inside its own isolated $100,000 Daily (1D) account
-(`data/accounts/<account_id>/portfolio_state.json`):
+Registers the seven daily strategies, each running inside its own isolated
+$100,000 Daily (1D) account (`data/accounts/<account_id>/portfolio_state.json`):
 
-- `tqqq_qqq_no_ma_stay_relvol` (default) — Scale-free `QQQ vol20/vol252 <= 1.0 (±0.30)` (no MA trend filter):
-  `TQQQ` (3x) calm / `QQQ` (1x) elevated downside vol.
-- `tqqq_qqq_no_ma_dir_stay_relvol` — Scale-free `QQQ vol20/vol252 <= 1.0 (±0.30)` (no MA trend filter,
-  symmetric directional guard): `TQQQ` (3x) calm with positive 20d return / `QQQ` (1x) otherwise.
-- `tqqq_qqq_ema_stay_relvol` — Scale-free `QQQ EMA50/200 Golden Cross + vol20/vol252 <= 1.0 (±0.30)`:
-  `TQQQ` (3x) calm / `QQQ` (1x) elevated & death cross (no GLD/SHY exit).
+Nasdaq-100 (`QQQ -> TQQQ`):
+- `tqqq_qqq_split_hedged_relvol` (default) — 50/50 split of `tqqq_qqq_stay_relvol` + `tqqq_qqq_ema_relvol`.
 - `tqqq_qqq_stay_relvol` — Scale-free `QQQ SMA50/200 Golden Cross + vol20/vol252 <= 1.0 (±0.30)`:
   `TQQQ` (3x) calm / `QQQ` (1x) elevated & death cross (no GLD/SHY exit).
 - `tqqq_qqq_ema_relvol` — Scale-free `QQQ EMA50/200 Golden Cross + vol20/vol252 <= 1.0 (±0.30)`:
   `TQQQ` (3x) calm / `QQQ` (1x) elevated / `50% GLD + 50% SHY` death cross.
-- `tqqq_qqq_split_hedged_relvol` — 50/50 split of `tqqq_qqq_stay_relvol` + `tqqq_qqq_ema_relvol`.
-- `tqqq_qqq_split_growth_relvol` — 50/50 split of `tqqq_qqq_stay_relvol` + `tqqq_qqq_no_ma_stay_relvol`.
+- `tqqq_qqq_split_growth_relvol` — 50/50 split of `tqqq_qqq_stay_relvol` + pure relative-vol (no MA filter).
+
+Multi-Asset & Cross-Sector (zero `QQQ`/`TQQQ` exposure):
+- `macro_aaa_invvol` — 8-asset Adaptive Asset Allocation (`SPY`, `EFA`, `EEM`, `TLT`, `IEF`, `GLD`, `DBC`, `VNQ` + `SHY`),
+  top-3 trend-filtered (`close > SMA200`), inverse-`vol60` weighted, monthly rebalance.
+- `global_allweather_trend` — 3-sleeve structural trend (`1/3` Global Equity, `1/3` Real Assets, `1/3` Treasuries),
+  each gated by `close > SMA200` with failing sleeves rotating to `SHY`, monthly rebalance.
+- `sector_rot_mom_ema` — 9-sector SPDR rotation (`XLK`..`XLB`, real ETFs since Dec 1998), top-2 passing
+  `EMA50 >= EMA200`, failing slots rotating to `50% GLD + 50% SHY`, monthly rebalance.
 """
 
 from __future__ import annotations
@@ -24,27 +26,29 @@ from __future__ import annotations
 import os
 
 from strategies.base import VALID_TIMEFRAMES, BaseStrategy, BaseStrategyConfig
+from strategies.multi_asset import (
+    GlobalAllWeatherTrendStrategy,
+    MacroAaaInvVolStrategy,
+    SectorRotMomEmaStrategy,
+)
 from strategies.regime_leverage import (
     TqqqQqqEmaRelVolStrategy,
-    TqqqQqqEmaStayRelVolStrategy,
-    TqqqQqqNoMaDirStayRelVolStrategy,
-    TqqqQqqNoMaStayRelVolStrategy,
     TqqqQqqSplitGrowthRelVolStrategy,
     TqqqQqqSplitHedgedRelVolStrategy,
     TqqqQqqStayRelVolStrategy,
 )
 
 STRATEGIES: dict[str, type[BaseStrategy]] = {
+    GlobalAllWeatherTrendStrategy.name: GlobalAllWeatherTrendStrategy,
+    MacroAaaInvVolStrategy.name: MacroAaaInvVolStrategy,
+    SectorRotMomEmaStrategy.name: SectorRotMomEmaStrategy,
     TqqqQqqEmaRelVolStrategy.name: TqqqQqqEmaRelVolStrategy,
-    TqqqQqqEmaStayRelVolStrategy.name: TqqqQqqEmaStayRelVolStrategy,
-    TqqqQqqNoMaDirStayRelVolStrategy.name: TqqqQqqNoMaDirStayRelVolStrategy,
-    TqqqQqqNoMaStayRelVolStrategy.name: TqqqQqqNoMaStayRelVolStrategy,
     TqqqQqqSplitGrowthRelVolStrategy.name: TqqqQqqSplitGrowthRelVolStrategy,
     TqqqQqqSplitHedgedRelVolStrategy.name: TqqqQqqSplitHedgedRelVolStrategy,
     TqqqQqqStayRelVolStrategy.name: TqqqQqqStayRelVolStrategy,
 }
 
-DEFAULT_STRATEGY: str | None = TqqqQqqNoMaStayRelVolStrategy.name
+DEFAULT_STRATEGY: str | None = TqqqQqqSplitHedgedRelVolStrategy.name
 
 
 def register_strategy(strategy_cls: type[BaseStrategy], name: str | None = None) -> None:

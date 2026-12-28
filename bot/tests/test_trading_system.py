@@ -471,21 +471,21 @@ def test_close_all_positions_at_test_period_end():
 
 def test_built_in_strategies_registry_and_single_timeframe_enforcement():
     expected = [
+        "global_allweather_trend",
+        "macro_aaa_invvol",
+        "sector_rot_mom_ema",
         "tqqq_qqq_ema_relvol",
-        "tqqq_qqq_ema_stay_relvol",
-        "tqqq_qqq_no_ma_dir_stay_relvol",
-        "tqqq_qqq_no_ma_stay_relvol",
         "tqqq_qqq_split_growth_relvol",
         "tqqq_qqq_split_hedged_relvol",
         "tqqq_qqq_stay_relvol",
     ]
-    assert DEFAULT_STRATEGY == "tqqq_qqq_no_ma_stay_relvol"
+    assert DEFAULT_STRATEGY == "tqqq_qqq_split_hedged_relvol"
     assert list_strategies() == expected
     assert [s.name for s in get_all_strategies("daily")] == expected
     assert get_all_strategies("weekly") == []
 
     strat = get_strategy()
-    assert strat.name == "tqqq_qqq_no_ma_stay_relvol"
+    assert strat.name == "tqqq_qqq_split_hedged_relvol"
     assert strat.timeframe == "daily"
     with pytest.raises(ValueError, match="locked to timeframe 'daily'"):
         strat.prepare_config("weekly")
@@ -2067,17 +2067,11 @@ def _make_regime_closes() -> tuple[np.ndarray, int, int, int, int]:
 def test_regime_leverage_defaults_and_universe_contracts():
     from strategies.regime_leverage import (
         TqqqQqqEmaRelVolStrategy,
-        TqqqQqqEmaStayRelVolStrategy,
-        TqqqQqqNoMaDirStayRelVolStrategy,
-        TqqqQqqNoMaStayRelVolStrategy,
         TqqqQqqStayRelVolStrategy,
     )
     from telegram_report import format_report_text
 
     cases = [
-        (TqqqQqqNoMaStayRelVolStrategy(), "tqqq_qqq_no_ma_stay_relvol", 50, "sma", False, False, (("QQQ", 1.0),), 1, ["QQQ", "TQQQ"]),
-        (TqqqQqqNoMaDirStayRelVolStrategy(), "tqqq_qqq_no_ma_dir_stay_relvol", 50, "sma", False, True, (("QQQ", 1.0),), 1, ["QQQ", "TQQQ"]),
-        (TqqqQqqEmaStayRelVolStrategy(), "tqqq_qqq_ema_stay_relvol", 50, "ema", True, False, (("QQQ", 1.0),), 1, ["QQQ", "TQQQ"]),
         (TqqqQqqStayRelVolStrategy(), "tqqq_qqq_stay_relvol", 50, "sma", True, False, (("QQQ", 1.0),), 1, ["QQQ", "TQQQ"]),
         (TqqqQqqEmaRelVolStrategy(), "tqqq_qqq_ema_relvol", 50, "ema", True, False, (("GLD", 0.5), ("SHY", 0.5)), 2, ["QQQ", "TQQQ", "GLD", "SHY"]),
     ]
@@ -2131,7 +2125,7 @@ def test_regime_leverage_defaults_and_universe_contracts():
 
     # Report renders cleanly when initial_stop == 0.0 (pure regime exits)
     fake_state = {
-        "metadata": {"strategy": "tqqq_qqq_ema_stay_relvol", "account_id": "tqqq_qqq_ema_stay_relvol", "timeframe": "daily", "mode": "backtest", "max_positions": 1, "last_processed_date": "2026-12-11"},
+        "metadata": {"strategy": "tqqq_qqq_stay_relvol", "account_id": "tqqq_qqq_stay_relvol", "timeframe": "daily", "mode": "backtest", "max_positions": 1, "last_processed_date": "2026-12-11"},
         "summary": {
             "total_equity": 100_000.0, "cash": 0.0, "invested_value": 100_000.0,
             "total_profit_usd": 0.0, "total_return_pct": 0.0, "win_rate_pct": 0.0,
@@ -2159,7 +2153,7 @@ def test_regime_leverage_state_machine_hysteresis_and_causality(monkeypatch):
         STATE_CALM_BULL,
         STATE_DEFENSIVE,
         STATE_HIGH_VOL_BULL,
-        TqqqQqqEmaStayRelVolStrategy,
+        TqqqQqqStayRelVolStrategy,
         _compute_regime_state,
     )
 
@@ -2198,7 +2192,7 @@ def test_regime_leverage_state_machine_hysteresis_and_causality(monkeypatch):
     assert st_bear == STATE_DEFENSIVE
 
     # Parity between evaluate_entry, evaluate_precomputed_entry, and zero lookahead
-    strat = TqqqQqqEmaStayRelVolStrategy()
+    strat = TqqqQqqStayRelVolStrategy()
     monkeypatch.setenv("RL_REL_VOL_WINDOW", "0")
     monkeypatch.setenv("RL_MA_TYPE", "sma")
     monkeypatch.setenv("RL_VOL_CAP", "0.28")
@@ -2278,7 +2272,7 @@ def test_regime_leverage_manage_position_exit_reasons(monkeypatch):
 def test_compact_v2_portfolio_state_round_trip(tmp_path):
     from portfolio_bot import create_empty_portfolio_state, load_portfolio_state, save_portfolio_state
 
-    state = create_empty_portfolio_state("daily", strategy_name="tqqq_qqq_ema_stay_relvol", account_id="tqqq_qqq_ema_stay_relvol")
+    state = create_empty_portfolio_state("daily", strategy_name="tqqq_qqq_stay_relvol", account_id="tqqq_qqq_stay_relvol")
     state["equity_curve"] = [
         {
             "date": f"2025-01-{d:02d}",
@@ -2327,7 +2321,7 @@ def test_compact_v2_portfolio_state_round_trip(tmp_path):
     # Original in-memory state must not be mutated
     assert isinstance(state["equity_curve"], list)
 
-    loaded = load_portfolio_state(str(compact_path), "daily", strategy_name="tqqq_qqq_ema_stay_relvol")
+    loaded = load_portfolio_state(str(compact_path), "daily", strategy_name="tqqq_qqq_stay_relvol")
     assert isinstance(loaded["equity_curve"], list)
     assert len(loaded["equity_curve"]) == 20
     assert loaded["equity_curve"][0]["date"] == "2025-01-01"
@@ -2342,7 +2336,7 @@ def test_compact_v2_portfolio_state_round_trip(tmp_path):
     legacy_raw["equity_curve"]["r"] = [row[:11] for row in legacy_raw["equity_curve"]["r"]]
     legacy_path = tmp_path / "legacy_11col.json"
     legacy_path.write_text(json.dumps(legacy_raw), encoding="utf-8")
-    loaded_legacy = load_portfolio_state(str(legacy_path), "daily", strategy_name="tqqq_qqq_ema_stay_relvol")
+    loaded_legacy = load_portfolio_state(str(legacy_path), "daily", strategy_name="tqqq_qqq_stay_relvol")
     assert len(loaded_legacy["equity_curve"]) == 20
     assert "benchmark_qld_norm" not in loaded_legacy["equity_curve"][0]
 
@@ -2523,11 +2517,10 @@ def test_tqqq_qqq_ema_and_sma_relvol_strategies(monkeypatch):
 
 
 def test_tqqq_stay_relvol_holds_qqq_across_death_cross():
-    from strategies.regime_leverage import TqqqQqqEmaStayRelVolStrategy, TqqqQqqStayRelVolStrategy
+    from strategies.regime_leverage import TqqqQqqStayRelVolStrategy
 
     for cls, expected_name, expected_ma, expected_hyst in [
         (TqqqQqqStayRelVolStrategy, "tqqq_qqq_stay_relvol", "sma", 0.30),
-        (TqqqQqqEmaStayRelVolStrategy, "tqqq_qqq_ema_stay_relvol", "ema", 0.30),
     ]:
         strat = cls()
         cfg = strat.prepare_config("daily")
@@ -2563,7 +2556,7 @@ def test_directional_volatility_guard_skips_meltup_exits(monkeypatch):
     from strategies.regime_leverage import (
         STATE_CALM_BULL,
         STATE_HIGH_VOL_BULL,
-        TqqqQqqEmaStayRelVolStrategy,
+        TqqqQqqStayRelVolStrategy,
         _compute_regime_state,
     )
 
@@ -2601,18 +2594,18 @@ def test_directional_volatility_guard_skips_meltup_exits(monkeypatch):
     assert st_dn == STATE_HIGH_VOL_BULL
 
     # Env override toggles the guard cleanly
-    strat = TqqqQqqEmaStayRelVolStrategy()
+    strat = TqqqQqqStayRelVolStrategy()
     assert strat.prepare_config().require_neg_ret_for_vol_exit is True
     monkeypatch.setenv("RL_REQUIRE_NEG_RET", "0")
     assert strat.prepare_config().require_neg_ret_for_vol_exit is False
 
 
-def test_tqqq_no_ma_stay_relvol_ignores_death_cross(monkeypatch):
+def test_regime_engine_no_trend_filter_ignores_death_cross(monkeypatch):
     from strategies.regime_leverage import (
         STATE_CALM_BULL,
         STATE_DEFENSIVE,
-        TqqqQqqEmaStayRelVolStrategy,
-        TqqqQqqNoMaStayRelVolStrategy,
+        TqqqQqqStayRelVolStrategy,
+        _compute_regime_state,
     )
 
     # Steady rise then calm, low-vol downtrend into death cross
@@ -2621,52 +2614,41 @@ def test_tqqq_no_ma_stay_relvol_ignores_death_cross(monkeypatch):
         closes.append(closes[-1] * 1.001)
     for _ in range(120):
         closes.append(closes[-1] * 0.9985)
-    dates = pd.date_range("2020-01-01", periods=len(closes), freq="B")
-    qqq_df = pd.DataFrame({"Date": dates, "Close": closes})
+    arr = np.asarray(closes, dtype=float)
 
-    ema_strat = TqqqQqqEmaStayRelVolStrategy()
-    ema_cfg = ema_strat.prepare_config("daily")
-    ema_strat.set_qqq_data(qqq_df)
-    st_ema, _ = ema_strat.current_regime(dates[-1], ema_cfg)
-    assert st_ema == STATE_DEFENSIVE
+    st_trend, _ = _compute_regime_state(arr, rel_vol_window=252, vol_cap=1.0, vol_hyst=0.30, use_trend_filter=True)
+    assert st_trend == STATE_DEFENSIVE
 
-    no_ma_strat = TqqqQqqNoMaStayRelVolStrategy()
-    no_ma_cfg = no_ma_strat.prepare_config("daily")
-    assert no_ma_cfg.use_trend_filter is False
-    no_ma_strat.set_qqq_data(qqq_df)
-    st_no_ma, diag_no_ma = no_ma_strat.current_regime(dates[-1], no_ma_cfg)
+    st_no_ma, diag_no_ma = _compute_regime_state(arr, rel_vol_window=252, vol_cap=1.0, vol_hyst=0.30, use_trend_filter=False)
     assert diag_no_ma["ma_fast"] == 0.0
     assert diag_no_ma["ma_slow"] == 0.0
     assert st_no_ma == STATE_CALM_BULL
 
-    # Env override can re-enable the trend filter cleanly
-    monkeypatch.setenv("RL_USE_TREND_FILTER", "1")
-    assert no_ma_strat.prepare_config("daily").use_trend_filter is True
+    strat = TqqqQqqStayRelVolStrategy()
+    assert strat.prepare_config("daily").use_trend_filter is True
+    monkeypatch.setenv("RL_USE_TREND_FILTER", "0")
+    assert strat.prepare_config("daily").use_trend_filter is False
 
 
-def test_tqqq_no_ma_dir_stay_relvol_requires_pos_ret_for_entry(monkeypatch):
+def test_regime_engine_pos_ret_entry_guard(monkeypatch):
     from strategies.regime_leverage import (
         STATE_CALM_BULL,
         STATE_HIGH_VOL_BULL,
-        TqqqQqqNoMaDirStayRelVolStrategy,
+        TqqqQqqStayRelVolStrategy,
         _compute_regime_state,
     )
 
     closes = [100.0]
-    # Baseline moderate volatility with slight positive drift
     for i in range(140):
         r = 0.008 if i % 2 == 0 else -0.006
         closes.append(closes[-1] * math.exp(r))
-    # High-vol downside spike to push vol_ratio > 1.30 with negative 20d return
     for i in range(20):
         r = 0.015 if i % 2 == 0 else -0.025
         closes.append(closes[-1] * math.exp(r))
     idx_spike = len(closes)
-    # Calm low-vol grinding downtrend (vol_ratio < 0.70, 20d return < 0)
     for _ in range(25):
         closes.append(closes[-1] * math.exp(-0.001))
     idx_calm_neg = len(closes)
-    # Calm low-vol recovery uptrend (vol_ratio < 0.70, 20d return > 0)
     for _ in range(25):
         closes.append(closes[-1] * math.exp(0.001))
 
@@ -2686,23 +2668,20 @@ def test_tqqq_no_ma_dir_stay_relvol_requires_pos_ret_for_entry(monkeypatch):
     assert diag_spike["vol_ratio"] > 1.30
     assert st_spike == STATE_HIGH_VOL_BULL
 
-    # Calm-vol negative 20d drift re-enters when guard is off, stays in high_vol_bull when guard is on
     st_off, diag_neg = _compute_regime_state(arr[:idx_calm_neg], require_pos_ret_for_vol_entry=False, **kwargs)
     st_on, _ = _compute_regime_state(arr[:idx_calm_neg], require_pos_ret_for_vol_entry=True, **kwargs)
     assert diag_neg["vol_ratio"] < 0.70
     assert st_off == STATE_CALM_BULL
     assert st_on == STATE_HIGH_VOL_BULL
 
-    # Calm-vol positive 20d drift satisfies s1 > 0 and steps back up into calm_bull
     st_pos, diag_pos = _compute_regime_state(arr, require_pos_ret_for_vol_entry=True, **kwargs)
     assert diag_pos["vol_ratio"] < 0.70
     assert st_pos == STATE_CALM_BULL
 
-    # Env override toggles the re-entry guard cleanly
-    strat = TqqqQqqNoMaDirStayRelVolStrategy()
-    assert strat.prepare_config("daily").require_pos_ret_for_vol_entry is True
-    monkeypatch.setenv("RL_REQUIRE_POS_RET", "0")
+    strat = TqqqQqqStayRelVolStrategy()
     assert strat.prepare_config("daily").require_pos_ret_for_vol_entry is False
+    monkeypatch.setenv("RL_REQUIRE_POS_RET", "1")
+    assert strat.prepare_config("daily").require_pos_ret_for_vol_entry is True
 
 
 def test_split_regime_leverage_weights_and_transitions(monkeypatch):
@@ -2784,6 +2763,122 @@ def test_split_regime_leverage_weights_and_transitions(monkeypatch):
     assert res_add["add_reason"] == "SPLIT_ADD"
     assert res_add["add_pct"] == pytest.approx(0.5)
     assert res_add["add_update_fields"]["target_weight"] == pytest.approx(1.0)
+
+
+def test_multi_asset_monthly_strategies():
+    from strategies.multi_asset import (
+        GlobalAllWeatherTrendStrategy,
+        MacroAaaInvVolStrategy,
+        SectorRotMomEmaStrategy,
+        _allocate_defensive,
+        _compute_asset_metrics,
+        _inverse_vol_weights,
+    )
+
+    # 1. Verify defensive pre-launch normalization (2002-2004: no GLD yet -> 100% SHY; 1999-2002: cash)
+    w_no_gld: dict[str, float] = {}
+    _allocate_defensive(w_no_gld, 0.5, (("GLD", 0.5), ("SHY", 0.5)), {"SHY", "SPY"})
+    assert w_no_gld == pytest.approx({"SHY": 0.5})
+    w_none: dict[str, float] = {}
+    _allocate_defensive(w_none, 0.5, (("GLD", 0.5), ("SHY", 0.5)), {"SPY"})
+    assert w_none == {}
+
+    # 2. Verify inverse-vol weighting favors lower-volatility asset
+    iv = _inverse_vol_weights(
+        [("TLT", {"vol_ann": 0.10}), ("EEM", {"vol_ann": 0.30})],
+        budget=1.0,
+    )
+    assert iv["TLT"] == pytest.approx(0.75)
+    assert iv["EEM"] == pytest.approx(0.25)
+
+    # 3. Verify strictly causal month-end snapshot: mid-month crash does NOT flip current month targets
+    dates = pd.date_range("2022-01-03", periods=330, freq="B")
+    def _make_df(closes):
+        return pd.DataFrame({"Date": dates, "Close": closes, "Volume": [1_000_000.0] * len(dates)})
+
+    # Build strong uptrends for DBC, GLD, TLT through end of Feb 2023, then crash DBC in March 2023
+    up_fast = [100.0 * (1.002 ** i) for i in range(len(dates))]
+    up_mid = [100.0 * (1.0012 ** i) for i in range(len(dates))]
+    up_slow = [100.0 * (1.0006 ** i) for i in range(len(dates))]
+    down_arr = [100.0 * (0.998 ** i) for i in range(len(dates))]
+    mar_mask = (dates.year == 2023) & (dates.month == 3)
+    first_mar = dates[mar_mask][0]
+    last_mar = dates[mar_mask][-1]
+    dbc_c = [c * 0.5 if (d >= first_mar) else c for d, c in zip(dates, up_fast)]
+
+    aaa = MacroAaaInvVolStrategy()
+    acfg = aaa.prepare_config("daily")
+    assert aaa.custom_universe(acfg)[0] == ["SPY", "EFA", "EEM", "TLT", "IEF", "GLD", "DBC", "VNQ", "SHY"]
+    assert aaa.extra_reference_tickers(acfg) == ["SPY", "EFA", "EEM", "TLT", "IEF", "GLD", "DBC", "VNQ", "SHY"]
+    aaa.set_reference_data({
+        "SPY": _make_df(down_arr),
+        "EFA": _make_df(down_arr),
+        "EEM": _make_df(down_arr),
+        "TLT": _make_df(up_slow),
+        "IEF": _make_df(down_arr),
+        "GLD": _make_df(up_mid),
+        "DBC": _make_df(dbc_c),
+        "VNQ": _make_df(down_arr),
+        "SHY": _make_df([100.0] * len(dates)),
+    }, cfg=acfg)
+    st_m1, w_m1, _ = aaa.current_targets(first_mar, acfg)
+    st_m2, w_m2, _ = aaa.current_targets(last_mar, acfg)
+    # Exact same frozen month-end targets throughout March (zero lookahead / zero mid-month churn)
+    assert st_m1 == st_m2
+    assert w_m1 == pytest.approx(w_m2)
+    assert set(w_m1.keys()) == {"DBC", "GLD", "TLT"}
+    assert sum(w_m1.values()) == pytest.approx(1.0)
+    # Unchanged target_weight ignores ordinary drift
+    assert aaa.manage_position(
+        {"ticker": "DBC", "shares": 500, "current_price": 100.0, "target_weight": round(w_m1["DBC"], 4)},
+        pd.DataFrame(),
+        last_mar,
+        acfg,
+        portfolio_equity=100_000.0,
+    ) is None
+
+    # 4. Global all-weather guarantees 1/3 per sleeve (failing equity sleeve -> SHY)
+    gaw = GlobalAllWeatherTrendStrategy()
+    gcfg = gaw.prepare_config("daily")
+    gaw.set_reference_data({
+        "SPY": _make_df(down_arr),
+        "EFA": _make_df(down_arr),
+        "EEM": _make_df(down_arr),
+        "IWM": _make_df(down_arr),
+        "GLD": _make_df(up_mid),
+        "DBC": _make_df(up_slow),
+        "VNQ": _make_df(down_arr),
+        "TLT": _make_df(up_slow),
+        "IEF": _make_df(down_arr),
+        "SHY": _make_df([100.0] * len(dates)),
+    }, cfg=gcfg)
+    g_st, g_w, _ = gaw.current_targets(first_mar, gcfg)
+    assert g_st == "EQ:SHY|REAL:GLD|RATE:TLT"
+    assert g_w == pytest.approx({"SHY": 1.0 / 3.0, "GLD": 1.0 / 3.0, "TLT": 1.0 / 3.0})
+
+    # 5. 9-sector SPDR rotation uses EMA50/200 and rotates failing slots to GLD/SHY
+    sec = SectorRotMomEmaStrategy()
+    scfg = sec.prepare_config("daily")
+    assert set(sec.custom_universe(scfg)[0]) == {
+        "XLK", "XLE", "XLF", "XLV", "XLI", "XLP", "XLU", "XLY", "XLB", "GLD", "SHY",
+    }
+    sec.set_reference_data({
+        "XLK": _make_df(down_arr),
+        "XLE": _make_df(up_fast),
+        "XLF": _make_df(down_arr),
+        "XLV": _make_df(down_arr),
+        "XLI": _make_df(down_arr),
+        "XLP": _make_df(down_arr),
+        "XLU": _make_df(down_arr),
+        "XLY": _make_df(down_arr),
+        "XLB": _make_df(down_arr),
+        "GLD": _make_df([100.0] * len(dates)),
+        "SHY": _make_df([100.0] * len(dates)),
+    }, cfg=scfg)
+    s_st, s_w, _ = sec.current_targets(first_mar, scfg)
+    assert s_st == "SEC:XLE,DEF"
+    assert s_w == pytest.approx({"XLE": 0.5, "GLD": 0.25, "SHY": 0.25})
+    assert _compute_asset_metrics(np.array(up_fast), trend_mode="ema50_200")["trend_ok"] == 1.0
 
 
 def test_synthetic_leveraged_etf_backfill_and_splice():

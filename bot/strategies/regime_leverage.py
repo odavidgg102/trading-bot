@@ -1,33 +1,22 @@
 """
 Golden Cross + Realized-Volatility Step-Down Leveraged ETF Strategies
 =====================================================================
-Five empirically validated, scale-free, low-turnover daily regime strategies
+Four empirically validated, scale-free, low-turnover daily regime strategies
 sharing one causal 3-state signal engine on `QQQ` (`vol20 / vol252 <= 1.0 ± 0.30`):
 
-1. `tqqq_qqq_no_ma_stay_relvol` (default, scale-free 3x pure relative-vol, no MA filter) —
-   Switches purely on `vol20/vol252 <= 1.0 (±0.30)` with the directional negative 20d
-   return exit guard (`use_trend_filter = False`): `TQQQ` (3x) when calm, `QQQ` (1x)
-   on downside vol spikes.
-2. `tqqq_qqq_no_ma_dir_stay_relvol` (scale-free 3x pure relative-vol, symmetric directional guard) —
-   Same as `tqqq_qqq_no_ma_stay_relvol`, plus requires positive trailing 20d return
-   (`s1 > 0`) to step back up from `QQQ` to `TQQQ` (`require_pos_ret_for_vol_entry = True`).
-3. `tqqq_qqq_ema_stay_relvol` (scale-free 3x EMA, stay-in-equity) —
-   `EMA 50/200` + `vol20/vol252 <= 1.0 (±0.30)` with `TQQQ` (3x) in calm bull
-   and `QQQ` (1x) in both elevated-vol bull and death cross.
-4. `tqqq_qqq_stay_relvol` (scale-free 3x SMA, stay-in-equity) —
-   `SMA 50/200` + `vol20/vol252 <= 1.0 (±0.30)` with `TQQQ` (3x) in calm bull
-   and `QQQ` (1x) in both elevated-vol bull and death cross.
-5. `tqqq_qqq_ema_relvol` (scale-free 3x EMA, `GLD/SHY` bear hedge) —
-   `EMA 50/200` + `vol20/vol252 <= 1.0 (±0.30)` with `TQQQ` (3x) / `QQQ` (1x) /
-   `50% GLD + 50% SHY` in death cross for secular-bear protection.
-
-6. `tqqq_qqq_split_hedged_relvol` (50/50 split: `stay_relvol` + `ema_relvol`) —
+1. `tqqq_qqq_split_hedged_relvol` (default, 50/50 split: `stay_relvol` + `ema_relvol`) —
    Allocates 50% to `SMA50/200` stay-in-equity (`QQQ`) and 50% to `EMA50/200`
    `GLD/SHY` bear-hedged sleeves inside one account, resizing only on sleeve regime flips
    (zero drift-rebalance tax).
-7. `tqqq_qqq_split_growth_relvol` (50/50 split: `stay_relvol` + `no_ma_stay_relvol`) —
+2. `tqqq_qqq_stay_relvol` (scale-free 3x SMA, stay-in-equity) —
+   `SMA 50/200` + `vol20/vol252 <= 1.0 (±0.30)` with `TQQQ` (3x) in calm bull
+   and `QQQ` (1x) in both elevated-vol bull and death cross.
+3. `tqqq_qqq_ema_relvol` (scale-free 3x EMA, `GLD/SHY` bear hedge) —
+   `EMA 50/200` + `vol20/vol252 <= 1.0 (±0.30)` with `TQQQ` (3x) / `QQQ` (1x) /
+   `50% GLD + 50% SHY` in death cross for secular-bear protection.
+4. `tqqq_qqq_split_growth_relvol` (50/50 split: `stay_relvol` + pure relative-vol no-MA) —
    Allocates 50% to `SMA50/200` stay-in-equity (`QQQ`) and 50% to pure relative-vol
-   (`no_ma_stay_relvol`) sleeves inside one account, resizing only on sleeve regime flips
+   (`use_trend_filter = False`) sleeves inside one account, resizing only on sleeve regime flips
    (zero drift-rebalance tax).
 
 Pairing a stay-in-equity strategy with a `GLD/SHY` bear-hedged counterpart in
@@ -71,6 +60,7 @@ _ETF_SECTORS: dict[str, str] = {
     "IEF": "ETF - Treasury",
     "SPY": "ETF - S&P 500",
     "SSO": "ETF - 2x S&P 500",
+    "UPRO": "ETF - 3x S&P 500",
 }
 
 
@@ -255,6 +245,7 @@ class _RegimeLeverageBase(BaseStrategy):
     timeframe: str = "daily"
     universe_scope: str = "custom"
 
+    _default_signal_ticker: str = "QQQ"
     _default_bull: str = "QLD"
     _default_mid: str = "QQQ"
     _default_defensive: tuple[tuple[str, float], ...] = (("GLD", 0.5), ("SHY", 0.5))
@@ -309,7 +300,7 @@ class _RegimeLeverageBase(BaseStrategy):
             request_sleep=base.request_sleep,
             rs_benchmark="SPY",
             max_tickers=max_tickers if max_tickers is not None else base.max_tickers,
-            signal_ticker="QQQ",
+            signal_ticker=self._default_signal_ticker,
             bull_ticker=self._default_bull,
             mid_ticker=self._default_mid,
             defensive_weights=self._default_defensive,
@@ -384,8 +375,8 @@ class _RegimeLeverageBase(BaseStrategy):
             if np.any(valid):
                 self._ref_series[str(tk).upper().strip()] = (dates_d[valid], closes[valid])
 
-    def _signal_closes_at(self, as_of_day: pd.Timestamp, cfg: Any) -> tuple[np.ndarray | None, int]:
-        sig_tk = str(getattr(cfg, "signal_ticker", "QQQ")).upper().strip()
+    def _signal_series_for(self, signal_ticker: str, as_of_day: pd.Timestamp) -> tuple[np.ndarray | None, np.ndarray | None, int]:
+        sig_tk = str(signal_ticker or "QQQ").upper().strip()
         as_of_d = to_day_i64(to_naive_market_ts(as_of_day))
         dates_d: np.ndarray | None = None
         closes: np.ndarray | None = None
@@ -394,11 +385,16 @@ class _RegimeLeverageBase(BaseStrategy):
         elif sig_tk in self._ref_series:
             dates_d, closes = self._ref_series[sig_tk]
         if dates_d is None or closes is None or len(dates_d) == 0:
-            return None, as_of_d
+            return None, None, as_of_d
         end = int(np.searchsorted(dates_d, as_of_d, side="right"))
         if end <= 0:
-            return None, as_of_d
-        return closes[:end], as_of_d
+            return None, None, as_of_d
+        return dates_d[:end], closes[:end], as_of_d
+
+    def _signal_closes_at(self, as_of_day: pd.Timestamp, cfg: Any) -> tuple[np.ndarray | None, int]:
+        sig_tk = str(getattr(cfg, "signal_ticker", self._default_signal_ticker)).upper().strip()
+        _, closes, as_of_d = self._signal_series_for(sig_tk, as_of_day)
+        return closes, as_of_d
 
     def current_regime(self, as_of_day: pd.Timestamp, cfg: Any) -> tuple[str | None, dict[str, float]]:
         closes, as_of_d = self._signal_closes_at(as_of_day, cfg)
@@ -697,64 +693,6 @@ class TqqqQqqStayRelVolStrategy(_RegimeLeverageBase):
     _default_require_neg_ret_for_vol_exit = True
 
 
-class TqqqQqqEmaStayRelVolStrategy(_RegimeLeverageBase):
-    """Scale-free 3x EMA (stay-in-equity): TQQQ calm / QQQ downside-vol & death cross."""
-
-    name = "tqqq_qqq_ema_stay_relvol"
-    description = (
-        "Scale-free QQQ EMA50/200 Golden Cross + relative vol (vol20/vol252 <= 1.0 ±0.30, "
-        "exit only on negative 20d return): TQQQ (3x) when calm vs trailing year, QQQ (1x) "
-        "on downside vol spikes and death cross (avoids V-bottom & melt-up whipsaws)."
-    )
-    _default_bull = "TQQQ"
-    _default_mid = "QQQ"
-    _default_defensive = (("QQQ", 1.0),)
-    _default_ma_type = "ema"
-    _default_rel_vol_window = 252
-    _default_vol_cap = 1.0
-    _default_vol_hyst = 0.30
-    _default_require_neg_ret_for_vol_exit = True
-
-
-class TqqqQqqNoMaStayRelVolStrategy(_RegimeLeverageBase):
-    """Scale-free 3x pure relative-vol (no MA filter): TQQQ calm / QQQ downside-vol."""
-
-    name = "tqqq_qqq_no_ma_stay_relvol"
-    description = (
-        "Scale-free QQQ relative vol only (no MA trend filter; vol20/vol252 <= 1.0 ±0.30, "
-        "exit only on negative 20d return): TQQQ (3x) when calm vs trailing year, QQQ (1x) "
-        "on downside vol spikes."
-    )
-    _default_bull = "TQQQ"
-    _default_mid = "QQQ"
-    _default_defensive = (("QQQ", 1.0),)
-    _default_rel_vol_window = 252
-    _default_vol_cap = 1.0
-    _default_vol_hyst = 0.30
-    _default_require_neg_ret_for_vol_exit = True
-    _default_use_trend_filter = False
-
-
-class TqqqQqqNoMaDirStayRelVolStrategy(_RegimeLeverageBase):
-    """Scale-free 3x pure relative-vol with symmetric directional exit & re-entry guards."""
-
-    name = "tqqq_qqq_no_ma_dir_stay_relvol"
-    description = (
-        "Scale-free QQQ relative vol only (no MA trend filter; vol20/vol252 <= 1.0 ±0.30, "
-        "exit only on negative 20d return and re-enter only on positive 20d return): "
-        "TQQQ (3x) when calm & rising, QQQ (1x) on downside vol spikes or calm downtrends."
-    )
-    _default_bull = "TQQQ"
-    _default_mid = "QQQ"
-    _default_defensive = (("QQQ", 1.0),)
-    _default_rel_vol_window = 252
-    _default_vol_cap = 1.0
-    _default_vol_hyst = 0.30
-    _default_require_neg_ret_for_vol_exit = True
-    _default_require_pos_ret_for_vol_entry = True
-    _default_use_trend_filter = False
-
-
 @dataclass(frozen=True)
 class _SplitSleeveSpec:
     """Configuration for one sleeve inside a multi-sleeve split regime strategy."""
@@ -767,6 +705,7 @@ class _SplitSleeveSpec:
     require_pos_ret_for_vol_entry: bool = False
     bull_ticker: str = "TQQQ"
     mid_ticker: str = "QQQ"
+    signal_ticker: str | None = None
 
     def target_weights_for_state(self, state: str) -> dict[str, float]:
         if state == STATE_CALM_BULL:
@@ -783,8 +722,8 @@ class _SplitSleeveSpec:
 
 class _SplitRegimeLeverageBase(_RegimeLeverageBase):
     """
-    Single-account multi-sleeve regime strategy blending two `QQQ` relative-vol
-    sleeves (e.g., 50% `stay_relvol` + 50% `ema_relvol`).
+    Single-account multi-sleeve regime strategy blending two relative-vol
+    sleeves (same-index or cross-index, e.g., `QQQ` + `SPY`).
 
     Resizes overlapping tickers via `trim_pct` / `add_pct` strictly when a sleeve
     changes regime (`target_weight != pos['target_weight']`) so ordinary market
@@ -794,14 +733,38 @@ class _SplitRegimeLeverageBase(_RegimeLeverageBase):
     _sleeves: tuple[_SplitSleeveSpec, ...] = ()
     _rebalance_min_delta: float = 0.02
 
-    def _split_universe_tickers(self) -> list[str]:
-        seen: list[str] = ["QQQ"]
+    def _sleeve_signal_ticker(self, sleeve: _SplitSleeveSpec, cfg: Any = None) -> str:
+        raw = sleeve.signal_ticker or (getattr(cfg, "signal_ticker", None) if cfg is not None else None) or self._default_signal_ticker
+        return str(raw).upper().strip()
+
+    def _all_signal_tickers(self, cfg: Any = None) -> list[str]:
+        seen: list[str] = []
+        for sl in self._sleeves:
+            sig = self._sleeve_signal_ticker(sl, cfg)
+            if sig and sig not in seen:
+                seen.append(sig)
+        if not seen:
+            sig = str((getattr(cfg, "signal_ticker", None) if cfg is not None else None) or self._default_signal_ticker).upper().strip()
+            if sig:
+                seen.append(sig)
+        return seen
+
+    def _split_universe_tickers(self, cfg: Any = None) -> list[str]:
+        seen: list[str] = list(self._all_signal_tickers(cfg))
         for sl in self._sleeves:
             for tk in [sl.bull_ticker, sl.mid_ticker, *[t for t, _ in sl.defensive_weights]]:
                 t_up = str(tk).upper().strip()
                 if t_up and t_up not in seen:
                     seen.append(t_up)
         return seen
+
+    def custom_universe(self, cfg: Any) -> tuple[list[str], dict[str, str]] | None:
+        tickers = self._split_universe_tickers(cfg)
+        sector_map = {tk: _ETF_SECTORS.get(tk, "ETF") for tk in tickers}
+        return tickers, sector_map
+
+    def extra_reference_tickers(self, cfg: Any) -> list[str]:
+        return self._all_signal_tickers(cfg)
 
     def prepare_config(
         self,
@@ -866,10 +829,11 @@ class _SplitRegimeLeverageBase(_RegimeLeverageBase):
         rel_vol_window = int(getattr(cfg, "rel_vol_window", self._default_rel_vol_window))
         vol_cap = float(getattr(cfg, "vol_cap", self._default_vol_cap))
         vol_hyst = float(getattr(cfg, "vol_hyst", self._default_vol_hyst))
+        sig_tk = self._sleeve_signal_ticker(sleeve, cfg)
         cache_key = (
             "split",
             sleeve_idx,
-            str(getattr(cfg, "signal_ticker", "QQQ")).upper().strip(),
+            sig_tk,
             as_of_d,
             len(closes),
             round(float(closes[-1]), 6),
@@ -910,13 +874,16 @@ class _SplitRegimeLeverageBase(_RegimeLeverageBase):
         as_of_day: pd.Timestamp,
         cfg: Any,
     ) -> tuple[str | None, dict[str, float], dict[str, float]]:
-        closes, as_of_d = self._signal_closes_at(as_of_day, cfg)
-        if closes is None or len(closes) == 0 or not self._sleeves:
+        if not self._sleeves:
             return None, {}, {}
         states: list[str] = []
         merged_weights: dict[str, float] = {}
         last_diag: dict[str, float] = {}
         for idx, sleeve in enumerate(self._sleeves):
+            sig_tk = self._sleeve_signal_ticker(sleeve, cfg)
+            _, closes, as_of_d = self._signal_series_for(sig_tk, as_of_day)
+            if closes is None or len(closes) == 0:
+                return None, {}, {}
             st, diag = self._sleeve_state(idx, sleeve, closes, as_of_d, cfg)
             if st is None:
                 return None, {}, {}
@@ -1111,12 +1078,12 @@ class TqqqQqqSplitHedgedRelVolStrategy(_SplitRegimeLeverageBase):
 
 
 class TqqqQqqSplitGrowthRelVolStrategy(_SplitRegimeLeverageBase):
-    """50/50 split: SMA50/200 stay-in-equity (`QQQ`) + pure relative-vol (`no_ma_stay_relvol`)."""
+    """50/50 split: SMA50/200 stay-in-equity (`QQQ`) + pure relative-vol (no MA filter)."""
 
     name = "tqqq_qqq_split_growth_relvol"
     description = (
         "50/50 split combining QQQ SMA50/200 stay-in-equity (tqqq_qqq_stay_relvol) and "
-        "pure relative-vol no-MA (tqqq_qqq_no_ma_stay_relvol) sleeves with vol20/vol252 <= 1.0 "
+        "pure relative-vol no-MA (use_trend_filter=False) sleeves with vol20/vol252 <= 1.0 "
         "(±0.30, down-vol exit). Resizes only on sleeve regime flips."
     )
     _default_bull = "TQQQ"
@@ -1142,3 +1109,6 @@ class TqqqQqqSplitGrowthRelVolStrategy(_SplitRegimeLeverageBase):
             require_neg_ret_for_vol_exit=True,
         ),
     )
+
+
+
