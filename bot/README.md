@@ -2,18 +2,17 @@
 
 This folder (`bot/`), together with `.github/workflows/` and `data/`, is completely independent from the Node/React dashboard. You can run it locally or on GitHub Actions using Python 3.11+ only.
 
-## Active Strategy
+## Active Strategies
 
-One unified Daily (`1D`) strategy runs in its own isolated `$100,000` account (`data/accounts/ultimate_relvol/portfolio_state.json`):
+Five Daily (`1D`) strategies run in separate isolated `$100,000` accounts (`data/accounts/<account_id>/portfolio_state.json`) — `ultimate_relvol` plus the four standalone sleeves it combines:
 
-- **`ultimate_relvol` (default)** — Combines 4 equal `25%` sleeves across the 3 proven compounding pillars inside one account (zero `TLT` drag, zero `IWM`/`EEM` chop, zero drift-rebalance tax):
-  - **`25%`** — `QQQ` `SMA50/200` stay-in-equity (`TQQQ` 3x calm / `QQQ` 1x elevated & death cross)
-  - **`25%`** — `QQQ` `EMA50/200` bear-hedged (`TQQQ` 3x calm / `QQQ` 1x elevated / `50% GLD + 50% SHY` death cross)
-  - **`25%`** — `SPY` `EMA50/200` (`UPRO` 3x calm / `SPY` 1x elevated / `SHY` death cross)
-  - **`25%`** — `GLD` `EMA50/200` (`UGL` 2x calm / `GLD` 1x elevated / `SHY` death cross)
-  - Active-sleeve scaling activates `GLD` automatically when it launches (~2005); in full calm bull markets the account holds `50% TQQQ + 25% UPRO + 25% UGL`.
+- **`ultimate_relvol` (default)** — Unified 4×`25%` account combining all four sleeves below (zero `TLT` drag, zero `IWM`/`EEM` chop, zero drift-rebalance tax). In calm bull markets it holds `50% TQQQ + 25% UPRO + 25% UGL`; active-sleeve scaling activates `GLD` automatically around 2005.
+- **`tqqq_qqq_stay_relvol`** — `QQQ` `SMA50/200` stay-in-equity (`TQQQ` 3x calm / `QQQ` 1x elevated & death cross).
+- **`tqqq_qqq_ema_relvol`** — `QQQ` `EMA50/200` bear-hedged (`TQQQ` 3x calm / `QQQ` 1x elevated / `50% GLD + 50% SHY` death cross).
+- **`upro_spy_ema_relvol`** — `SPY` `EMA50/200` (`UPRO` 3x calm / `SPY` 1x elevated / `SHY` death cross).
+- **`ugl_gld_ema_relvol`** — `GLD` `EMA50/200` (`UGL` 2x calm / `GLD` 1x elevated / `SHY` death cross).
 
-*Consolidated / pruned strategies*: `tqqq_qqq_split_hedged_relvol` (`$5.95M` AT `1999–2026`, `74.7%` MDD, `0.58` SR) and `xasset_3x_split_relvol` (`$1.10M` AT, `30.3%` MDD, `0.60` SR, `0.49` corr) were unified into `ultimate_relvol` (engine classes remain in `strategies/regime_leverage.py` for unit tests). Removed from registry: `xasset_lev_top2_relvol` (`TNA`/`EDC` chop), `xasset_global_top2_relvol` (`TNA`/`EDC` chop), `tqqq_qqq_stay_relvol`, `tqqq_qqq_ema_relvol`, `tqqq_qqq_split_growth_relvol`, `sp500_top5_mom_ema`, `sp500_top5_smooth_mom_ema`, `macro_aaa_invvol`, `global_allweather_trend`, `sector_rot_mom_ema`, and earlier Nasdaq variants.
+*Consolidated / pruned strategies*: `tqqq_qqq_split_hedged_relvol` (`$5.95M` AT `1999–2026`, `74.7%` MDD, `0.58` SR) and `xasset_3x_split_relvol` (`$1.10M` AT, `30.3%` MDD, `0.60` SR, `0.49` corr) were unified into `ultimate_relvol` (engine classes remain in `strategies/regime_leverage.py` for unit tests). Removed from registry: `xasset_lev_top2_relvol`, `xasset_global_top2_relvol`, `tqqq_qqq_split_growth_relvol`, `sp500_top5_mom_ema`, `sp500_top5_smooth_mom_ema`, `macro_aaa_invvol`, `global_allweather_trend`, `sector_rot_mom_ema`, and earlier Nasdaq variants.
 
 ### Shared Causal Signal Rules (`QQQ` closes `<= session_date`)
 - **`MA50 < MA200`** (Death Cross; `SMA` or `EMA` via `ma_type`) -> `defensive` (`QQQ` for `stay` variants; `50% GLD / 50% SHY` for bear-hedged variants)
@@ -33,10 +32,10 @@ One unified Daily (`1D`) strategy runs in its own isolated `$100,000` account (`
 
 ## Directory Layout
 - `strategies/base.py` — `BaseStrategy` & `BaseStrategyConfig` contract.
-- `strategies/regime_leverage.py` — `_RegimeLeverageBase`, `_SplitRegimeLeverageBase`, `UltimateRelVolStrategy` (active), plus reusable sleeve/engine classes used in unit tests.
+- `strategies/regime_leverage.py` — `_RegimeLeverageBase`, `_SplitRegimeLeverageBase`, `UltimateRelVolStrategy`, `TqqqQqqStayRelVolStrategy`, `TqqqQqqEmaRelVolStrategy`, `UproSpyEmaRelVolStrategy`, `UglGldEmaRelVolStrategy`.
 - `strategies/_common.py` — Shared causal vectorized indicators, split-alignment helpers, and ETF exclusion list.
 - `strategies/_sec_fundamentals.py` — Keyless, rate-limited, point-in-time SEC EDGAR XBRL utility module (retained for research utilities).
-- `strategies/__init__.py` — Strategy registry (`STRATEGIES = {"ultimate_relvol": UltimateRelVolStrategy}`, `DEFAULT_STRATEGY = "ultimate_relvol"`).
+- `strategies/__init__.py` — Strategy registry (`ultimate_relvol` + 4 sleeves; `DEFAULT_STRATEGY = "ultimate_relvol"`).
 - `research_suite.py` — Offline JSON audit & full-replay robustness suite (custom-universe fast path, 25-point plateau grid + ablations, 1x–8x slippage stress, SPY/QQQ/QLD/TQQQ after-tax comparison).
 - `synthetic_etfs.py` — Pre-inception leveraged ETF simulation (`TQQQ`, `QLD`, `SSO`, `UPRO`, `UGL`, `TMF`, `UBT`, `TNA`, `UWM`, `EDC`, `EET`) using underlying total return + `^IRX` financing, backward-chained to splice seamlessly onto real ETF bars with overlap validation.
 - `time_utils.py`, `scanner.py`, `israeli_tax.py`, `telegram_report.py`, `portfolio_bot.py` — Market data/universe engine, execution loop, Israeli Section 92 tax accounting, and Telegram/PNG alerts.
@@ -53,7 +52,10 @@ pip install -r bot/requirements.txt
 Full historical OHLCV replay and stress testing run via GitHub Actions workflows (`.github/workflows/run_strategies.yml` and `.github/workflows/research_suite.yml`) or locally in the venv below. Open positions remain invested at `sim_end` (`close_positions_at_end=False`).
 
 ```bash
-# Run the single active strategy in a $100,000 Daily account
+# Run ultimate_relvol + all 4 component sleeve accounts
+python bot/portfolio_bot.py --all --sim-start 1999-01-01 --sim-end 2026-12-27 --dry-run
+
+# Single-strategy replay (e.g. default ultimate_relvol)
 python bot/portfolio_bot.py --strategy ultimate_relvol --sim-start 1999-01-01 --sim-end 2026-12-27 --dry-run
 
 # Full robustness & stress-test suite

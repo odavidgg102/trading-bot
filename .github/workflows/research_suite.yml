@@ -10,6 +10,10 @@ on:
         type: choice
         options:
           - ultimate_relvol
+          - tqqq_qqq_stay_relvol
+          - tqqq_qqq_ema_relvol
+          - upro_spy_ema_relvol
+          - ugl_gld_ema_relvol
       sim_start:
         description: 'Simulation start date (YYYY-MM-DD)'
         required: true

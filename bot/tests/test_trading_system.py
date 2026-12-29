@@ -470,7 +470,13 @@ def test_close_all_positions_at_test_period_end():
 
 
 def test_built_in_strategies_registry_and_single_timeframe_enforcement():
-    expected = ["ultimate_relvol"]
+    expected = [
+        "tqqq_qqq_ema_relvol",
+        "tqqq_qqq_stay_relvol",
+        "ugl_gld_ema_relvol",
+        "ultimate_relvol",
+        "upro_spy_ema_relvol",
+    ]
     assert DEFAULT_STRATEGY == "ultimate_relvol"
     assert list_strategies() == expected
     assert [s.name for s in get_all_strategies("daily")] == expected
@@ -2818,6 +2824,23 @@ def test_ultimate_relvol_strategy():
     st_bear, w_bear, _ = ult.current_regime_and_weights(dates[-1], cfg)
     assert st_bear == "defensive|defensive|defensive|defensive"
     assert w_bear == pytest.approx({"QQQ": 0.25, "GLD": 0.125, "SHY": 0.625})
+
+    # Ensure standalone SPY/GLD sleeves match ultimate_relvol parameters 1:1
+    from strategies.regime_leverage import UglGldEmaRelVolStrategy, UproSpyEmaRelVolStrategy
+
+    spy_s = UproSpyEmaRelVolStrategy()
+    spy_cfg = spy_s.prepare_config("daily")
+    assert spy_s.extra_reference_tickers(spy_cfg) == ["SPY"]
+    assert spy_cfg.target_weights_for_state("calm_bull") == {"UPRO": 1.0}
+    assert spy_cfg.target_weights_for_state("high_vol_bull") == {"SPY": 1.0}
+    assert spy_cfg.target_weights_for_state("defensive") == {"SHY": 1.0}
+
+    gld_s = UglGldEmaRelVolStrategy()
+    gld_cfg = gld_s.prepare_config("daily")
+    assert gld_s.extra_reference_tickers(gld_cfg) == ["GLD"]
+    assert gld_cfg.target_weights_for_state("calm_bull") == {"UGL": 1.0}
+    assert gld_cfg.target_weights_for_state("high_vol_bull") == {"GLD": 1.0}
+    assert gld_cfg.target_weights_for_state("defensive") == {"SHY": 1.0}
 
     # Ensure Xasset3xSplitRelVolStrategy partial-sleeve scaling stays intact
     split_s = Xasset3xSplitRelVolStrategy()

@@ -1,14 +1,15 @@
 """
 Strategy Registry (Per-Timeframe, Separate Accounts)
 ====================================================
-Registers the single unified daily strategy running inside its own isolated
-$100,000 Daily (1D) account (`data/accounts/<account_id>/portfolio_state.json`):
+Registers `ultimate_relvol` together with its four standalone component sleeve
+strategies, each running inside its own isolated $100,000 Daily (1D) account
+(`data/accounts/<account_id>/portfolio_state.json`):
 
-- `ultimate_relvol` (default) — 4 equal `25%` sleeves inside one account (zero drift-rebalance tax):
-  - `25%`: `QQQ` `SMA50/200` stay-in-equity (`TQQQ` 3x calm / `QQQ` 1x elevated & death cross)
-  - `25%`: `QQQ` `EMA50/200` hedged (`TQQQ` 3x calm / `QQQ` 1x elevated / `50% GLD + 50% SHY` death cross)
-  - `25%`: `SPY` `EMA50/200` (`UPRO` 3x calm / `SPY` 1x elevated / `SHY` death cross)
-  - `25%`: `GLD` `EMA50/200` (`UGL` 2x calm / `GLD` 1x elevated / `SHY` death cross)
+- `ultimate_relvol` (default) — 4 equal `25%` sleeves inside one account (zero drift-rebalance tax).
+- `tqqq_qqq_stay_relvol` — `QQQ` `SMA50/200` stay-in-equity (`TQQQ` 3x calm / `QQQ` 1x elevated & death cross).
+- `tqqq_qqq_ema_relvol` — `QQQ` `EMA50/200` hedged (`TQQQ` 3x calm / `QQQ` 1x elevated / `50% GLD + 50% SHY` death cross).
+- `upro_spy_ema_relvol` — `SPY` `EMA50/200` (`UPRO` 3x calm / `SPY` 1x elevated / `SHY` death cross).
+- `ugl_gld_ema_relvol` — `GLD` `EMA50/200` (`UGL` 2x calm / `GLD` 1x elevated / `SHY` death cross).
 """
 
 from __future__ import annotations
@@ -16,10 +17,20 @@ from __future__ import annotations
 import os
 
 from strategies.base import VALID_TIMEFRAMES, BaseStrategy, BaseStrategyConfig
-from strategies.regime_leverage import UltimateRelVolStrategy
+from strategies.regime_leverage import (
+    TqqqQqqEmaRelVolStrategy,
+    TqqqQqqStayRelVolStrategy,
+    UglGldEmaRelVolStrategy,
+    UltimateRelVolStrategy,
+    UproSpyEmaRelVolStrategy,
+)
 
 STRATEGIES: dict[str, type[BaseStrategy]] = {
+    TqqqQqqEmaRelVolStrategy.name: TqqqQqqEmaRelVolStrategy,
+    TqqqQqqStayRelVolStrategy.name: TqqqQqqStayRelVolStrategy,
+    UglGldEmaRelVolStrategy.name: UglGldEmaRelVolStrategy,
     UltimateRelVolStrategy.name: UltimateRelVolStrategy,
+    UproSpyEmaRelVolStrategy.name: UproSpyEmaRelVolStrategy,
 }
 
 DEFAULT_STRATEGY: str | None = UltimateRelVolStrategy.name

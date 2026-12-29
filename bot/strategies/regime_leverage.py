@@ -703,6 +703,46 @@ class TqqqQqqStayRelVolStrategy(_RegimeLeverageBase):
     _default_require_neg_ret_for_vol_exit = True
 
 
+class UproSpyEmaRelVolStrategy(_RegimeLeverageBase):
+    """Scale-free 3x S&P 500 EMA: SPY EMA50/200 GC + vol20/vol252 <= 1.0 (±0.30, down-vol exit)."""
+
+    name = "upro_spy_ema_relvol"
+    description = (
+        "Standalone SPY sleeve of ultimate_relvol: SPY EMA50/200 Golden Cross + relative vol "
+        "(vol20/vol252 <= 1.0 ±0.30, exit only on negative 20d return): UPRO (3x) calm / "
+        "SPY (1x) downside vol spikes / SHY in death cross."
+    )
+    _default_signal_ticker = "SPY"
+    _default_bull = "UPRO"
+    _default_mid = "SPY"
+    _default_defensive = (("SHY", 1.0),)
+    _default_ma_type = "ema"
+    _default_rel_vol_window = 252
+    _default_vol_cap = 1.0
+    _default_vol_hyst = 0.30
+    _default_require_neg_ret_for_vol_exit = True
+
+
+class UglGldEmaRelVolStrategy(_RegimeLeverageBase):
+    """Scale-free 2x Gold EMA: GLD EMA50/200 GC + vol20/vol252 <= 1.0 (±0.30, down-vol exit)."""
+
+    name = "ugl_gld_ema_relvol"
+    description = (
+        "Standalone GLD sleeve of ultimate_relvol: GLD EMA50/200 Golden Cross + relative vol "
+        "(vol20/vol252 <= 1.0 ±0.30, exit only on negative 20d return): UGL (2x) calm / "
+        "GLD (1x) downside vol spikes / SHY in death cross."
+    )
+    _default_signal_ticker = "GLD"
+    _default_bull = "UGL"
+    _default_mid = "GLD"
+    _default_defensive = (("SHY", 1.0),)
+    _default_ma_type = "ema"
+    _default_rel_vol_window = 252
+    _default_vol_cap = 1.0
+    _default_vol_hyst = 0.30
+    _default_require_neg_ret_for_vol_exit = True
+
+
 @dataclass(frozen=True)
 class _SplitSleeveSpec:
     """Configuration for one sleeve inside a multi-sleeve split regime strategy."""
