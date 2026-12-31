@@ -270,31 +270,6 @@ def format_report_text(state: dict[str, Any], report_kind: str = "daily") -> str
                 f"({t['r_multiple']:+.2f}R, {t['exit_reason']})"
             )
 
-    orb_diag = last_run.get("orb_diagnostics") or meta.get("orb_diagnostics")
-    if isinstance(orb_diag, dict) and orb_diag:
-        long_s = orb_diag.get("long_stats") or {}
-        short_s = orb_diag.get("short_stats") or {}
-        long_sc = orb_diag.get("long_price_scale") or {}
-        short_sc = orb_diag.get("short_price_scale") or {}
-        long_tk = str(orb_diag.get("long_ticker") or "TQQQ")
-        short_tk = str(orb_diag.get("short_ticker") or "SQQQ")
-        sig_tk = str(orb_diag.get("signal_ticker") or "QQQ")
-        slip_bps = float(orb_diag.get("slippage_bps", 0.0) or 0.0)
-        lines.extend([
-            "",
-            "ORB Diagnostics:",
-            f"• Gross (0 costs): ${float(orb_diag.get('gross_no_cost_compounded_equity', 0.0)):,.2f} eq | WR {float(orb_diag.get('gross_win_rate_pct', 0.0)):.1f}% | avg {float(orb_diag.get('gross_avg_ret_pct', 0.0)):+.3f}%/trade",
-            f"• Friction: Comm ${float(orb_diag.get('total_commissions_usd', 0.0)):,.2f} | Slippage ${float(orb_diag.get('total_slippage_usd', 0.0)):,.2f} ({slip_bps:.1f} bps/side)",
-            f"• LONG ({long_tk}): {int(long_s.get('count', 0))} trades | net WR {float(long_s.get('net_win_rate_pct', 0.0)):.1f}% | gross WR {float(long_s.get('gross_win_rate_pct', 0.0)):.1f}% | avg gross {float(long_s.get('avg_gross_pct', 0.0)):+.3f}% | net ${float(long_s.get('net_usd', 0.0)):,.2f}",
-            f"• SHORT ({short_tk}): {int(short_s.get('count', 0))} trades | net WR {float(short_s.get('net_win_rate_pct', 0.0)):.1f}% | gross WR {float(short_s.get('gross_win_rate_pct', 0.0)):.1f}% | avg gross {float(short_s.get('avg_gross_pct', 0.0)):+.3f}% | net ${float(short_s.get('net_usd', 0.0)):,.2f}",
-            f"• Trades span: {orb_diag.get('first_trade_date') or 'n/a'} .. {orb_diag.get('last_trade_date') or 'n/a'} | skipped: {int(orb_diag.get('skipped_no_breakout', 0))} no-break, {int(orb_diag.get('skipped_no_etf_bars', 0))} no-bar, {int(orb_diag.get('skipped_no_cash', 0))} no-cash",
-            f"• Data scale: {long_tk}={long_sc.get('scale', 'unknown')} ({long_sc.get('first_close')}->{long_sc.get('last_close')}), {short_tk}={short_sc.get('scale', 'unknown')} ({short_sc.get('first_close')}->{short_sc.get('last_close')})",
-        ])
-        div_cnt = int(orb_diag.get("suspect_divergence_count", 0) or 0)
-        if div_cnt > 0:
-            examples = "; ".join(str(x) for x in (orb_diag.get("suspect_examples") or []))
-            lines.append(f"• WARNING: {div_cnt} trade(s) diverged >10% from 3x {sig_tk}: {examples}")
-
     return "\n".join(lines)
 
 
