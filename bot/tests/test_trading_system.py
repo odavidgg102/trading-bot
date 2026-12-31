@@ -3529,3 +3529,48 @@ def test_qqq_orb_alpaca_fetcher_pagination_fallback_and_cache(tmp_path, monkeypa
     assert calls == []
 
 
+def test_qqq_orb_hf_resample_and_splice():
+    from strategies.qqq_orb_15m import (
+        _splice_by_session_date,
+        filter_rth_bars,
+        resample_intraday_bars,
+    )
+
+    # 1. Raw UTC `ts` column (exact syncster-data/historical-market-data schema)
+    raw = pd.DataFrame([
+        {"ts": "2024-06-03T13:29:00Z", "symbol": "QQQ", "open": 449.0, "high": 455.0, "low": 448.0, "close": 450.0, "volume": 999.0},  # 09:29 ET (dropped)
+        {"ts": "2024-06-03T13:30:00Z", "symbol": "QQQ", "open": 450.0, "high": 450.5, "low": 449.5, "close": 450.2, "volume": 100.0},  # 09:30 ET
+        {"ts": "2024-06-03T13:31:00Z", "symbol": "QQQ", "open": 450.2, "high": 451.8, "low": 450.0, "close": 451.0, "volume": 200.0},  # 09:31 ET
+        {"ts": "2024-06-03T13:34:00Z", "symbol": "QQQ", "open": 451.0, "high": 451.2, "low": 449.2, "close": 450.8, "volume": 300.0},  # 09:34 ET
+        {"ts": "2024-06-03T13:35:00Z", "symbol": "QQQ", "open": 450.8, "high": 452.0, "low": 450.5, "close": 451.5, "volume": 400.0},  # 09:35 ET
+        {"ts": "2024-06-03T20:00:00Z", "symbol": "QQQ", "open": 455.0, "high": 456.0, "low": 454.0, "close": 455.5, "volume": 500.0},  # 16:00 ET (dropped)
+    ])
+    rth_1m = filter_rth_bars(raw, utc_source=True)
+    assert len(rth_1m) == 4
+    bars_5m = resample_intraday_bars(rth_1m, "5m")
+    assert [t.strftime("%H:%M") for t in bars_5m.index.time] == ["09:30", "09:35"]
+    b0 = bars_5m.iloc[0]
+    assert b0["Open"] == 450.0
+    assert b0["High"] == 451.8
+    assert b0["Low"] == 449.2
+    assert b0["Close"] == 450.8
+    assert b0["Volume"] == 600.0
+
+    # 2. 60m resampling aligns cleanly to 09:30 ET open
+    bars_60m = resample_intraday_bars(rth_1m, "60m")
+    assert [t.strftime("%H:%M") for t in bars_60m.index.time] == ["09:30"]
+    assert bars_60m.iloc[0]["High"] == 452.0
+    assert bars_60m.iloc[0]["Volume"] == 1000.0
+
+    # 3. Date-boundary splice never mixes providers inside the same trading date
+    tail = filter_rth_bars(pd.DataFrame([
+        {"ts": "2024-06-03T14:00:00Z", "open": 999.0, "high": 999.0, "low": 999.0, "close": 999.0, "volume": 1.0},  # Same day -> IGNORED
+        {"ts": "2024-06-04T13:30:00Z", "open": 452.0, "high": 453.0, "low": 451.5, "close": 452.5, "volume": 250.0},  # Next day -> APPENDED
+    ]), utc_source=True)
+    spliced = _splice_by_session_date(bars_5m, tail)
+    assert len(spliced) == 3
+    assert spliced.index[-1].strftime("%Y-%m-%d %H:%M") == "2024-06-04 09:30"
+    assert (spliced["Close"] == 999.0).sum() == 0
+
+
+

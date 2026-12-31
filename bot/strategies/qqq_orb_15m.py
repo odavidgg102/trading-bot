@@ -15,12 +15,16 @@ Intraday strategy (`qqq_orb_15m`):
 
 Data providers (priority order):
   1. Local CSV / Parquet directory (`ORB_DATA_DIR=<dir>`, `<TICKER>.csv`/`.parquet`).
-  2. Alpaca Market Data API v2 (`ALPACA_API_KEY` + `ALPACA_SECRET_KEY`, free paper
-     account — no credit card required). Serves **2016–present** consolidated `SIP`
-     `5m`/`15m`/`1m` bars (>15 min old, `adjustment=raw` for exact intraday prices
-     and commissions) with automatic disk caching under `/tmp/breakout_ledger_cache`.
-  3. Yahoo Finance (`yfinance`) fallback — keyless, but limited to ~60 calendar
-     days of `5m`/`15m` bars (~7 days for `1m`).
+  2. Alpaca Market Data API v2 (optional; only if `ALPACA_API_KEY` +
+     `ALPACA_SECRET_KEY` are configured).
+  3. **Public Hugging Face `syncster-data/historical-market-data` (default for
+     multi-year backtests — 100% keyless, zero signup, zero API key!)**:
+     downloads raw unadjusted `1m` Parquet bars for `QQQ` (17 MB), `TQQQ`
+     (15 MB), and `SQQQ` (15 MB) covering **2016-01-04 .. 2026-10-24**, caches
+     them under `/tmp/breakout_ledger_cache/orb_hf/`, resamples causally to
+     `5m`/`15m`/`1m`, and splices newer days from `yfinance` automatically.
+  4. Yahoo Finance (`yfinance`) — fast default for live nightly runs and
+     recent `<= 59d` windows.
 
 In live nightly mode (`.github/workflows/run_strategies.yml`, 23:30 Asia/Jerusalem /
 after US close), each completed session is processed idempotently and accumulated
@@ -39,12 +43,18 @@ from datetime import datetime, time as dt_time, timedelta, timezone
 from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
+import numpy as np
 import pandas as pd
 import requests
 
 from israeli_tax import FxRateProvider, IsraeliTaxLedger
 from strategies.base import BaseStrategy, BaseStrategyConfig
 
+HF_PARQUET_URL_TEMPLATE = (
+    "https://huggingface.co/datasets/syncster-data/historical-market-data/"
+    "resolve/main/data/stocks/1m/{initial}/{symbol}.parquet"
+)
+_DEFAULT_HF_CACHE_DIR = "/tmp/breakout_ledger_cache/orb_hf"
 ALPACA_BARS_URL = "https://data.alpaca.markets/v2/stocks/{symbol}/bars"
 _DEFAULT_ORB_CACHE_DIR = "/tmp/breakout_ledger_cache/orb_intraday"
 _ALPACA_TIMEFRAME_MAP: dict[str, str] = {
@@ -125,7 +135,12 @@ def _interval_to_minutes(interval: str) -> int:
     return _INTERVAL_MINUTES[key]
 
 
-def normalize_intraday_df(df: pd.DataFrame | None, tz: str = "America/New_York") -> pd.DataFrame:
+def normalize_intraday_df(
+    df: pd.DataFrame | None,
+    tz: str = "America/New_York",
+    *,
+    utc_source: bool = False,
+) -> pd.DataFrame:
     """
     Normalize an intraday OHLCV DataFrame to a sorted, deduplicated
     tz-aware `America/New_York` DatetimeIndex with canonical OHLCV columns.
@@ -137,24 +152,27 @@ def normalize_intraday_df(df: pd.DataFrame | None, tz: str = "America/New_York")
     if isinstance(out.columns, pd.MultiIndex):
         out.columns = [c[0] for c in out.columns]
 
-    # Accept Datetime/Date/Timestamp column if index isn't already datetime-like
+    # Accept Datetime/Date/Timestamp/ts column if index isn't already datetime-like
     if not isinstance(out.index, pd.DatetimeIndex):
         dt_col = next(
-            (c for c in out.columns if str(c).strip().lower() in {"datetime", "date", "timestamp", "time"}),
+            (c for c in out.columns if str(c).strip().lower() in {"ts", "datetime", "date", "timestamp", "time"}),
             None,
         )
         if dt_col is not None:
-            out.index = pd.to_datetime(out[dt_col], errors="coerce")
+            out.index = pd.to_datetime(out[dt_col], errors="coerce", utc=utc_source)
         else:
-            out.index = pd.to_datetime(out.index, errors="coerce")
+            out.index = pd.to_datetime(out.index, errors="coerce", utc=utc_source)
 
     out = out[out.index.notna()]
     if out.empty:
         return pd.DataFrame(columns=["Open", "High", "Low", "Close", "Volume"])
 
     if out.index.tz is None:
-        out.index = out.index.tz_localize(tz, nonexistent="shift_forward", ambiguous="NaT")
+        localize_tz = "UTC" if utc_source else tz
+        out.index = out.index.tz_localize(localize_tz, nonexistent="shift_forward", ambiguous="NaT")
         out = out[out.index.notna()]
+        if utc_source:
+            out.index = out.index.tz_convert(tz)
     else:
         out.index = out.index.tz_convert(tz)
 
@@ -182,14 +200,39 @@ def normalize_intraday_df(df: pd.DataFrame | None, tz: str = "America/New_York")
     return out
 
 
-def filter_rth_bars(df: pd.DataFrame | None, tz: str = "America/New_York") -> pd.DataFrame:
+def filter_rth_bars(
+    df: pd.DataFrame | None,
+    tz: str = "America/New_York",
+    *,
+    utc_source: bool = False,
+) -> pd.DataFrame:
     """Keep strictly US Regular Trading Hours bars (`09:30 <= bar_time < 16:00` ET)."""
-    norm = normalize_intraday_df(df, tz=tz)
+    norm = normalize_intraday_df(df, tz=tz, utc_source=utc_source)
     if norm.empty:
         return norm
-    times = norm.index.time
-    mask = [(t >= RTH_OPEN) and (t < RTH_CLOSE) for t in times]
-    return norm.loc[mask].copy()
+    mins = norm.index.hour * 60 + norm.index.minute
+    return norm.loc[(mins >= 570) & (mins < 960)].copy()
+
+
+def resample_intraday_bars(rth_df: pd.DataFrame, interval: str = "5m") -> pd.DataFrame:
+    """
+    Resample `1m` RTH OHLCV bars into `interval` (`1m`, `2m`, `5m`, `15m`, `30m`, `60m`/`1h`)
+    aligned to the `09:30 ET` regular market open (`label='left', closed='left'`).
+    """
+    if rth_df is None or rth_df.empty:
+        return pd.DataFrame(columns=["Open", "High", "Low", "Close", "Volume"])
+    mins = _interval_to_minutes(interval)
+    if mins == 1:
+        return rth_df.sort_index()
+    offset = "30min" if mins == 60 else "0min"
+    agg = (
+        rth_df.sort_index()
+        .resample(f"{mins}min", label="left", closed="left", offset=offset)
+        .agg({"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"})
+        .dropna(subset=["Open", "High", "Low", "Close"])
+    )
+    bar_mins = agg.index.hour * 60 + agg.index.minute
+    return agg.loc[(bar_mins >= 570) & (bar_mins < 960)].copy()
 
 
 def group_bars_by_session_date(rth_df: pd.DataFrame) -> dict[str, pd.DataFrame]:
@@ -248,50 +291,38 @@ def compute_day_orb_signal(
     if not (math.isfinite(or_high) and math.isfinite(or_low)) or or_high <= 0 or or_low <= 0 or or_high < or_low:
         return None
 
-    # Need at least 2 bars after OR? No: 1 breakout bar + 1 final EOD exit bar.
-    # Scan post-OR bars strictly before the final bar of the day.
+    # Scan post-OR bars strictly before the final bar of the day (vectorized).
     last_ts = day.index[-1]
-    post_mask = [(t >= or_end_time) and (ts < last_ts) for ts, t in zip(day.index, day.index.time)]
-    post_bars = day.loc[post_mask]
+    bar_mins = day.index.hour * 60 + day.index.minute
+    or_end_min = 570 + or_minutes
+    post_bars = day.loc[(bar_mins >= or_end_min) & (day.index < last_ts)]
     if post_bars.empty:
         return None
 
-    for ts, row in post_bars.iterrows():
-        close_px = float(row["Close"])
-        if not math.isfinite(close_px) or close_px <= 0:
-            continue
-        if close_px > or_high:
-            return {
-                "date": ts.strftime("%Y-%m-%d"),
-                "direction": "LONG",
-                "trade_ticker": long_ticker,
-                "or_high": round(or_high, 4),
-                "or_low": round(or_low, 4),
-                "or_bars_count": int(len(or_bars)),
-                "or_range_pct": round(((or_high - or_low) / or_low) * 100.0, 4),
-                "breakout_ts": ts,
-                "breakout_time": ts.strftime("%H:%M"),
-                "breakout_close": round(close_px, 4),
-                "exit_ts": last_ts,
-                "exit_time": last_ts.strftime("%H:%M"),
-            }
-        if close_px < or_low:
-            return {
-                "date": ts.strftime("%Y-%m-%d"),
-                "direction": "SHORT",
-                "trade_ticker": short_ticker,
-                "or_high": round(or_high, 4),
-                "or_low": round(or_low, 4),
-                "or_bars_count": int(len(or_bars)),
-                "or_range_pct": round(((or_high - or_low) / or_low) * 100.0, 4),
-                "breakout_ts": ts,
-                "breakout_time": ts.strftime("%H:%M"),
-                "breakout_close": round(close_px, 4),
-                "exit_ts": last_ts,
-                "exit_time": last_ts.strftime("%H:%M"),
-            }
+    closes = post_bars["Close"].to_numpy(dtype=float)
+    valid = np.isfinite(closes) & (closes > 0)
+    hits = np.flatnonzero(valid & ((closes > or_high) | (closes < or_low)))
+    if hits.size == 0:
+        return None
 
-    return None
+    first_i = int(hits[0])
+    close_px = float(closes[first_i])
+    ts = post_bars.index[first_i]
+    is_long = close_px > or_high
+    return {
+        "date": ts.strftime("%Y-%m-%d"),
+        "direction": "LONG" if is_long else "SHORT",
+        "trade_ticker": long_ticker if is_long else short_ticker,
+        "or_high": round(or_high, 4),
+        "or_low": round(or_low, 4),
+        "or_bars_count": int(len(or_bars)),
+        "or_range_pct": round(((or_high - or_low) / or_low) * 100.0, 4),
+        "breakout_ts": ts,
+        "breakout_time": ts.strftime("%H:%M"),
+        "breakout_close": round(close_px, 4),
+        "exit_ts": last_ts,
+        "exit_time": last_ts.strftime("%H:%M"),
+    }
 
 
 def _is_sqlite_lock_error(exc: BaseException) -> bool:
@@ -481,6 +512,101 @@ def _fetch_alpaca_intraday_bars(
     return rth, f"alpaca:{active_feed}:{iv}"
 
 
+def _splice_by_session_date(primary: pd.DataFrame, tail: pd.DataFrame) -> pd.DataFrame:
+    """
+    Append rows from `tail` strictly on calendar dates after `primary`'s last date
+    so no single trading day ever mixes two data providers.
+    """
+    if primary is None or primary.empty:
+        return tail if tail is not None else pd.DataFrame(columns=["Open", "High", "Low", "Close", "Volume"])
+    if tail is None or tail.empty:
+        return primary
+    last_date_str = primary.index[-1].strftime("%Y-%m-%d")
+    tail_dates = tail.index.strftime("%Y-%m-%d")
+    newer = tail.loc[tail_dates > last_date_str]
+    if newer.empty:
+        return primary
+    return pd.concat([primary, newer]).sort_index()
+
+
+def _fetch_hf_intraday_bars(
+    ticker: str,
+    *,
+    interval: str = "5m",
+    start: str | None = None,
+    end: str | None = None,
+    cache_dir: str | None = None,
+    log_fn: Callable[[str, str], None] | None = None,
+) -> tuple[pd.DataFrame, str]:
+    """
+    Keyless, zero-signup multi-year `1m` Parquet loader from Hugging Face
+    `syncster-data/historical-market-data` (raw unadjusted prices, UTC timestamps,
+    covering `2016-01-04 .. 2026-10-24`), cached locally and resampled to `interval`.
+    """
+    sym = str(ticker).upper().strip()
+    initial = sym[0] if sym and sym[0].isalpha() else "0-9"
+    url = HF_PARQUET_URL_TEMPLATE.format(initial=initial, symbol=sym)
+    eff_cache_dir = cache_dir or os.environ.get("ORB_HF_CACHE_DIR", _DEFAULT_HF_CACHE_DIR).strip() or _DEFAULT_HF_CACHE_DIR
+    os.makedirs(eff_cache_dir, exist_ok=True)
+    local_pq = os.path.join(eff_cache_dir, f"{sym}.parquet")
+
+    if not os.path.exists(local_pq) or os.path.getsize(local_pq) < 10_000:
+        if log_fn is not None:
+            log_fn("orb", f"[{sym}] Downloading keyless 1m historical Parquet from Hugging Face ({url})...")
+        tmp_path = f"{local_pq}.{os.getpid()}.tmp"
+        last_exc: Exception | None = None
+        for attempt in range(4):
+            try:
+                with requests.get(url, stream=True, timeout=60, headers={"User-Agent": "Mozilla/5.0"}) as resp:
+                    resp.raise_for_status()
+                    with open(tmp_path, "wb") as fh:
+                        for chunk in resp.iter_content(chunk_size=1024 * 256):
+                            if chunk:
+                                fh.write(chunk)
+                os.replace(tmp_path, local_pq)
+                last_exc = None
+                break
+            except Exception as exc:
+                last_exc = exc
+                if os.path.exists(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except OSError:
+                        pass
+                if attempt < 3:
+                    time.sleep(1.5 * (attempt + 1))
+        if last_exc is not None:
+            raise RuntimeError(f"Failed to download {sym}.parquet from Hugging Face: {last_exc}") from last_exc
+    elif log_fn is not None:
+        size_mb = os.path.getsize(local_pq) / (1024 * 1024)
+        log_fn("orb", f"[{sym}] Using cached Hugging Face 1m Parquet ({size_mb:.1f} MB): {local_pq}")
+
+    raw_df = pd.read_parquet(local_pq)
+    rth_1m = filter_rth_bars(raw_df, utc_source=True)
+    if rth_1m.empty:
+        raise RuntimeError(f"Hugging Face Parquet for {sym} contained 0 RTH bars.")
+
+    # Slice before resampling for speed on multi-year 1m series (keep 1-day margin)
+    if start:
+        s_ny = pd.Timestamp(start, tz=NY_TZ)
+        rth_1m = rth_1m.loc[rth_1m.index >= s_ny]
+    if end:
+        e_ny = pd.Timestamp(end, tz=NY_TZ) + pd.Timedelta(days=1)
+        rth_1m = rth_1m.loc[rth_1m.index < e_ny]
+
+    if rth_1m.empty:
+        return rth_1m, f"huggingface:syncster:{interval}"
+
+    resampled = resample_intraday_bars(rth_1m, interval=interval)
+    if log_fn is not None and not resampled.empty:
+        log_fn(
+            "orb",
+            f"[{sym}] Loaded {len(resampled):,} RTH {interval} bars from Hugging Face "
+            f"({resampled.index[0].strftime('%Y-%m-%d')} .. {resampled.index[-1].strftime('%Y-%m-%d')}, raw prices).",
+        )
+    return resampled, f"huggingface:syncster:{interval}"
+
+
 def fetch_intraday_bars(
     ticker: str,
     *,
@@ -494,9 +620,11 @@ def fetch_intraday_bars(
     Fetch RTH intraday OHLCV bars for `ticker`.
     Priority:
       1. Optional local `data_dir` (`<TICKER>.csv` / `<TICKER>.parquet`).
-      2. Alpaca Market Data API v2 (when `ALPACA_API_KEY` + `ALPACA_SECRET_KEY` are set)
-         — supports multi-year consolidated `SIP` bars back to 2016.
-      3. Yahoo Finance (`yfinance`) fallback (~60d for `5m`/`15m`, ~7d for `1m`).
+      2. Optional Alpaca Market Data API v2 (when `ALPACA_API_KEY` + `ALPACA_SECRET_KEY` are set).
+      3. Keyless Hugging Face `syncster-data/historical-market-data` `1m` Parquet
+         (default when `start` predates Yahoo Finance's ~59d intraday limit; zero signup),
+         automatically spliced with recent `yfinance` bars if `end` is newer.
+      4. Yahoo Finance (`yfinance`) — fast default for live nightly runs & recent windows.
     Returns `(rth_df, source_description)`.
     """
     sym = str(ticker).upper().strip()
@@ -527,6 +655,57 @@ def fetch_intraday_bars(
             api_secret=api_secret,
             log_fn=log_fn,
         )
+
+    today_ny = pd.Timestamp.now(tz=NY_TZ).normalize().tz_localize(None)
+    earliest_yf = today_ny - pd.Timedelta(days=max_days)
+    hf_disabled = os.environ.get("ORB_DISABLE_HF", "0").strip().lower() in {"1", "true", "yes"}
+
+    if not hf_disabled and start and pd.Timestamp(start) < earliest_yf:
+        try:
+            hf_df, hf_src = _fetch_hf_intraday_bars(
+                sym, interval=iv, start=start, end=end, log_fn=log_fn
+            )
+            if not hf_df.empty:
+                # If requested `end` extends past the HF snapshot, splice recent yfinance days cleanly
+                hf_last = pd.Timestamp(hf_df.index[-1].strftime("%Y-%m-%d"))
+                if end and pd.Timestamp(end) > hf_last and pd.Timestamp(end) >= earliest_yf:
+                    try:
+                        yf_tail, _ = _fetch_yf_intraday_bars(
+                            sym, interval=iv, start=None, end=None, max_days=max_days, log_fn=log_fn
+                        )
+                        if not yf_tail.empty:
+                            e_ny = pd.Timestamp(end, tz=NY_TZ) + pd.Timedelta(days=1)
+                            yf_tail = yf_tail.loc[yf_tail.index < e_ny]
+                            before_n = len(hf_df)
+                            hf_df = _splice_by_session_date(hf_df, yf_tail)
+                            if len(hf_df) > before_n:
+                                hf_src = f"{hf_src}+yfinance"
+                                if log_fn is not None:
+                                    log_fn(
+                                        "orb",
+                                        f"[{sym}] Spliced {len(hf_df) - before_n} newer {iv} bars from yfinance after {hf_last.date()}.",
+                                    )
+                    except Exception as tail_exc:
+                        if log_fn is not None:
+                            log_fn("orb", f"[{sym}] Optional yfinance tail splice skipped: {tail_exc}")
+                return hf_df, hf_src
+        except Exception as hf_exc:
+            if log_fn is not None:
+                log_fn("orb", f"[{sym}] Keyless Hugging Face download warning ({hf_exc}); falling back to yfinance.")
+
+    return _fetch_yf_intraday_bars(sym, interval=iv, start=start, end=end, max_days=max_days, log_fn=log_fn)
+
+
+def _fetch_yf_intraday_bars(
+    sym: str,
+    *,
+    interval: str,
+    start: str | None,
+    end: str | None,
+    max_days: int,
+    log_fn: Callable[[str, str], None] | None = None,
+) -> tuple[pd.DataFrame, str]:
+    iv = interval
 
     import yfinance as yf
 
@@ -1131,8 +1310,8 @@ class QqqOrb15mStrategy(BaseStrategy):
         if is_sim and sim_start and (pd.Timestamp(avail_start) - pd.Timestamp(sim_start)).days > 10:
             history_note = (
                 f"Intraday source ({q_src}) for {cfg.interval} starts on {avail_start} "
-                f"(requested {sim_start}..{sim_end}). Set free ALPACA_API_KEY + ALPACA_SECRET_KEY "
-                f"secrets for 2016-present 5m bars (or supply CSVs via ORB_DATA_DIR)."
+                f"(requested {sim_start}..{sim_end}). Public Hugging Face data starts on 2016-01-04 "
+                f"with zero signup; supply local CSVs via ORB_DATA_DIR for earlier history."
             )
             log_fn("orb", f"[{self.account_id}] NOTE: {history_note}")
 
