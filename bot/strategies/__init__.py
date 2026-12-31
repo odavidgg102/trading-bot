@@ -2,7 +2,8 @@
 Strategy Registry (Per-Timeframe, Separate Accounts)
 ====================================================
 Registers `ultimate_relvol` together with its four standalone component sleeve
-strategies, each running inside its own isolated $100,000 Daily (1D) account
+strategies and the intraday `qqq_orb_15m` day-trading strategy, each running
+inside its own isolated $100,000 Daily (1D) account
 (`data/accounts/<account_id>/portfolio_state.json`):
 
 - `ultimate_relvol` (default) — 4 equal `25%` sleeves inside one account (zero drift-rebalance tax).
@@ -10,6 +11,7 @@ strategies, each running inside its own isolated $100,000 Daily (1D) account
 - `tqqq_qqq_ema_relvol` — `QQQ` `EMA50/200` hedged (`TQQQ` 3x calm / `QQQ` 1x elevated / `50% GLD + 50% SHY` death cross).
 - `upro_spy_ema_relvol` — `SPY` `EMA50/200` (`UPRO` 3x calm / `SPY` 1x elevated / `SHY` death cross).
 - `ugl_gld_ema_relvol` — `GLD` `EMA50/200` (`UGL` 2x calm / `GLD` 1x elevated / `SHY` death cross).
+- `qqq_orb_15m` — Intraday `QQQ` 15m Opening Range Breakout (`TQQQ` above OR high / `SQQQ` below OR low, exit EOD flat).
 """
 
 from __future__ import annotations
@@ -17,6 +19,7 @@ from __future__ import annotations
 import os
 
 from strategies.base import VALID_TIMEFRAMES, BaseStrategy, BaseStrategyConfig
+from strategies.qqq_orb_15m import QqqOrb15mStrategy
 from strategies.regime_leverage import (
     TqqqQqqEmaRelVolStrategy,
     TqqqQqqStayRelVolStrategy,
@@ -26,6 +29,7 @@ from strategies.regime_leverage import (
 )
 
 STRATEGIES: dict[str, type[BaseStrategy]] = {
+    QqqOrb15mStrategy.name: QqqOrb15mStrategy,
     TqqqQqqEmaRelVolStrategy.name: TqqqQqqEmaRelVolStrategy,
     TqqqQqqStayRelVolStrategy.name: TqqqQqqStayRelVolStrategy,
     UglGldEmaRelVolStrategy.name: UglGldEmaRelVolStrategy,

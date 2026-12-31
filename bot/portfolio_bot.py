@@ -3212,6 +3212,32 @@ def run_single_strategy_session(
         if enforce_israel_schedule and not _check_israel_execution_window(resolved_tf):
             return 0, None
 
+        if getattr(strategy, "is_intraday", False) and callable(getattr(strategy, "run_account_session", None)):
+            rc, st = strategy.run_account_session(
+                state_file=state_file,
+                as_of_date=as_of_date,
+                sim_start=sim_start,
+                sim_end=sim_end,
+                fresh=fresh,
+                dry_run=dry_run,
+                token=token,
+                chat_id=chat_id,
+                slippage_bps=SLIPPAGE_BPS,
+                calc_commission_fn=calc_commission,
+                create_empty_state_fn=create_empty_portfolio_state,
+                load_state_fn=load_portfolio_state,
+                save_state_fn=save_portfolio_state,
+                default_state_file_fn=default_state_file_for_strategy,
+                compute_summary_fn=compute_portfolio_summary,
+                update_benchmark_point_fn=_update_benchmark_point,
+                fetch_daily_fn=fetch_single_symbol_daily,
+                format_report_fn=format_report_text,
+                send_telegram_fn=send_telegram_report,
+                log_fn=_log,
+            )
+            _log("bot", f"[{strategy.account_id}] Finished in {time.monotonic() - run_t0:.1f}s.")
+            return rc, st
+
         if sim_start or sim_end:
             if not (sim_start and sim_end):
                 raise ValueError("Both --sim-start and --sim-end are required for historical simulation.")

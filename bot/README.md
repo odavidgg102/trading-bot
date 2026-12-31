@@ -4,13 +4,14 @@ This folder (`bot/`), together with `.github/workflows/` and `data/`, is complet
 
 ## Active Strategies
 
-Five Daily (`1D`) strategies run in separate isolated `$100,000` accounts (`data/accounts/<account_id>/portfolio_state.json`) — `ultimate_relvol` plus the four standalone sleeves it combines:
+Six Daily-scheduled strategies run in separate isolated `$100,000` accounts (`data/accounts/<account_id>/portfolio_state.json`) — `ultimate_relvol`, its four standalone sleeves, and the intraday `qqq_orb_15m` day-trading strategy:
 
 - **`ultimate_relvol` (default)** — Unified 4×`25%` account combining all four sleeves below (zero `TLT` drag, zero `IWM`/`EEM` chop, zero drift-rebalance tax). In calm bull markets it holds `50% TQQQ + 25% UPRO + 25% UGL`; active-sleeve scaling activates `GLD` automatically around 2005.
 - **`tqqq_qqq_stay_relvol`** — `QQQ` `SMA50/200` stay-in-equity (`TQQQ` 3x calm / `QQQ` 1x elevated & death cross).
 - **`tqqq_qqq_ema_relvol`** — `QQQ` `EMA50/200` bear-hedged (`TQQQ` 3x calm / `QQQ` 1x elevated / `50% GLD + 50% SHY` death cross).
 - **`upro_spy_ema_relvol`** — `SPY` `EMA50/200` (`UPRO` 3x calm / `SPY` 1x elevated / `SHY` death cross).
 - **`ugl_gld_ema_relvol`** — `GLD` `EMA50/200` (`UGL` 2x calm / `GLD` 1x elevated / `SHY` death cross).
+- **`qqq_orb_15m`** — Intraday day-trading Opening Range Breakout: measures `QQQ` first 15 minutes (`[09:30, 09:45)` ET) full-wick High/Low; waits for the first `5m` bar **close** strictly above OR high (`TQQQ`, 3x long) or strictly below OR low (`SQQQ`, 3x inverse); holds until the US regular session close and exits flat overnight (max 1 trade/day). *Note: Yahoo Finance provides only ~60 calendar days of `5m` intraday history (`~7d` for `1m`). Nightly runs accumulate live paper trades forward; pass local CSVs via `ORB_DATA_DIR=<dir>` for multi-year backtests. Not included in `research_suite.yml` (daily-engine only).*
 
 *Consolidated / pruned strategies*: `tqqq_qqq_split_hedged_relvol` (`$5.95M` AT `1999–2026`, `74.7%` MDD, `0.58` SR) and `xasset_3x_split_relvol` (`$1.10M` AT, `30.3%` MDD, `0.60` SR, `0.49` corr) were unified into `ultimate_relvol` (engine classes remain in `strategies/regime_leverage.py` for unit tests). Removed from registry: `xasset_lev_top2_relvol`, `xasset_global_top2_relvol`, `tqqq_qqq_split_growth_relvol`, `sp500_top5_mom_ema`, `sp500_top5_smooth_mom_ema`, `macro_aaa_invvol`, `global_allweather_trend`, `sector_rot_mom_ema`, and earlier Nasdaq variants.
 

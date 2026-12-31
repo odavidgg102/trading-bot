@@ -471,6 +471,7 @@ def test_close_all_positions_at_test_period_end():
 
 def test_built_in_strategies_registry_and_single_timeframe_enforcement():
     expected = [
+        "qqq_orb_15m",
         "tqqq_qqq_ema_relvol",
         "tqqq_qqq_stay_relvol",
         "ugl_gld_ema_relvol",
@@ -3294,3 +3295,151 @@ def test_canonical_issuer_key_dedups_dual_class_shares():
     assert _canonical_issuer_key("NWSA") == _canonical_issuer_key("NWS")
     assert _canonical_issuer_key("GE") != _canonical_issuer_key("G")
     assert _canonical_issuer_key("NVDA") != _canonical_issuer_key("AMD")
+
+
+def test_qqq_orb_15m_strategy_signals_and_simulation():
+    from portfolio_bot import (
+        calc_commission,
+        compute_portfolio_summary,
+        create_empty_portfolio_state,
+    )
+    from strategies.qqq_orb_15m import (
+        QqqOrb15mConfig,
+        QqqOrb15mStrategy,
+        compute_day_orb_signal,
+        filter_rth_bars,
+        simulate_orb_sessions,
+    )
+
+    def _make_day(date_str: str, bars: list[tuple[str, float, float, float, float]]) -> pd.DataFrame:
+        idx = pd.DatetimeIndex([pd.Timestamp(f"{date_str} {hm}:00", tz="America/New_York") for hm, *_ in bars])
+        rows = [{"Open": o, "High": h, "Low": l, "Close": c, "Volume": 1_000_000.0} for _, o, h, l, c in bars]
+        return pd.DataFrame(rows, index=idx)
+
+    # 1. Pre-market & post-market bars are filtered out strictly to [09:30, 16:00) ET
+    mixed = _make_day("2025-05-01", [
+        ("09:25", 499.0, 505.0, 495.0, 500.0),
+        ("09:30", 500.0, 501.0, 499.5, 500.5),
+        ("09:35", 500.5, 502.0, 499.0, 501.0),
+        ("09:40", 501.0, 501.5, 500.0, 500.8),
+        ("15:55", 500.8, 501.2, 500.1, 500.9),
+        ("16:00", 500.9, 510.0, 490.0, 509.0),
+    ])
+    rth = filter_rth_bars(mixed)
+    assert [t.strftime("%H:%M") for t in rth.index.time] == ["09:30", "09:35", "09:40", "15:55"]
+
+    # 2. Wick-only pierce above OR high does NOT trigger; close strictly above triggers TQQQ
+    qqq_long = _make_day("2025-05-01", [
+        ("09:30", 500.0, 501.0, 499.0, 500.5),
+        ("09:35", 500.5, 502.0, 499.5, 501.0),
+        ("09:40", 501.0, 501.5, 498.5, 500.5),  # OR High=502.0, OR Low=498.5
+        ("09:45", 500.5, 503.0, 500.0, 502.0),  # Wick above 502.0, close == 502.0 -> NO trigger
+        ("09:50", 501.9, 503.5, 501.5, 502.4),  # Close > 502.0 -> LONG TQQQ
+        ("15:55", 506.0, 506.5, 505.5, 506.0),
+    ])
+    sig_long = compute_day_orb_signal(qqq_long, or_minutes=15, interval_minutes=5)
+    assert sig_long is not None
+    assert sig_long["direction"] == "LONG"
+    assert sig_long["trade_ticker"] == "TQQQ"
+    assert sig_long["or_high"] == 502.0
+    assert sig_long["or_low"] == 498.5
+    assert sig_long["breakout_time"] == "09:50"
+
+    # 3. Wick-only pierce below OR low does NOT trigger; close strictly below triggers SQQQ
+    qqq_short = _make_day("2025-05-02", [
+        ("09:30", 500.0, 501.0, 499.0, 500.0),
+        ("09:35", 500.0, 501.5, 498.0, 499.5),
+        ("09:40", 499.5, 500.5, 498.5, 499.0),  # OR High=501.5, OR Low=498.0
+        ("09:45", 499.0, 499.5, 497.0, 498.0),  # Wick below 498.0, close == 498.0 -> NO trigger
+        ("09:50", 498.0, 498.2, 496.5, 497.5),  # Close < 498.0 -> SHORT SQQQ
+        ("15:55", 494.0, 494.5, 493.5, 494.0),
+    ])
+    sig_short = compute_day_orb_signal(qqq_short, or_minutes=15, interval_minutes=5)
+    assert sig_short is not None
+    assert sig_short["direction"] == "SHORT"
+    assert sig_short["trade_ticker"] == "SQQQ"
+    assert sig_short["breakout_time"] == "09:50"
+
+    # 4. Breakout on the final bar of the day is skipped (cannot hold until EOD)
+    qqq_late = _make_day("2025-05-05", [
+        ("09:30", 500.0, 501.0, 499.0, 500.0),
+        ("09:35", 500.0, 501.0, 499.0, 500.0),
+        ("09:40", 500.0, 501.0, 499.0, 500.0),
+        ("15:55", 500.0, 505.0, 500.0, 504.0),  # Final bar only
+    ])
+    assert compute_day_orb_signal(qqq_late, or_minutes=15, interval_minutes=5) is None
+
+    # 5. Full simulation replay: commissions, slippage, Israeli tax, EOD flat, idempotent re-run
+    class _StaticFx:
+        def get_rate(self, on_date):
+            return 3.70
+
+    tqqq_rth = pd.concat([
+        _make_day("2025-05-01", [
+            ("09:30", 60.0, 60.5, 59.5, 60.0),
+            ("09:35", 60.0, 60.8, 59.8, 60.2),
+            ("09:40", 60.2, 60.5, 59.9, 60.1),
+            ("09:45", 60.1, 61.0, 60.0, 60.5),
+            ("09:50", 60.5, 61.2, 60.4, 61.0),
+            ("15:55", 63.0, 63.5, 62.8, 63.0),
+        ]),
+        _make_day("2025-05-02", [
+            ("09:30", 63.0, 63.2, 62.0, 62.5),
+            ("09:50", 61.5, 61.7, 61.0, 61.2),
+            ("15:55", 60.0, 60.2, 59.8, 60.0),
+        ]),
+    ])
+    sqqq_rth = pd.concat([
+        _make_day("2025-05-01", [
+            ("09:30", 30.0, 30.2, 29.8, 30.0),
+            ("15:55", 28.5, 28.7, 28.4, 28.5),
+        ]),
+        _make_day("2025-05-02", [
+            ("09:30", 28.5, 29.0, 28.4, 28.8),
+            ("09:50", 29.5, 30.2, 29.4, 30.0),
+            ("15:55", 31.0, 31.5, 30.9, 31.0),
+        ]),
+    ])
+    qqq_all = pd.concat([qqq_long, qqq_short, qqq_late])
+
+    state = create_empty_portfolio_state("daily", mode="sim", max_positions=1, strategy_name="qqq_orb_15m", account_id="qqq_orb_15m")
+    cfg = QqqOrb15mConfig()
+    state = simulate_orb_sessions(
+        state=state,
+        qqq_rth=qqq_all,
+        long_rth=tqqq_rth,
+        short_rth=sqqq_rth,
+        fx_provider=_StaticFx(),
+        cfg=cfg,
+        slippage_bps=5.0,
+        calc_commission_fn=calc_commission,
+        compute_summary_fn=compute_portfolio_summary,
+        skip_already_processed=True,
+    )
+    assert state["open_positions"] == []
+    assert len(state["closed_trades"]) == 2
+    assert [t["ticker"] for t in state["closed_trades"]] == ["TQQQ", "SQQQ"]
+    assert all(t["duration_days"] == 0 for t in state["closed_trades"])
+    assert state["summary"]["paid_tax_usd"] > 0
+    assert state["summary"]["total_equity"] > 100_000.0
+    assert len(state["equity_curve"]) == 3  # Includes no-trade 2025-05-05
+
+    # Re-running same data with skip_already_processed=True must be idempotent
+    eq_before = state["summary"]["total_equity"]
+    state2 = simulate_orb_sessions(
+        state=state,
+        qqq_rth=qqq_all,
+        long_rth=tqqq_rth,
+        short_rth=sqqq_rth,
+        fx_provider=_StaticFx(),
+        cfg=cfg,
+        slippage_bps=5.0,
+        calc_commission_fn=calc_commission,
+        compute_summary_fn=compute_portfolio_summary,
+        skip_already_processed=True,
+    )
+    assert len(state2["closed_trades"]) == 2
+    assert len(state2["equity_curve"]) == 3
+    assert state2["summary"]["total_equity"] == eq_before
+    assert QqqOrb15mStrategy().is_intraday is True
+
