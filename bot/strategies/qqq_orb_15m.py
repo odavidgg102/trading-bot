@@ -13,13 +13,18 @@ Intraday strategy (`qqq_orb_15m`):
   4. Hold until the end of the regular trading day (last RTH bar close), then
      exit flat overnight. Maximum 1 trade per trading day.
 
-Data note:
-  Yahoo Finance (`yfinance`) serves only ~60 calendar days of `5m`/`15m`
-  intraday bars (~7 days for `1m`). Multi-year backtests require user-supplied
-  intraday CSV files via `ORB_DATA_DIR=<dir>` (`<TICKER>.csv`). In live
-  nightly mode (`.github/workflows/run_strategies.yml`, 23:30 Asia/Jerusalem /
-  after US close), each completed session is processed idempotently and
-  accumulated in `data/accounts/qqq_orb_15m/portfolio_state.json`.
+Data providers (priority order):
+  1. Local CSV / Parquet directory (`ORB_DATA_DIR=<dir>`, `<TICKER>.csv`/`.parquet`).
+  2. Alpaca Market Data API v2 (`ALPACA_API_KEY` + `ALPACA_SECRET_KEY`, free paper
+     account — no credit card required). Serves **2016–present** consolidated `SIP`
+     `5m`/`15m`/`1m` bars (>15 min old, `adjustment=raw` for exact intraday prices
+     and commissions) with automatic disk caching under `/tmp/breakout_ledger_cache`.
+  3. Yahoo Finance (`yfinance`) fallback — keyless, but limited to ~60 calendar
+     days of `5m`/`15m` bars (~7 days for `1m`).
+
+In live nightly mode (`.github/workflows/run_strategies.yml`, 23:30 Asia/Jerusalem /
+after US close), each completed session is processed idempotently and accumulated
+in `data/accounts/qqq_orb_15m/portfolio_state.json`.
 """
 
 from __future__ import annotations
@@ -30,14 +35,27 @@ import os
 import random
 import time
 from dataclasses import dataclass
-from datetime import datetime, time as dt_time
+from datetime import datetime, time as dt_time, timedelta, timezone
 from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
 import pandas as pd
+import requests
 
 from israeli_tax import FxRateProvider, IsraeliTaxLedger
 from strategies.base import BaseStrategy, BaseStrategyConfig
+
+ALPACA_BARS_URL = "https://data.alpaca.markets/v2/stocks/{symbol}/bars"
+_DEFAULT_ORB_CACHE_DIR = "/tmp/breakout_ledger_cache/orb_intraday"
+_ALPACA_TIMEFRAME_MAP: dict[str, str] = {
+    "1m": "1Min",
+    "2m": "2Min",
+    "5m": "5Min",
+    "15m": "15Min",
+    "30m": "30Min",
+    "60m": "1Hour",
+    "1h": "1Hour",
+}
 
 NY_TZ = ZoneInfo("America/New_York")
 RTH_OPEN = dt_time(9, 30)
@@ -77,7 +95,7 @@ def _env_str(name: str, default: str) -> str:
     return raw if raw else default
 
 
-@dataclass
+@dataclass(frozen=True)
 class QqqOrb15mConfig(BaseStrategyConfig):
     """Configuration for the QQQ 15m Opening Range Breakout intraday strategy."""
 
@@ -281,6 +299,188 @@ def _is_sqlite_lock_error(exc: BaseException) -> bool:
     return "database is locked" in msg or "database is busy" in msg
 
 
+def _resolve_alpaca_credentials() -> tuple[str, str] | None:
+    """Read Alpaca API credentials from env (`ALPACA_API_KEY`/`SECRET_KEY` or `APCA_*` aliases)."""
+    key = (os.environ.get("ALPACA_API_KEY") or os.environ.get("APCA_API_KEY_ID") or "").strip()
+    secret = (os.environ.get("ALPACA_SECRET_KEY") or os.environ.get("APCA_API_SECRET_KEY") or "").strip()
+    if key and secret:
+        return key, secret
+    return None
+
+
+def _alpaca_end_iso(end_date: str | None, now_utc: datetime | None = None) -> str:
+    """
+    Build an RFC3339 UTC `end` timestamp clamped to at least 16 minutes before `now_utc`
+    so Alpaca's free plan can query consolidated `feed=sip` historical bars cleanly.
+    """
+    now = now_utc.astimezone(timezone.utc) if now_utc is not None else datetime.now(timezone.utc)
+    safe_latest = now - timedelta(minutes=16)
+    if end_date:
+        end_ny = datetime.combine(pd.Timestamp(end_date).date(), dt_time(23, 59, 59), tzinfo=NY_TZ)
+        req_utc = end_ny.astimezone(timezone.utc)
+        eff = min(req_utc, safe_latest)
+    else:
+        eff = safe_latest
+    return eff.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _fetch_alpaca_intraday_bars(
+    ticker: str,
+    *,
+    interval: str,
+    start: str | None,
+    end: str | None,
+    api_key: str,
+    api_secret: str,
+    feed: str | None = None,
+    adjustment: str = "raw",
+    cache_dir: str | None = None,
+    now_utc: datetime | None = None,
+    log_fn: Callable[[str, str], None] | None = None,
+) -> tuple[pd.DataFrame, str]:
+    """
+    Fetch paginated historical intraday bars from Alpaca Market Data API v2.
+    Uses `adjustment=raw` by default so intraday `TQQQ`/`SQQQ` trades reflect exact
+    real share prices (avoiding split-adjusted `$0.01/share` commission distortion).
+    """
+    sym = str(ticker).upper().strip()
+    iv = str(interval or "5m").strip().lower()
+    tf_code = _ALPACA_TIMEFRAME_MAP.get(iv)
+    if not tf_code:
+        raise ValueError(f"Unsupported Alpaca intraday interval '{interval}'.")
+
+    now = now_utc.astimezone(timezone.utc) if now_utc is not None else datetime.now(timezone.utc)
+    today_ny_str = now.astimezone(NY_TZ).strftime("%Y-%m-%d")
+
+    eff_start = start or (now.astimezone(NY_TZ).date() - timedelta(days=14)).strftime("%Y-%m-%d")
+    eff_end = end or today_ny_str
+    start_iso = f"{eff_start}T00:00:00Z"
+    end_iso = _alpaca_end_iso(end, now_utc=now)
+
+    req_feed = (feed or os.environ.get("ORB_ALPACA_FEED", "sip")).strip().lower() or "sip"
+    if req_feed not in {"sip", "iex"}:
+        req_feed = "sip"
+
+    eff_cache_dir = cache_dir if cache_dir is not None else (os.environ.get("ORB_CACHE_DIR", _DEFAULT_ORB_CACHE_DIR).strip() or None)
+    use_cache = bool(eff_cache_dir and start and end and eff_end < today_ny_str)
+    cache_path = (
+        os.path.join(eff_cache_dir, f"{sym}_{iv}_{req_feed}_{eff_start}_{eff_end}_{adjustment}.csv")
+        if use_cache and eff_cache_dir
+        else None
+    )
+    if cache_path and os.path.exists(cache_path):
+        cached = pd.read_csv(cache_path)
+        rth_cached = filter_rth_bars(cached)
+        if not rth_cached.empty:
+            if log_fn is not None:
+                log_fn("orb", f"[{sym}] Loaded {len(rth_cached)} cached Alpaca {iv} ({req_feed}) bars from {cache_path}.")
+            return rth_cached, f"alpaca:{req_feed}:cache:{iv}"
+
+    headers = {
+        "APCA-API-KEY-ID": api_key,
+        "APCA-API-SECRET-KEY": api_secret,
+    }
+    url = ALPACA_BARS_URL.format(symbol=sym)
+
+    def _download_with_feed(active_feed: str) -> tuple[list[dict[str, Any]], int | None]:
+        bars: list[dict[str, Any]] = []
+        page_token: str | None = None
+        pages = 0
+        while True:
+            params: dict[str, Any] = {
+                "timeframe": tf_code,
+                "start": start_iso,
+                "end": end_iso,
+                "limit": 10000,
+                "adjustment": adjustment,
+                "feed": active_feed,
+                "sort": "asc",
+            }
+            if page_token:
+                params["page_token"] = page_token
+            resp = None
+            for attempt in range(5):
+                resp = requests.get(url, headers=headers, params=params, timeout=30)
+                if resp.status_code == 429:
+                    wait_s = float(resp.headers.get("Retry-After", "2") or 2)
+                    time.sleep(min(30.0, max(1.0, wait_s)))
+                    continue
+                if resp.status_code >= 500 and attempt < 4:
+                    time.sleep(0.8 * (2 ** attempt) + random.uniform(0.05, 0.3))
+                    continue
+                break
+            assert resp is not None
+            if resp.status_code == 403 and pages == 0:
+                return [], 403
+            resp.raise_for_status()
+            payload = resp.json() or {}
+            batch = payload.get("bars") or []
+            if isinstance(batch, list):
+                bars.extend(batch)
+            pages += 1
+            page_token = payload.get("next_page_token")
+            if not page_token:
+                break
+            if log_fn is not None and pages % 10 == 0:
+                log_fn("orb", f"[{sym}] Alpaca {iv} ({active_feed}): fetched {len(bars):,} bars ({pages} pages)...")
+        return bars, 200
+
+    active_feed = req_feed
+    raw_bars, status = _download_with_feed(active_feed)
+    if status == 403 and active_feed == "sip":
+        if log_fn is not None:
+            log_fn(
+                "orb",
+                f"[{sym}] Alpaca returned 403 for feed=sip; falling back to free feed=iex.",
+            )
+        active_feed = "iex"
+        raw_bars, status = _download_with_feed(active_feed)
+    if status == 403:
+        raise RuntimeError(
+            f"Alpaca API rejected access (HTTP 403) for {sym} on feed={active_feed}. Check ALPACA_API_KEY/ALPACA_SECRET_KEY."
+        )
+    if not raw_bars:
+        raise RuntimeError(
+            f"Alpaca returned 0 {iv} bars for {sym} ({eff_start}..{eff_end}, feed={active_feed})."
+        )
+
+    df = pd.DataFrame([
+        {
+            "Datetime": b["t"],
+            "Open": b["o"],
+            "High": b["h"],
+            "Low": b["l"],
+            "Close": b["c"],
+            "Volume": b.get("v", 0.0),
+        }
+        for b in raw_bars
+    ])
+    rth = filter_rth_bars(df)
+    if log_fn is not None:
+        log_fn(
+            "orb",
+            f"[{sym}] Alpaca {iv} ({active_feed}, {adjustment}): loaded {len(rth):,} RTH bars "
+            f"({rth.index[0].strftime('%Y-%m-%d')} .. {rth.index[-1].strftime('%Y-%m-%d')})."
+            if not rth.empty
+            else f"[{sym}] Alpaca {iv} ({active_feed}): 0 RTH bars after filtering.",
+        )
+
+    if use_cache and eff_cache_dir and not rth.empty:
+        try:
+            os.makedirs(eff_cache_dir, exist_ok=True)
+            final_cache = os.path.join(eff_cache_dir, f"{sym}_{iv}_{active_feed}_{eff_start}_{eff_end}_{adjustment}.csv")
+            tmp_path = f"{final_cache}.{os.getpid()}.tmp"
+            out_df = rth.copy()
+            out_df.index.name = "Datetime"
+            out_df.to_csv(tmp_path)
+            os.replace(tmp_path, final_cache)
+        except Exception as exc:
+            if log_fn is not None:
+                log_fn("orb", f"[{sym}] Warning: could not write Alpaca cache ({exc}).")
+
+    return rth, f"alpaca:{active_feed}:{iv}"
+
+
 def fetch_intraday_bars(
     ticker: str,
     *,
@@ -292,9 +492,11 @@ def fetch_intraday_bars(
 ) -> tuple[pd.DataFrame, str]:
     """
     Fetch RTH intraday OHLCV bars for `ticker`.
-    Checks optional local `data_dir` (`<TICKER>.csv` / `<TICKER>.parquet`) first,
-    then falls back to Yahoo Finance (`yfinance`) honoring Yahoo's intraday
-    lookback limit (~60d for `5m`/`15m`, ~7d for `1m`).
+    Priority:
+      1. Optional local `data_dir` (`<TICKER>.csv` / `<TICKER>.parquet`).
+      2. Alpaca Market Data API v2 (when `ALPACA_API_KEY` + `ALPACA_SECRET_KEY` are set)
+         — supports multi-year consolidated `SIP` bars back to 2016.
+      3. Yahoo Finance (`yfinance`) fallback (~60d for `5m`/`15m`, ~7d for `1m`).
     Returns `(rth_df, source_description)`.
     """
     sym = str(ticker).upper().strip()
@@ -312,6 +514,19 @@ def fetch_intraday_bars(
             raw = pd.read_parquet(pq_path)
             rth = filter_rth_bars(raw)
             return rth, f"local_parquet:{pq_path}"
+
+    alpaca_creds = _resolve_alpaca_credentials()
+    if alpaca_creds is not None:
+        api_key, api_secret = alpaca_creds
+        return _fetch_alpaca_intraday_bars(
+            sym,
+            interval=iv,
+            start=start,
+            end=end,
+            api_key=api_key,
+            api_secret=api_secret,
+            log_fn=log_fn,
+        )
 
     import yfinance as yf
 
@@ -913,10 +1128,11 @@ class QqqOrb15mStrategy(BaseStrategy):
         avail_start = qqq_rth.index[0].strftime("%Y-%m-%d")
         avail_end = qqq_rth.index[-1].strftime("%Y-%m-%d")
         history_note: str | None = None
-        if is_sim and sim_start and avail_start > sim_start:
+        if is_sim and sim_start and (pd.Timestamp(avail_start) - pd.Timestamp(sim_start)).days > 10:
             history_note = (
-                f"Yahoo Finance {cfg.interval} intraday history only starts on {avail_start} "
-                f"(requested {sim_start}..{sim_end}). Provide local CSVs via ORB_DATA_DIR for longer backtests."
+                f"Intraday source ({q_src}) for {cfg.interval} starts on {avail_start} "
+                f"(requested {sim_start}..{sim_end}). Set free ALPACA_API_KEY + ALPACA_SECRET_KEY "
+                f"secrets for 2016-present 5m bars (or supply CSVs via ORB_DATA_DIR)."
             )
             log_fn("orb", f"[{self.account_id}] NOTE: {history_note}")
 

@@ -3443,3 +3443,89 @@ def test_qqq_orb_15m_strategy_signals_and_simulation():
     assert state2["summary"]["total_equity"] == eq_before
     assert QqqOrb15mStrategy().is_intraday is True
 
+
+def test_qqq_orb_alpaca_fetcher_pagination_fallback_and_cache(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+    from strategies.qqq_orb_15m import _alpaca_end_iso, _fetch_alpaca_intraday_bars
+
+    # 1. Free-plan SIP 15-minute delay clamp
+    now_utc = datetime(2026, 5, 1, 18, 0, 0, tzinfo=timezone.utc)
+    clamped = _alpaca_end_iso("2026-05-01", now_utc=now_utc)
+    assert clamped == "2026-05-01T17:44:00Z"
+    past = _alpaca_end_iso("2024-06-03", now_utc=now_utc)
+    assert past.startswith("2024-06-04T03:59:59Z")
+
+    # 2. Pagination + 403 sip->iex fallback + raw adjustment + disk cache reuse
+    calls = []
+
+    class _Resp:
+        def __init__(self, status_code, payload):
+            self.status_code = status_code
+            self._payload = payload
+            self.headers = {}
+
+        def json(self):
+            return self._payload
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise RuntimeError(f"HTTP {self.status_code}")
+
+    def _fake_get(url, headers=None, params=None, timeout=30):
+        calls.append(dict(params))
+        assert headers["APCA-API-KEY-ID"] == "k"
+        assert headers["APCA-API-SECRET-KEY"] == "s"
+        assert params["adjustment"] == "raw"
+        if params["feed"] == "sip":
+            return _Resp(403, {})
+        if "page_token" not in params:
+            return _Resp(200, {
+                "bars": [
+                    {"t": "2024-06-03T13:30:00Z", "o": 450.0, "h": 451.0, "l": 449.5, "c": 450.5, "v": 1000},
+                    {"t": "2024-06-03T13:35:00Z", "o": 450.5, "h": 451.2, "l": 450.0, "c": 451.0, "v": 1100},
+                ],
+                "next_page_token": "tok2",
+            })
+        return _Resp(200, {
+            "bars": [
+                {"t": "2024-06-03T13:40:00Z", "o": 451.0, "h": 452.0, "l": 450.8, "c": 451.8, "v": 1200},
+                {"t": "2024-06-03T20:00:00Z", "o": 452.0, "h": 452.5, "l": 451.5, "c": 452.0, "v": 500},  # 16:00 ET filtered out
+            ],
+            "next_page_token": None,
+        })
+
+    import strategies.qqq_orb_15m as orb_mod
+    monkeypatch.setattr(orb_mod.requests, "get", _fake_get)
+    rth, src = _fetch_alpaca_intraday_bars(
+        "QQQ",
+        interval="5m",
+        start="2024-06-03",
+        end="2024-06-03",
+        api_key="k",
+        api_secret="s",
+        feed="sip",
+        cache_dir=str(tmp_path),
+        now_utc=now_utc,
+    )
+    assert src == "alpaca:iex:5m"
+    assert len(rth) == 3  # 09:30, 09:35, 09:40 ET
+    assert len(calls) == 3  # 1 rejected sip + 2 paginated iex pages
+
+    # Second call with active_feed="iex" hits disk cache with 0 HTTP requests
+    calls.clear()
+    rth_cached, src_cached = _fetch_alpaca_intraday_bars(
+        "QQQ",
+        interval="5m",
+        start="2024-06-03",
+        end="2024-06-03",
+        api_key="k",
+        api_secret="s",
+        feed="iex",
+        cache_dir=str(tmp_path),
+        now_utc=now_utc,
+    )
+    assert src_cached == "alpaca:iex:cache:5m"
+    assert len(rth_cached) == 3
+    assert calls == []
+
+
