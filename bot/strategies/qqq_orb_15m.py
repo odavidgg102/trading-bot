@@ -785,17 +785,115 @@ def _max_affordable_shares(
     cash: float,
     fill_price: float,
     calc_commission_fn: Callable[..., float],
+    *,
+    split_factor: float = 1.0,
 ) -> tuple[int, float]:
     """Return `(shares, entry_commission)` for the max whole-share purchase within `cash`."""
     if cash <= 0 or fill_price <= 0:
         return 0, 0.0
     shares = int(math.floor(cash / fill_price))
     while shares > 0:
-        comm = float(calc_commission_fn(shares, notional=shares * fill_price))
+        try:
+            comm = float(calc_commission_fn(shares, split_factor=split_factor, notional=shares * fill_price))
+        except TypeError:
+            comm = float(calc_commission_fn(shares, notional=shares * fill_price))
         if shares * fill_price + comm <= cash + 1e-9:
             return shares, comm
         shares -= 1
     return 0, 0.0
+
+
+def _call_commission(
+    calc_commission_fn: Callable[..., float],
+    shares: int,
+    *,
+    split_factor: float = 1.0,
+    notional: float,
+) -> float:
+    try:
+        return float(calc_commission_fn(shares, split_factor=split_factor, notional=notional))
+    except TypeError:
+        return float(calc_commission_fn(shares, notional=notional))
+
+
+def _cum_splits_after_date(daily_df: pd.DataFrame | None, session_str: str) -> float:
+    """
+    Compute cumulative product of splits strictly after `session_str` using
+    yfinance's `Stock Splits` column (`> 1` forward split, `< 1` reverse split).
+    """
+    if daily_df is None or daily_df.empty or "Stock Splits" not in daily_df.columns:
+        return 1.0
+    splits = pd.to_numeric(daily_df["Stock Splits"], errors="coerce").fillna(0.0)
+    dates = pd.to_datetime(daily_df["Date"], errors="coerce").dt.tz_localize(None)
+    cutoff = pd.Timestamp(session_str)
+    mask = (dates > cutoff) & (splits > 0.0) & (splits != 1.0)
+    if not bool(mask.any()):
+        return 1.0
+    return float(np.prod(splits.loc[mask].to_numpy(dtype=float)))
+
+
+def _detect_price_scale_info(
+    intraday_rth: pd.DataFrame | None,
+    daily_df: pd.DataFrame | None,
+) -> dict[str, Any]:
+    """
+    Compare intraday EOD closes against yfinance split-adjusted daily closes to
+    determine whether the intraday source is `raw` (unadjusted) or `split_adjusted`.
+    """
+    if intraday_rth is None or intraday_rth.empty:
+        return {"scale": "unknown", "first_close": None, "last_close": None, "sample_ratio": None}
+    intra_daily = _daily_close_series_from_rth(intraday_rth)
+    first_px = round(float(intra_daily.iloc[0]), 4)
+    last_px = round(float(intra_daily.iloc[-1]), 4)
+    if daily_df is None or daily_df.empty or "Close" not in daily_df.columns or "Date" not in daily_df.columns:
+        return {"scale": "unknown", "first_close": first_px, "last_close": last_px, "sample_ratio": None}
+
+    yf_ser = pd.Series(
+        pd.to_numeric(daily_df["Close"], errors="coerce").to_numpy(dtype=float),
+        index=pd.DatetimeIndex(pd.to_datetime(daily_df["Date"]).dt.tz_localize(None)),
+    ).dropna().sort_index()
+    yf_ser = yf_ser[~yf_ser.index.duplicated(keep="last")]
+    common = intra_daily.index.intersection(yf_ser.index)
+    if common.empty:
+        return {"scale": "unknown", "first_close": first_px, "last_close": last_px, "sample_ratio": None}
+    probe_dt = common[0]
+    i_px = float(intra_daily.loc[probe_dt])
+    y_px = float(yf_ser.loc[probe_dt])
+    cum_sf = _cum_splits_after_date(daily_df, probe_dt.strftime("%Y-%m-%d"))
+    ratio = (i_px / y_px) if y_px > 0 else 1.0
+    if abs(cum_sf - 1.0) < 0.01:
+        scale = "no_splits_in_range"
+    elif 0.80 <= ratio <= 1.25:
+        scale = "split_adjusted"
+    elif 0.80 <= (ratio / cum_sf) <= 1.25:
+        scale = "raw"
+    else:
+        scale = "mixed_or_unknown"
+    return {
+        "scale": scale,
+        "probe_date": probe_dt.strftime("%Y-%m-%d"),
+        "first_close": first_px,
+        "last_close": last_px,
+        "yf_probe_close": round(y_px, 4),
+        "cum_splits_from_probe": round(cum_sf, 6),
+        "sample_ratio": round(ratio, 4),
+    }
+
+
+def _build_split_factor_for_session(
+    daily_df: pd.DataFrame | None,
+    scale_info: dict[str, Any] | None,
+    session_str: str,
+) -> float:
+    """
+    Return the `split_factor` to pass to `calc_commission(shares, split_factor=...)`.
+    Only applies cumulative split adjustment when the intraday feed was detected as
+    `split_adjusted` (raw prices already represent real historical share units).
+    """
+    if not scale_info or scale_info.get("scale") != "split_adjusted":
+        return 1.0
+    sf = _cum_splits_after_date(daily_df, session_str)
+    return sf if (math.isfinite(sf) and sf > 1e-6) else 1.0
 
 
 def _lookup_entry_and_exit_bars(
@@ -874,6 +972,8 @@ def simulate_orb_sessions(
     now_ny: datetime | None = None,
     history_note: str | None = None,
     data_source: str | None = None,
+    long_daily_df: pd.DataFrame | None = None,
+    short_daily_df: pd.DataFrame | None = None,
     format_report_fn: Callable[..., str] | None = None,
     log_fn: Callable[[str, str], None] | None = None,
 ) -> dict[str, Any]:
@@ -920,11 +1020,19 @@ def simulate_orb_sessions(
     peak_equity = max([initial_capital] + [float(p["equity"]) for p in equity_curve])
     slip = float(slippage_bps) / 10_000.0
 
+    long_scale_info = _detect_price_scale_info(long_rth, long_daily_df)
+    short_scale_info = _detect_price_scale_info(short_rth, short_daily_df)
+
     last_new_entries: list[dict[str, Any]] = []
     last_new_exits: list[dict[str, Any]] = []
     last_orb_info: dict[str, Any] = {}
     processed_count = 0
     trades_executed = 0
+    skipped_no_breakout = 0
+    skipped_no_etf_bars = 0
+    skipped_no_cash = 0
+    suspect_divergence_count = 0
+    suspect_examples: list[str] = []
 
     for session_str in all_dates:
         if skip_already_processed and last_processed and session_str <= last_processed:
@@ -949,12 +1057,15 @@ def simulate_orb_sessions(
         day_exits: list[dict[str, Any]] = []
         day_info: dict[str, Any] = {"session_date": session_str, "triggered": False}
 
-        if sig is not None:
+        if sig is None:
+            skipped_no_breakout += 1
+        else:
             trade_tk = sig["trade_ticker"]
             etf_days = long_days if sig["direction"] == "LONG" else short_days
             etf_day = etf_days.get(session_str)
             exec_bars = _lookup_entry_and_exit_bars(etf_day, sig["breakout_ts"]) if etf_day is not None else None
             if exec_bars is None:
+                skipped_no_etf_bars += 1
                 if log_fn is not None:
                     log_fn(
                         "orb",
@@ -965,13 +1076,25 @@ def simulate_orb_sessions(
                 entry_ts, entry_raw, exit_ts, exit_raw, dur_bars = exec_bars
                 entry_fill = round(entry_raw * (1.0 + slip), 4)
                 exit_fill = round(exit_raw * (1.0 - slip), 4)
+                sf_daily = long_daily_df if sig["direction"] == "LONG" else short_daily_df
+                sf_scale = long_scale_info if sig["direction"] == "LONG" else short_scale_info
+                split_factor = _build_split_factor_for_session(sf_daily, sf_scale, session_str)
                 alloc_cash = cash * max(0.0, min(1.0, float(cfg.position_pct)))
-                shares, entry_comm = _max_affordable_shares(alloc_cash, entry_fill, calc_commission_fn)
-                if shares >= 1:
+                shares, entry_comm = _max_affordable_shares(
+                    alloc_cash, entry_fill, calc_commission_fn, split_factor=split_factor
+                )
+                if shares < 1:
+                    skipped_no_cash += 1
+                else:
                     entry_cost = shares * entry_fill + entry_comm
                     cash -= entry_cost
-                    exit_comm = float(calc_commission_fn(shares, notional=shares * exit_fill))
+                    exit_comm = _call_commission(
+                        calc_commission_fn, shares, split_factor=split_factor, notional=shares * exit_fill
+                    )
                     gross_usd = round((exit_fill - entry_fill) * shares, 2)
+                    gross_raw_usd = round((exit_raw - entry_raw) * shares, 2)
+                    gross_raw_ret_pct = round(((exit_raw / entry_raw) - 1.0) * 100.0, 4) if entry_raw > 0 else 0.0
+                    slippage_usd = round((entry_fill - entry_raw) * shares + (exit_raw - exit_fill) * shares, 2)
                     tax_info = tax_ledger.record_closed_trade(
                         exit_date=session_str,
                         entry_price=entry_fill,
@@ -984,6 +1107,20 @@ def simulate_orb_sessions(
                     )
                     cash += (shares * exit_fill - exit_comm) - float(tax_info["tax_delta_usd"])
                     cash = round(cash, 4)
+
+                    # Sanity check: compare intraday ETF return against ±3x QQQ move over same window
+                    if sig["breakout_ts"] in q_day.index:
+                        q_entry = float(q_day.loc[sig["breakout_ts"], "Close"])
+                        q_exit = float(q_day["Close"].iloc[-1])
+                        if q_entry > 0:
+                            q_ret_pct = ((q_exit / q_entry) - 1.0) * 100.0
+                            expected_etf_ret = (3.0 if sig["direction"] == "LONG" else -3.0) * q_ret_pct
+                            if abs(gross_raw_ret_pct - expected_etf_ret) > 10.0:
+                                suspect_divergence_count += 1
+                                if len(suspect_examples) < 5:
+                                    suspect_examples.append(
+                                        f"{session_str} {trade_tk}: {gross_raw_ret_pct:+.2f}% vs 3x QQQ {expected_etf_ret:+.2f}%"
+                                    )
 
                     initial_risk_usd = max(1.0, entry_fill * shares * 0.10)
                     r_mult = round(float(tax_info["net_usd_gain"]) / initial_risk_usd, 2)
@@ -998,10 +1135,16 @@ def simulate_orb_sessions(
                         "exit_time": exit_ts.strftime("%H:%M"),
                         "entry_price": entry_fill,
                         "exit_price": exit_fill,
+                        "entry_raw_price": round(entry_raw, 4),
+                        "exit_raw_price": round(exit_raw, 4),
                         "initial_stop": 0.0,
                         "final_stop": 0.0,
                         "entry_commission": entry_comm,
                         "exit_commission": exit_comm,
+                        "split_factor_used": round(split_factor, 6),
+                        "slippage_usd": slippage_usd,
+                        "gross_raw_usd": gross_raw_usd,
+                        "gross_raw_ret_pct": gross_raw_ret_pct,
                         "entry_fx": session_fx,
                         "exit_fx": session_fx,
                         "gross_usd_gain": gross_usd,
@@ -1120,6 +1263,62 @@ def simulate_orb_sessions(
         session_fx=final_fx,
     )
 
+    # Build transparent ORB diagnostics (gross vs slippage vs commissions, LONG vs SHORT, scale detection)
+    total_comm_usd = round(sum(float(t.get("entry_commission", 0.0)) + float(t.get("exit_commission", 0.0)) for t in closed_trades), 2)
+    total_slip_usd = round(sum(float(t.get("slippage_usd", 0.0)) for t in closed_trades), 2)
+    total_gross_raw_usd = round(sum(float(t.get("gross_raw_usd", t.get("gross_usd_gain", 0.0))) for t in closed_trades), 2)
+    raw_rets = [float(t["gross_raw_ret_pct"]) for t in closed_trades if "gross_raw_ret_pct" in t]
+    gross_wr = round((sum(1 for r in raw_rets if r > 0) / len(raw_rets)) * 100.0, 1) if raw_rets else 0.0
+    gross_avg_pct = round(sum(raw_rets) / len(raw_rets), 3) if raw_rets else 0.0
+
+    # Zero-cost hypothetical compounded equity (exact gross return compounding from raw entry->exit)
+    gross_comp_eq = initial_capital
+    for r_pct in raw_rets:
+        gross_comp_eq *= (1.0 + r_pct / 100.0)
+    gross_comp_eq = round(gross_comp_eq, 2)
+
+    def _side_stats(side_label: str) -> dict[str, Any]:
+        sub = [t for t in closed_trades if t.get("direction") == side_label]
+        if not sub:
+            return {"count": 0, "net_win_rate_pct": 0.0, "gross_win_rate_pct": 0.0, "avg_gross_pct": 0.0, "net_usd": 0.0}
+        s_raw = [float(t.get("gross_raw_ret_pct", 0.0)) for t in sub]
+        return {
+            "count": len(sub),
+            "net_win_rate_pct": round((sum(1 for t in sub if float(t.get("net_usd_gain", 0.0)) > 0) / len(sub)) * 100.0, 1),
+            "gross_win_rate_pct": round((sum(1 for r in s_raw if r > 0) / len(s_raw)) * 100.0, 1),
+            "avg_gross_pct": round(sum(s_raw) / len(s_raw), 3),
+            "net_usd": round(sum(float(t.get("net_usd_gain", 0.0)) for t in sub), 2),
+        }
+
+    long_stats = _side_stats("LONG")
+    short_stats = _side_stats("SHORT")
+    first_trade = closed_trades[0] if closed_trades else None
+    last_trade = closed_trades[-1] if closed_trades else None
+    orb_diag: dict[str, Any] = {
+        "signal_ticker": cfg.signal_ticker,
+        "long_ticker": cfg.long_ticker,
+        "short_ticker": cfg.short_ticker,
+        "slippage_bps": round(float(slippage_bps), 2),
+        "long_price_scale": long_scale_info,
+        "short_price_scale": short_scale_info,
+        "gross_no_cost_compounded_equity": gross_comp_eq,
+        "gross_no_cost_pnl_usd": total_gross_raw_usd,
+        "gross_win_rate_pct": gross_wr,
+        "gross_avg_ret_pct": gross_avg_pct,
+        "total_commissions_usd": total_comm_usd,
+        "total_slippage_usd": total_slip_usd,
+        "long_stats": long_stats,
+        "short_stats": short_stats,
+        "first_trade_date": first_trade["entry_date"] if first_trade else None,
+        "last_trade_date": last_trade["exit_date"] if last_trade else None,
+        "skipped_no_breakout": skipped_no_breakout,
+        "skipped_no_etf_bars": skipped_no_etf_bars,
+        "skipped_no_cash": skipped_no_cash,
+        "suspect_divergence_count": suspect_divergence_count,
+        "suspect_examples": suspect_examples,
+    }
+    meta["orb_diagnostics"] = orb_diag
+
     state["last_run_report"] = {
         "session_date": final_date,
         "signals_detected": 1 if last_orb_info.get("triggered") else 0,
@@ -1128,6 +1327,7 @@ def simulate_orb_sessions(
         "new_exits": last_new_exits,
         "stop_ratchets": [],
         "orb_last_session": last_orb_info,
+        "orb_diagnostics": orb_diag,
         "sessions_processed_in_run": processed_count,
         "trades_executed_in_run": trades_executed,
     }
@@ -1333,22 +1533,26 @@ class QqqOrb15mStrategy(BaseStrategy):
         fx = FxRateProvider(preload_history=False)
         fx.load_rates(start_date=fx_start, end_date=avail_end)
 
-        # Build benchmark daily close series (prefer daily fetch for exact parity; fallback to RTH EOD close)
+        # Build benchmark daily close series + keep daily split-history DataFrames for commission accuracy
         bench_series: dict[str, pd.Series] = {}
+        daily_dfs: dict[str, pd.DataFrame] = {}
         bench_end_ts = pd.Timestamp(avail_end)
         lookback_days = max(120, int((bench_end_ts - pd.Timestamp(avail_start)).days) + 30)
         if fetch_daily_fn is not None:
-            for b_key, b_tk in (("spy", "SPY"), ("qqq", "QQQ"), ("qld", "QLD"), ("tqqq", "TQQQ")):
+            daily_targets = list(dict.fromkeys(["SPY", "QQQ", "QLD", "TQQQ", cfg.long_ticker, cfg.short_ticker]))
+            for b_tk in daily_targets:
                 try:
                     bdf = fetch_daily_fn(b_tk, bench_end_ts, lookback_days=lookback_days, auto_adjust=False)
                     if bdf is not None and not bdf.empty:
-                        s = pd.Series(
-                            pd.to_numeric(bdf["Close"], errors="coerce").to_numpy(dtype=float),
-                            index=pd.DatetimeIndex(pd.to_datetime(bdf["Date"]).dt.tz_localize(None)),
-                        ).dropna().sort_index()
-                        bench_series[b_key] = s[~s.index.duplicated(keep="last")]
+                        daily_dfs[b_tk] = bdf
+                        if b_tk in {"SPY", "QQQ", "QLD", "TQQQ"}:
+                            s = pd.Series(
+                                pd.to_numeric(bdf["Close"], errors="coerce").to_numpy(dtype=float),
+                                index=pd.DatetimeIndex(pd.to_datetime(bdf["Date"]).dt.tz_localize(None)),
+                            ).dropna().sort_index()
+                            bench_series[b_tk.lower()] = s[~s.index.duplicated(keep="last")]
                 except Exception as exc:
-                    log_fn("orb", f"[{self.account_id}] Benchmark {b_tk} daily fetch skipped: {exc}")
+                    log_fn("orb", f"[{self.account_id}] Daily fetch for {b_tk} skipped: {exc}")
         if "qqq" not in bench_series:
             bench_series["qqq"] = _daily_close_series_from_rth(qqq_rth)
         if "tqqq" not in bench_series and cfg.long_ticker == "TQQQ":
@@ -1372,6 +1576,8 @@ class QqqOrb15mStrategy(BaseStrategy):
             completed_only=completed_only,
             history_note=history_note,
             data_source=q_src,
+            long_daily_df=daily_dfs.get(cfg.long_ticker),
+            short_daily_df=daily_dfs.get(cfg.short_ticker),
             format_report_fn=format_report_fn,
             log_fn=log_fn,
         )

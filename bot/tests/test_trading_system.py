@@ -3573,4 +3573,40 @@ def test_qqq_orb_hf_resample_and_splice():
     assert (spliced["Close"] == 999.0).sum() == 0
 
 
+def test_qqq_orb_split_factor_detection_and_diagnostics():
+    from portfolio_bot import calc_commission
+    from strategies.qqq_orb_15m import (
+        _build_split_factor_for_session,
+        _cum_splits_after_date,
+        _detect_price_scale_info,
+    )
+
+    daily_tqqq = pd.DataFrame([
+        {"Date": pd.Timestamp("2016-01-04"), "Close": 2.0, "Stock Splits": 0.0},
+        {"Date": pd.Timestamp("2017-01-12"), "Close": 2.5, "Stock Splits": 2.0},
+        {"Date": pd.Timestamp("2018-05-24"), "Close": 4.0, "Stock Splits": 3.0},
+        {"Date": pd.Timestamp("2021-01-21"), "Close": 20.0, "Stock Splits": 2.0},
+        {"Date": pd.Timestamp("2022-01-13"), "Close": 40.0, "Stock Splits": 2.0},
+    ])
+    assert _cum_splits_after_date(daily_tqqq, "2016-01-04") == 24.0
+    assert _cum_splits_after_date(daily_tqqq, "2022-01-13") == 1.0
+
+    # Split-adjusted intraday ($2.00 matches yf $2.00) -> split_factor = 24.0
+    idx = pd.DatetimeIndex([pd.Timestamp("2016-01-04 15:55:00", tz="America/New_York")])
+    intra_adj = pd.DataFrame([{"Open": 2.0, "High": 2.0, "Low": 2.0, "Close": 2.0, "Volume": 1000.0}], index=idx)
+    info_adj = _detect_price_scale_info(intra_adj, daily_tqqq)
+    assert info_adj["scale"] == "split_adjusted"
+    sf_adj = _build_split_factor_for_session(daily_tqqq, info_adj, "2016-01-04")
+    assert sf_adj == 24.0
+    # 50,000 split-adjusted shares at $2.00 = $100k -> real 2,083 shares -> ~$20.83 commission (NOT $500!)
+    assert calc_commission(50_000, split_factor=sf_adj, notional=100_000.0) == round(50_000 / 24.0 * 0.01, 2)
+
+    # Raw unadjusted intraday ($48.00 = 24x yf $2.00) -> split_factor = 1.0
+    intra_raw = pd.DataFrame([{"Open": 48.0, "High": 48.0, "Low": 48.0, "Close": 48.0, "Volume": 1000.0}], index=idx)
+    info_raw = _detect_price_scale_info(intra_raw, daily_tqqq)
+    assert info_raw["scale"] == "raw"
+    assert _build_split_factor_for_session(daily_tqqq, info_raw, "2016-01-04") == 1.0
+
+
+
 
